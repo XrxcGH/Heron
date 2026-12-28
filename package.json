@@ -1,0 +1,13 @@
+{
+  "name": "heron",
+  "private": true,
+  "version": "0.1.0-alpha.1",
+  "description": "Open-source desktop email app",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=24.2" },
+  "scripts": {
+    "check:text": "node scripts/check-text.mjs",
+    "test": "node --test \"scripts/*.test.mjs\""
+  }
+}
