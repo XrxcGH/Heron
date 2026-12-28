@@ -10,14 +10,24 @@ Thank you for helping. Heron is in early development, so expect things to move.
 
 ## Set up
 
-You need Node.js 24.2 or later. The checks run with:
+You need Windows, Node.js 24.2 or later, and [Rust](https://rustup.rs/). Then:
 
 ```sh
+npm ci
+npm run tauri dev
+```
+
+The checks run with:
+
+```sh
+npm run typecheck
 npm test
+npm run build
+cargo clippy --workspace --all-targets -- -D warnings
 npm run check:text
 ```
 
-The app itself, and its build steps, arrive with the first stage of [the design](https://github.com/XrxcGH/Heron/wiki/Design).
+`npm run build` comes before `cargo`, because the app includes the files it makes. `npm run tauri build` makes the installer, in `target/release/bundle/nsis`.
 
 ## Rules for changes
 
@@ -33,4 +43,4 @@ One line, `KEYWORD: Sentence-case summary`, where KEYWORD is ADD, UPDATE, FIX, D
 
 ## Sign your work (DCO)
 
-Heron uses the [Developer Certificate of Origin](https://developercertificate.org/) instead of a contributor license agreement. Every commit in a pull request from an outside contributor carries a `Signed-off-by:` line with the author's name and email address. `git commit -s` adds it for you. By signing off, you certify that you wrote the change or have the right to submit it under the Apache License 2.0.
+Heron uses the [Developer Certificate of Origin](https://developercertificate.org/) instead of a contributor license agreement. Every commit in a pull request from an outside contributor carries a `Signed-off-by:` line with the author's name and email address. `git commit -s` adds it for you. The address must be your private GitHub address, which ends in `users.noreply.github.com`, which is under **Settings > Emails** on GitHub, because the text check refuses any other address. By signing off, you certify that you wrote the change or have the right to submit it under the Apache License 2.0.

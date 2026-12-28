@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["app/src-tauri"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1

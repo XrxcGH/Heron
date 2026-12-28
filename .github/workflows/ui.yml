@@ -1,0 +1,65 @@
+name: UI checks
+
+# Measures the interface against the UI checklist, with no person or AI tool involved.
+# Every push and pull request gets the quick run. A version tag, the weekly run, and a run by hand get the full one.
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  ui:
+    name: UI checklist
+    # Windows, because its fonts and Edge are what people will see.
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      FULL: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build:page
+      - name: The checks catch planted faults
+        run: npm run test:audit
+      - name: Colors, spacing, and writing in the source
+        if: ${{ !cancelled() }}
+        run: npm run check:source
+      - name: The window, measured
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          if [ "$FULL" = true ]; then npm run audit:ui -- --full; else npm run audit:ui; fi
+      - name: Keep the report and pictures
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-audit-report
+          path: ui-audit/report
+          retention-days: 30
+
+  release:
+    name: Checklist complete for this version
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: ui
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: node ui-audit/release-gate.mjs

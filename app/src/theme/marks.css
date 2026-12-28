@@ -1,0 +1,44 @@
+/* An account's mark: a letter tile, and an edge band like the border of an airmail envelope. The color
+   comes from the account, and there are eight patterns, so accounts can be told apart without color. */
+.pattern-1 { --pattern: linear-gradient(var(--account) 0 0); }
+.pattern-2 { --pattern: repeating-linear-gradient(135deg, var(--account) 0 5px, transparent 5px 9px); }
+.pattern-3 { --pattern: repeating-linear-gradient(var(--account) 0 10px, transparent 10px 14px); }
+.pattern-4 { --pattern: linear-gradient(90deg, var(--account) 0 2px, transparent 2px 4px, var(--account) 4px); }
+.pattern-5 { --pattern: repeating-linear-gradient(var(--account) 0 3px, transparent 3px 6px); }
+.pattern-6 { --pattern: repeating-linear-gradient(45deg, var(--account) 0 5px, transparent 5px 9px); }
+.pattern-7 { --pattern: repeating-linear-gradient(var(--account) 0 14px, transparent 14px 17px, var(--account) 17px 20px, transparent 20px 23px); }
+.pattern-8 { --pattern: linear-gradient(90deg, transparent 0 2px, var(--account) 2px 4px, transparent 4px); }
+
+.edge {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--mark-w);
+  background: var(--pattern) color-mix(in srgb, var(--account) 18%, var(--panel));
+}
+
+.tile {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: var(--tile);
+  height: var(--tile);
+  border-radius: var(--radius-xs);
+  background: var(--account);
+  color: var(--on-account);
+  font-size: var(--t-label);
+  font-weight: 700;
+  line-height: 1;
+}
+
+/* A sample of a pattern, for choosing one. */
+.swatch {
+  display: block;
+  width: 14px;
+  height: 28px;
+  background: var(--pattern) color-mix(in srgb, var(--account) 18%, var(--panel));
+}
+
+.tab-people { --tab: var(--tab-people); }
+.tab-updates { --tab: var(--tab-updates); }
+.tab-newsletters { --tab: var(--tab-newsletters); }
+.tab-promotions { --tab: var(--tab-promotions); }

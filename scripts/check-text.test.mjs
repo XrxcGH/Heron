@@ -32,6 +32,11 @@ test('example addresses and file names are fine', () => {
   assert.deepEqual(privateLines('actions/checkout@v4, actions/checkout@v4.1.2, vite@7.0.0, @scope/name@1.2.3, git@github.com:a/b'), []);
 });
 
+test('Dependabot can sign off, and other people at the same domain cannot', () => {
+  assert.deepEqual(privateLines('Signed-off-by: dependabot[bot] <support@github.com>'), []);
+  assert.deepEqual(privateLines('Signed-off-by: A <other' + '@github.com>'), [1]);
+});
+
 test('encoded addresses and addresses that look like image names are found', () => {
   assert.deepEqual(privateLines(['someone', 'mail.test'].join('%40')), [1]);
   assert.deepEqual(privateLines(['someone', '2x.com'].join('@')), [1]);

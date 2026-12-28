@@ -1,0 +1,183 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--t-base);
+  line-height: 1.45;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  margin: 0;
+  line-height: 1.25;
+}
+
+.icon {
+  flex: none;
+  width: var(--icon);
+  height: var(--icon);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* A mark on its own stays in the middle of its button. */
+.icon,
+.tile,
+input:is([type='checkbox'], [type='color']) {
+  translate: 0 var(--mark-drop);
+}
+.icon-only .icon {
+  translate: none;
+}
+
+.cut {
+  min-width: 0;
+  /* Only the end is cut, so tall accents still show. */
+  overflow: clip visible;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-h-sm);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: var(--t-body);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.btn:hover:not([aria-disabled='true']) {
+  background: var(--panel-hover);
+  border-color: var(--border-strong);
+}
+.btn.ghost {
+  border-color: transparent;
+  background: transparent;
+}
+.btn.icon-only {
+  justify-content: center;
+  width: var(--control-h-sm);
+  padding: 0;
+}
+.btn[aria-pressed='true'] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.btn[aria-disabled='true'] {
+  color: var(--muted);
+  cursor: default;
+}
+
+.label {
+  color: var(--muted);
+  font-size: var(--t-hint);
+  font-weight: 600;
+}
+
+/* A ring, and an outline for forced colors, where shadows are not drawn. */
+:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  box-shadow: var(--focus-ring);
+}
+
+::selection {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+/* High contrast themes in Windows draw no shadows and replace every background, so what is chosen needs system colors. */
+@media (forced-colors: active) {
+  .row[aria-selected='true'],
+  .tabs button[aria-selected='true'],
+  .search-result[aria-selected='true'],
+  .nav-item[aria-current],
+  .seg input:checked + span,
+  .btn[aria-pressed='true'],
+  .menu-list button:focus {
+    background: Highlight;
+    color: HighlightText;
+  }
+  :is(.row[aria-selected='true'], .tabs button[aria-selected='true'], .search-result[aria-selected='true'], .nav-item[aria-current]) * {
+    color: HighlightText;
+  }
+  .tabs button[aria-selected='true']:focus-visible,
+  .nav-item[aria-current]:focus-visible {
+    outline-color: HighlightText;
+    outline-offset: -4px;
+  }
+  .seg input:focus-visible + span {
+    outline-color: CanvasText;
+  }
+  .patterns button[aria-pressed='true'],
+  .color[aria-pressed='true'] {
+    border-color: Highlight;
+    outline: 3px solid Highlight;
+  }
+  /* These show a color that someone chose, or is choosing. */
+  .edge,
+  .tile,
+  .swatch,
+  .color {
+    forced-color-adjust: none;
+  }
+  .row.unread .row-from::before {
+    background: CanvasText;
+  }
+  .row.unread[aria-selected='true'] .row-from::before {
+    background: HighlightText;
+  }
+  .splitter,
+  .splitter::after {
+    background: CanvasText;
+  }
+  .splitter::after {
+    opacity: 0;
+  }
+}

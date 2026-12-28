@@ -1,0 +1,123 @@
+.message-list {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden auto;
+  contain: strict;
+}
+.message-list:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.message-list-space {
+  position: relative;
+  width: 100%;
+}
+
+.row {
+  position: absolute;
+  inset: 0 0 auto;
+  display: grid;
+  grid-template: auto auto auto / minmax(0, max-content) auto minmax(max-content, 1fr);
+  align-content: center;
+  align-items: center;
+  column-gap: var(--space-2);
+  row-gap: 0;
+  padding: 0 var(--space-4);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: var(--t-body);
+  line-height: 1.5;
+  cursor: default;
+}
+.row:hover {
+  background: var(--panel-2);
+}
+.row[aria-selected='true'] {
+  background: var(--accent-soft);
+}
+.row.unread .row-from,
+.row.unread .row-subject {
+  color: var(--text);
+  font-weight: 700;
+}
+.row-count,
+.row-date {
+  color: var(--muted);
+  font-size: var(--t-hint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* Placed by hand, because a single message has no count before it. */
+.row-marks {
+  display: flex;
+  grid-column: 3;
+  justify-content: flex-end;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  color: var(--muted);
+}
+.row-marks .icon {
+  width: calc(14px * var(--text-scale));
+  height: calc(14px * var(--text-scale));
+}
+.row-account {
+  flex: none;
+  max-width: calc(96px * var(--text-scale));
+  color: var(--text-2);
+  font-size: var(--t-hint);
+}
+.row-star {
+  display: flex;
+  color: var(--star);
+}
+.row-star .icon {
+  fill: currentColor;
+}
+/* Unread also shows as a dot in the space beside the sender. */
+.row.unread .row-from::before {
+  display: inline-block;
+  width: calc(8px * var(--text-scale));
+  height: calc(8px * var(--text-scale));
+  margin-right: var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  content: '';
+  vertical-align: calc(1px * var(--text-scale));
+}
+.row-subject,
+.row-snippet {
+  grid-column: 1 / -1;
+  /* A long line must not widen the columns above it. */
+  contain: inline-size;
+}
+.row-snippet {
+  color: var(--muted);
+}
+.no-preview .row-snippet {
+  display: none;
+}
+
+.wide .row {
+  grid-template: auto / calc(180px * var(--text-scale)) calc(24px * var(--text-scale)) minmax(0, max-content) minmax(calc(160px * var(--text-scale)), 1fr) auto;
+}
+.wide .row-from {
+  grid-column: 1;
+}
+.wide .row-count {
+  grid-column: 2;
+}
+.wide .row-subject,
+.wide .row-snippet,
+.wide .row-marks {
+  grid-row: 1;
+}
+.wide .row-subject {
+  contain: none;
+  grid-column: 3;
+}
+.wide .row-snippet {
+  grid-column: 4;
+}
+.wide .row-marks {
+  grid-column: 5;
+}

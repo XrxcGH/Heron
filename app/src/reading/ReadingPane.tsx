@@ -1,0 +1,102 @@
+import { useLayoutEffect, useRef, useState } from 'react';
+import { fullDate } from '../list/dates';
+import type { AccountMark } from '../mail/marks';
+import type { Conversation, Message } from '../mail/types';
+import { Icon } from '../shell/Icon';
+import './reading.css';
+
+const ACTIONS = ['Reply', 'Reply all', 'Forward', 'Archive'];
+
+type Props = {
+  account: AccountMark;
+  conversation: Conversation;
+  /** The messages to open, decided when the conversation was opened. */
+  unreadIds: string[];
+};
+
+/** One conversation, newest at the bottom. Give it a `key` of the conversation id. */
+export function ReadingPane({ account, conversation, unreadIds }: Props) {
+  const { subject, messages } = conversation;
+  const [open, setOpen] = useState(() => new Set([messages.at(-1)!.id, ...unreadIds]));
+  const newest = useRef<HTMLElement>(null);
+
+  useLayoutEffect(() => {
+    if (messages.length > 1) newest.current?.scrollIntoView({ block: 'nearest' });
+  }, [messages.length]);
+
+  function toggle(id: string) {
+    const next = new Set(open);
+    if (!next.delete(id)) next.add(id);
+    setOpen(next);
+  }
+
+  return (
+    <div className="reading">
+      <div className="reading-scroll" tabIndex={0} role="region" aria-label="Conversation">
+        <h3 className="reading-subject">{subject}</h3>
+        <p className="reading-account">
+          <span className="tile" style={account.style} aria-hidden="true">
+            {account.letter}
+          </span>
+          {account.name}
+        </p>
+        {messages.map((message, index) => (
+          <article key={message.id} ref={index === messages.length - 1 ? newest : null} className="message">
+            <h4>
+              <button type="button" className="message-head" aria-expanded={open.has(message.id)} onClick={() => toggle(message.id)}>
+                <span className="message-from cut" title={message.from.name}>{message.from.name}</span>
+                {!open.has(message.id) && <span className="message-peek cut" title={message.body.join(' ')}>{message.body.join(' ')}</span>}
+                <time className="message-date" dateTime={new Date(message.date).toISOString()}>
+                  {fullDate(message.date)}
+                </time>
+              </button>
+            </h4>
+            {open.has(message.id) && <Body message={message} />}
+          </article>
+        ))}
+      </div>
+      <div className="reading-actions" role="group" aria-label="Message actions">
+        {ACTIONS.map((action) => (
+          <button key={action} type="button" className="btn" aria-disabled="true" title="Arrives in Stage 3">
+            {action}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Body({ message }: { message: Message }) {
+  const [quoted, setQuoted] = useState(false);
+  return (
+    <div className="message-body">
+      <p className="message-to">
+        {message.from.address} to {message.to.map((person) => person.name).join(', ')}
+      </p>
+      {message.body.map((paragraph) => (
+        <p key={paragraph}>{paragraph}</p>
+      ))}
+      {message.attachment && (
+        <p className="attachment">
+          <Icon name="clip" />
+          {message.attachment.name}
+          <span>{message.attachment.size}</span>
+        </p>
+      )}
+      {message.quoted && (
+        <>
+          <button type="button" className="btn ghost" aria-expanded={quoted} onClick={() => setQuoted(!quoted)}>
+            {quoted ? 'Hide quoted text' : 'Show quoted text'}
+          </button>
+          {quoted && (
+            <blockquote>
+              {message.quoted.map((paragraph) => (
+                <p key={paragraph}>{paragraph}</p>
+              ))}
+            </blockquote>
+          )}
+        </>
+      )}
+    </div>
+  );
+}

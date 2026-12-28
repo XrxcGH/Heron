@@ -6,3 +6,6 @@ the LICENSE file that comes with this NOTICE.
 
 The Atkinson Hyperlegible Next typeface that ships with the app is under the
 SIL Open Font License 1.1. Its license text ships with it as OFL.txt.
+
+The licenses of the other projects in the app ship with it as
+licenses-page.md and licenses-rust.txt.

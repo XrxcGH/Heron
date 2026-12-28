@@ -22,9 +22,9 @@ const COMMIT = /^(ADD|UPDATE|FIX|DOCS|TEST|BUILD|REMOVE|MERGE): \S/;
 const GITHUB_MERGE = /^Merge [0-9a-f]{40} into [0-9a-f]{40}$/;
 // The last part of a domain starts with a letter, so `name@1.2.3` is a version. The first check keeps long lines fast.
 const ADDRESS = /(?<![\p{L}\p{N}_.+-])[\p{L}\p{N}_.+-]+@(?:(?:[\p{L}\p{N}_-]+\.)+\p{L}[\p{L}\p{N}_-]+|\d+(?:\.\d+){3})/giu;
-// `icon@2x.png` is a file name, and `git@github.com` is the same for everyone.
+// `icon@2x.png` is a file name. `git@github.com` is the same for everyone, and Dependabot signs off with support@github.com.
 const SAFE_ADDRESS =
-  /(@(([\w-]+\.)*example\.(com|net|org)|users\.noreply\.github\.com|\d+(\.\d+)?x\.(png|jpe?g|gif|svg|webp))|^(noreply|git)@github\.com)$/i;
+  /(@(([\w-]+\.)*example\.(com|net|org)|users\.noreply\.github\.com|\d+(\.\d+)?x\.(png|jpe?g|gif|svg|webp))|^(noreply|git|support)@github\.com)$/i;
 // What may come before the users folder: a drive, a compiler flag, a mounted drive, /var, a network share, or nothing.
 const FOLDER_START =
   /(?:\b[a-z](?::|%3a)|(?<![\w-])-[a-z]|(?<![\w.~@\\/-])(?:(?:\/(?:mnt|cygdrive))?\/[a-z]|\/var|\\{2,}[\w.$-]+(?:\\+[\w.$-]+)?)?)/;
