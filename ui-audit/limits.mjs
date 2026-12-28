@@ -28,6 +28,7 @@ export function combos(quick) {
     make('high-contrast', 1280, 800, { mode: 'dark' }, { forcedColors: 'active' }),
   ];
   if (quick) return list;
+  list.push(make('high-contrast-light', 1280, 800, {}, { forcedColors: 'active' }));
   return [
     ...list,
     make('zoomed-in', 320, 640),

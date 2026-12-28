@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyTheme } from '../theme/applyTheme';
-import { DEFAULT_SETTINGS as D, parseSettings, saveSettings, type Settings } from './settings';
+import { DEFAULT_SETTINGS as D, keepSame, parseSettings, saveSettings, type Settings } from './settings';
 
 describe('parseSettings', () => {
   it('uses the defaults when nothing usable is stored', () => {
@@ -29,6 +29,13 @@ describe('parseSettings', () => {
     };
     expect(parseSettings(JSON.stringify(changed))).toEqual(changed);
   });
+});
+
+it('keeps every part that another window did not change', () => {
+  const before = parseSettings('{"hiddenTabs":["updates"]}');
+  const after = keepSame(before, parseSettings('{"hiddenTabs":["updates"],"mode":"dark"}'));
+  expect(after.mode).toBe('dark');
+  for (const key of ['hiddenTabs', 'layout', 'accounts', 'list'] as const) expect(after[key]).toBe(before[key]);
 });
 
 describe('saveSettings', () => {

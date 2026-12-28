@@ -33,7 +33,8 @@ function shade(color: string, amount: number, lighter: boolean): string {
   const from = (low + high) / 2;
   const to = from + ((lighter ? 1 : 0) - from) * amount;
   const room = (lightness: number) => 1 - Math.abs(2 * lightness - 1);
-  const scale = room(from) === 0 ? 0 : room(to) / room(from);
+  // A color that is almost white or black has almost no hue. Without a limit, it would turn into a vivid one.
+  const scale = room(from) === 0 ? 0 : Math.min(room(to) / room(from), 5);
   return format(rgb.map((c) => Math.min(1, Math.max(0, to + (c - from) * scale)) * 255) as Rgb);
 }
 
@@ -47,11 +48,15 @@ export function readable(color: string, surfaces: string[], ink: string, least: 
   return ink;
 }
 
+/** The accent Heron starts with. Where it is too dark to read, the text color takes its place. */
+export const INK = '#333333';
+
 export type ModeColors = { panel: string; ink: string; muted: string; on: string };
 
 /** The accent family: the color itself, a stronger one, a soft surface, and what goes on top of the color. */
 export function accentColors(chosen: string, { panel, ink, muted, on }: ModeColors) {
-  const accent = readable(chosen, [panel], ink, 4.6);
+  const nearest = readable(chosen, [panel], ink, 4.6);
+  const accent = chosen === INK && nearest !== chosen ? ink : nearest;
   // As strong as it can be while muted text, the faintest there is, still reads on it.
   let amount = 0.2;
   while (amount > 0 && contrast(muted, mix(panel, accent, amount)) < 4.6) amount -= 0.01;

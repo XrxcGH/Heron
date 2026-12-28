@@ -14,6 +14,7 @@ You need Windows, Node.js 24.2 or later, and [Rust](https://rustup.rs/). Then:
 
 ```sh
 npm ci
+npm run build
 npm run tauri dev
 ```
 
@@ -27,7 +28,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 npm run check:text
 ```
 
-`npm run build` comes before `cargo`, because the app includes the files it makes. `npm run tauri build` makes the installer, in `target/release/bundle/nsis`.
+`npm run build` comes before `npm run tauri dev` and `cargo`, because the app includes the files it makes. Once is enough for `npm run tauri dev`. `npm run tauri build` makes the installer, in `target/release/bundle/nsis`.
 
 ## Rules for changes
 

@@ -134,18 +134,42 @@ input:is([type='checkbox'], [type='color']) {
 
 /* High contrast themes in Windows draw no shadows and replace every background, so what is chosen needs system colors. */
 @media (forced-colors: active) {
-  .row[aria-selected='true'],
-  .tabs button[aria-selected='true'],
-  .search-result[aria-selected='true'],
-  .nav-item[aria-current],
-  .seg input:checked + span,
-  .btn[aria-pressed='true'],
-  .menu-list button:focus {
+  .app [aria-disabled='true'],
+  .app [aria-disabled='true'] * {
+    border-color: GrayText;
+    color: GrayText;
+  }
+  /* Without `none`, the browser paints a plate behind the text in the same color as the text. */
+  .app
+    :is(
+      .row[aria-selected='true'],
+      .tabs button[aria-selected='true'],
+      .search-result[aria-selected='true'],
+      .nav-item[aria-current],
+      .seg input:checked + span,
+      .btn[aria-pressed='true'],
+      .menu-list button:focus
+    ) {
+    border-color: CanvasText;
     background: Highlight;
+    box-shadow: none;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+  .app
+    :is(
+      .row[aria-selected='true'],
+      .tabs button[aria-selected='true'],
+      .search-result[aria-selected='true'],
+      .nav-item[aria-current],
+      .btn[aria-pressed='true'],
+      .menu-list button:focus
+    )
+    :not(.tile) {
     color: HighlightText;
   }
-  :is(.row[aria-selected='true'], .tabs button[aria-selected='true'], .search-result[aria-selected='true'], .nav-item[aria-current]) * {
-    color: HighlightText;
+  .btn[aria-pressed='true']:focus-visible {
+    outline-color: CanvasText;
   }
   .tabs button[aria-selected='true']:focus-visible,
   .nav-item[aria-current]:focus-visible {
@@ -156,9 +180,15 @@ input:is([type='checkbox'], [type='color']) {
     outline-color: CanvasText;
   }
   .patterns button[aria-pressed='true'],
-  .color[aria-pressed='true'] {
+  .color[aria-pressed='true'],
+  .own-color.chosen input[type='color'] {
     border-color: Highlight;
     outline: 3px solid Highlight;
+  }
+  .patterns button[aria-pressed='true']:focus-visible,
+  .color[aria-pressed='true']:focus-visible,
+  .own-color.chosen input[type='color']:focus-visible {
+    outline: 6px double CanvasText;
   }
   /* These show a color that someone chose, or is choosing. */
   .edge,

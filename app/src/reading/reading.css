@@ -3,28 +3,71 @@
   flex: 1;
   flex-direction: column;
   min-height: 0;
+  /* In a very short pane, all of it scrolls, so nothing is out of reach. */
+  overflow: hidden auto;
+  container: message / size;
 }
 .reading-scroll {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 0;
+  min-height: 5em;
   overflow: hidden auto;
-  padding: var(--space-5);
+  padding: var(--space-half) var(--space-5) var(--space-5);
+}
+/* Above what scrolls, so the subject is always in view. */
+.reading-title {
+  padding: var(--space-5) var(--space-5) var(--space-3);
 }
 .reading-scroll:focus-visible {
   box-shadow: inset 0 0 0 2px var(--accent);
 }
 .reading-subject {
+  display: -webkit-box;
   max-width: 76ch;
-  margin-bottom: var(--space-2);
+  margin-bottom: var(--space-1);
+  /* Room for the tails of letters, which the limit on lines would cut. */
+  padding-bottom: var(--space-1);
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
   font-size: var(--t-h2);
   font-weight: 700;
   overflow-wrap: anywhere;
+}
+/* A short pane has room for one line. */
+@container message (max-height: 28em) {
+  .reading-title {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: var(--space-2) var(--space-5);
+  }
+  .reading-title .reading-subject {
+    display: block;
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    overflow: clip visible;
+    font-size: var(--t-h3);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+/* The letter still shows which account it is. */
+@container message (max-height: 28em) and (max-width: 26em) {
+  .reading-account-name {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
 }
 .reading-account {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  margin: 0 0 var(--space-4);
+  margin: 0;
   color: var(--text-2);
   font-size: var(--t-body);
 }
@@ -102,7 +145,7 @@
 }
 .message-body .btn {
   display: flex;
-  margin-left: calc(-1 * var(--space-3));
+  margin-left: calc(-1 * var(--space-3) - 1px);
 }
 blockquote {
   margin: var(--space-2) 0 0;

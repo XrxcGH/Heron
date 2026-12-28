@@ -32,14 +32,16 @@ export function ReadingPane({ account, conversation, unreadIds }: Props) {
 
   return (
     <div className="reading">
-      <div className="reading-scroll" tabIndex={0} role="region" aria-label="Conversation">
-        <h3 className="reading-subject">{subject}</h3>
+      <div className="reading-title">
+        <h3 className="reading-subject" title={subject}>{subject}</h3>
         <p className="reading-account">
           <span className="tile" style={account.style} aria-hidden="true">
             {account.letter}
           </span>
-          {account.name}
+          <span className="reading-account-name">{account.name}</span>
         </p>
+      </div>
+      <div className="reading-scroll" tabIndex={0} role="region" aria-label="Conversation">
         {messages.map((message, index) => (
           <article key={message.id} ref={index === messages.length - 1 ? newest : null} className="message">
             <h4>

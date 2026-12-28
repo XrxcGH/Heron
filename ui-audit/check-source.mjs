@@ -13,6 +13,15 @@ const STOCK = /#(60a5fa|3b82f6|2563eb|1d4ed8|818cf8|6366f1|4f46e5|4338ca|a78bfa|
 /** Marks that exist to show a color somebody chose. Contrast themes keep those, and nothing else. */
 const COLOR_MARKS = ['.edge', '.tile', '.swatch', '.color'];
 
+/** Colors that a contrast theme sets. A rule that uses them for both text and background still follows the theme. */
+const SYSTEM = 'Highlight|HighlightText|SelectedItem|SelectedItemText|Canvas|CanvasText|ButtonFace|ButtonText';
+
+/** True when the rule around this place sets its text and its background to the theme's colors. */
+function followsTheme(css, index) {
+  const body = css.slice(css.lastIndexOf('{', index) + 1, css.indexOf('}', index));
+  return ['color', 'background(?:-color)?'].every((name) => new RegExp(`(?:^|[;\\s])${name}\\s*:\\s*(?:${SYSTEM})\\s*(?:;|$)`, 'i').test(body));
+}
+
 /** True when the rule around this place is only for color marks. */
 function showsAColor(css, index) {
   const selector = css.slice(0, index).match(/([^{};]*)\{[^{}]*$/)?.[1] ?? '';
@@ -36,7 +45,7 @@ export function styleProblems(css, isTokens, defined = new Set()) {
     if (/^(padding|margin|gap|row-gap|column-gap)/.test(name) && /(?<![\w.-])-?(?!1px)\d*\.?\d+(px|rem|em)\b/.test(bare)) at('Raw spacing outside the token file');
     if (name === 'font-size' && /\d(px|rem|pt)\b/.test(bare)) at('Raw text size outside the token file');
     if (name === 'font-family' && bare.trim() && !/inherit/.test(bare)) at('Raw font outside the token file');
-    if (name === 'forced-color-adjust' && /none/.test(value) && !showsAColor(text, m.index)) at('Turns off Windows contrast themes');
+    if (name === 'forced-color-adjust' && /none/.test(value) && !showsAColor(text, m.index) && !followsTheme(text, m.index)) at('Turns off Windows contrast themes');
   }
   return out;
 }

@@ -11,14 +11,18 @@
   padding: 0 var(--space-3);
   border-bottom: 1px solid var(--border);
   background: var(--bg-2);
+  container: topbar / inline-size;
 }
-.menus {
-  display: flex;
-}
+/* Both sides are equally wide, so the search box is in the middle of the window. */
+.menus,
 .topbar-end {
   display: flex;
+  flex: 1 1 0;
+  min-width: max-content;
+}
+.topbar-end {
   gap: var(--space-1);
-  margin-left: auto;
+  justify-content: flex-end;
 }
 
 .menu {
@@ -80,6 +84,7 @@
   padding-left: var(--space-5);
   color: var(--muted);
   font-size: var(--t-hint);
+  text-align: right;
 }
 .menu-line {
   height: 1px;
@@ -89,10 +94,19 @@
 
 .search {
   position: relative;
-  flex: 1 1 200px;
-  max-width: 520px;
+  /* What is left between two sides as wide as the menus. */
+  flex: 0 1 min(520px, 100% - 2 * (270px * var(--text-scale) + var(--space-3)));
   min-width: 0;
-  margin: 0 auto;
+}
+/* Without room for that, the search box takes all the space there is. */
+@container topbar (max-width: 54em) {
+  .menus,
+  .topbar-end {
+    flex: none;
+  }
+  .search {
+    flex: 1;
+  }
 }
 .search > .icon {
   position: absolute;
@@ -165,6 +179,18 @@
 .pane-list {
   container: list / inline-size;
 }
+.pane-reading {
+  container: reading / inline-size;
+}
+@container reading (max-width: 20em) {
+  .back-where {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
 /* When the tabs do not all fit, the others keep their icon and count, and then only their icon. Widths follow the text size. */
 @container list (max-width: 32.5em) {
   .tabs [aria-selected='false'] .tab-name {
@@ -176,7 +202,7 @@
   }
 }
 @container list (max-width: 20em) {
-  /* The account's edge still shows which one it is. */
+  /* The account's letter and edge still show which one it is. */
   .row-account,
   .tabs [aria-selected='false'] .count {
     position: absolute;
@@ -337,6 +363,7 @@
   font-size: var(--t-hint);
 }
 .statusbar span:last-child {
+  flex: none;
   margin-left: auto;
 }
 
@@ -348,6 +375,19 @@ dialog {
   background: var(--panel);
   color: var(--text);
   box-shadow: var(--shadow);
+}
+dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.dialog-body {
+  min-height: 0;
+  margin-bottom: var(--space-4);
+  overflow-y: auto;
+}
+dialog .btn {
+  flex: none;
+  align-self: flex-start;
 }
 dialog::backdrop {
   background: var(--overlay);

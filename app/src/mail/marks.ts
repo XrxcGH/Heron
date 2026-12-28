@@ -4,7 +4,8 @@ import { mix, readable, type ModeColors } from '../theme/color';
 import type { Account } from './types';
 
 export const PATTERNS = ['Solid', 'Stripes', 'Long dashes', 'Two lines', 'Short dashes', 'Reverse stripes', 'Dash and dot', 'Thin line'] as const;
-const COLORS = ['#0d6f78', '#a82a80', '#7440b8', '#b3263f', '#9a5200', '#2b5fc0', '#23733f', '#4f5f6e'];
+/** Each is clearly different from the others and from the colors of the inbox tabs. */
+const COLORS = ['#b8321a', '#6a3fc0', '#6e1a34', '#5c6a00', '#2458b8', '#7a4a42', '#1f7a35', '#54627a'];
 
 /** How an account is drawn: its name, the letter on its tile, and the class and colors that make its mark. */
 export type AccountMark = { name: string; letter: string; className: string; style: CSSProperties };

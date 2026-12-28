@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { arrangePanes, DEFAULT_LAYOUT as D, fitLayout, gridTemplate, LIST_MIN, movePane, parseLayout, resizePane, swapPanes, togglePane, type Layout, type PaneId } from './layout';
+import { arrangePanes, DEFAULT_LAYOUT as D, fitLayout, gridTemplate, LIST_MIN, movePane, parseLayout, placeReading, readingPlace, resizePane, swapPanes, togglePane, type Layout, type PaneId } from './layout';
 
 const drawn = (layout: Layout, messageOpen = false) => arrangePanes(layout, layout.view, messageOpen);
 const move = (layout: Layout, id: PaneId, direction: -1 | 1, messageOpen = false) => movePane(layout, id, direction, drawn(layout, messageOpen));
@@ -20,6 +20,27 @@ describe('moving panes', () => {
   });
   it('steps over a hidden pane', () => {
     expect(drawn(move(togglePane(D, 'list'), 'nav', 1)).panes).toEqual(['reading', 'nav']);
+  });
+  it('moves only the folders while the list is hidden', () => {
+    for (const layout of [D, BOTTOM]) {
+      const moved = togglePane(move(togglePane(layout, 'list'), 'nav', 1), 'list');
+      expect(drawn(moved).panes).toEqual(['list', 'reading', 'nav']);
+      expect(drawn(togglePane(move(togglePane(moved, 'list'), 'nav', -1), 'list')).panes).toEqual(['nav', 'list', 'reading']);
+    }
+    // From between the list and the reading pane, too.
+    const between: Layout = { ...D, order: ['list', 'nav', 'reading'], hidden: ['list'] };
+    expect(drawn(move(between, 'nav', 1)).panes).toEqual(['reading', 'nav']);
+  });
+  it('keeps the folders on their side when the list hides', () => {
+    const layout: Layout = { ...BOTTOM, order: ['list', 'nav', 'reading'] };
+    expect(drawn(layout).panes.at(-1)).toBe('nav');
+    expect(drawn(togglePane(layout, 'list')).panes.at(-1)).toBe('nav');
+  });
+  it('puts the reading pane after the list, and leaves the folders on their side', () => {
+    expect(placeReading({ ...D, order: ['nav', 'reading', 'list'] }, 'bottom')).toMatchObject({ order: ['nav', 'list', 'reading'], reading: 'bottom' });
+    expect(placeReading({ ...D, order: ['reading', 'list', 'nav'] }, 'right').order).toEqual(['list', 'reading', 'nav']);
+    expect(placeReading({ ...SINGLE, order: ['list', 'nav', 'reading'] }, 'right')).toMatchObject({ order: ['list', 'nav', 'reading'], view: 'panes' });
+    expect([D, BOTTOM, SINGLE, { ...D, order: ['reading', 'nav', 'list'] as PaneId[] }].map(readingPlace)).toEqual(['right', 'bottom', 'off', null]);
   });
   it('keeps the folders on their side when the list and the reading pane swap in a column', () => {
     for (const order of [D.order, ['list', 'nav', 'reading'], ['list', 'reading', 'nav']] as PaneId[][]) {

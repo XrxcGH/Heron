@@ -31,6 +31,7 @@ function Harness({ first = null }: { first?: string | null }) {
         now={NOW}
         accounts={{}}
         isUnread={() => false}
+        justRead={null}
         onSelect={setSelected}
         onOpen={() => {}}
       />
@@ -115,6 +116,19 @@ it('cuts long text instead of widening the row', async () => {
   const date = rows()[0]!.querySelector('.row-date')!.getBoundingClientRect();
   expect(date.right).toBeLessThanOrEqual(list().getBoundingClientRect().right);
   expect(date.width).toBeGreaterThan(20);
+});
+
+it('keeps the first row in view when the row height changes and nothing is selected', async () => {
+  await render(<Harness />);
+  const first = () => rows().find((row) => row.getBoundingClientRect().bottom > list().getBoundingClientRect().top + 1)!.getAttribute('aria-posinset');
+  list().scrollTop = 1_000_000;
+  await settle();
+  const before = first();
+  for (const density of ['compact', 'roomy', 'comfortable'] as const) {
+    setDensity(density);
+    await settle();
+    expect(first(), density).toBe(before);
+  }
 });
 
 it('starts another folder at the top', async () => {

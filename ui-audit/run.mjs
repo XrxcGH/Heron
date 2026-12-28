@@ -15,6 +15,7 @@ import { combos, LIMITS, SETTINGS_KEY } from './limits.mjs';
 import { report } from './report.mjs';
 import { eachState } from './states.mjs';
 import { writingProblems } from './writing.mjs';
+import { hiddenText } from './text-shows.mjs';
 
 const here = import.meta.dirname;
 const full = process.argv.includes('--full');
@@ -79,6 +80,7 @@ async function audit(combo) {
       // Windows picks every color in high contrast mode, so contrast is not ours to measure there.
       const mine = result.found.filter((f) => !(combo.forcedColors && f.rule.startsWith('contrast')));
       for (const f of mine) note(f.rule, f.detail, f);
+      if (combo.forcedColors) for (const f of await hiddenText(page)) { mine.push({ rule: 'text-shows', ...f }); note('text-shows', f.detail, f); }
       excused.push(...result.excused);
       const fresh = mine.filter((f) => !pictured.has(`${f.rule}|${f.where}`));
       for (const f of fresh) pictured.add(`${f.rule}|${f.where}`);

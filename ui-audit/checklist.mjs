@@ -15,7 +15,7 @@ const person = { by: 'person' };
 
 export const CHECKLIST = {
   'Spacing and padding': [
-    ['S1', 'Every padding, margin, and gap comes from the spacing tokens: 4, 8, 12, 16, 20, 24, and 32 px.', script('source')],
+    ['S1', 'Every padding, margin, and gap comes from the spacing tokens: 4, 8, 12, 16, 20, 24, and 32 px, or 2 px inside a small control.', script('source')],
     ['S2', 'Left and right padding match, within 1 px, in every bar, card, button, field, menu item, and badge.', script('padding-sides')],
     ['S3', 'Top and bottom padding match, within 1 px, in every bar and control.', script('padding-ends')],
     ['S4', 'Items alike in a row or column have equal gaps, within 1 px.', script('even-gaps')],
@@ -63,6 +63,7 @@ export const CHECKLIST = {
     ['C8', 'No gradient from blue to purple. About 60 percent is background, 30 percent surfaces, and 10 percent accent. This is a guide, and colors a person chose do not count.', person],
     ['C9', 'Light and dark set the same tokens.', script('source')],
     ['C10', 'All four Windows contrast themes work. What is selected, focused, or unread is still clear.', person],
+    ['C12', 'In contrast themes, no text disappears into the color behind it, also when it is selected or focused.', script('text-shows')],
     ['C11', 'The window never flashes the wrong mode when it opens.', person],
   ],
   'States': [

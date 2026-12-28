@@ -30,10 +30,10 @@
   line-height: 1;
 }
 
-/* A sample of a pattern, for choosing one. */
+/* A sample of a pattern, for choosing one. It is as wide as the edge it stands for, so it looks the same. */
 .swatch {
   display: block;
-  width: 14px;
+  width: var(--mark-w);
   height: 28px;
   background: var(--pattern) color-mix(in srgb, var(--account) 18%, var(--panel));
 }

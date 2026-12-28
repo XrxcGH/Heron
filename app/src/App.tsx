@@ -7,6 +7,8 @@ import {
   gridTemplate,
   growDirection,
   movePane,
+  placeReading,
+  readingPlace,
   resizePane,
   SIZE_LIMITS,
   swapPanes,
@@ -14,6 +16,7 @@ import {
   type Layout,
   type PaneId,
 } from './layout/layout';
+import { readTimeZone } from './list/dates';
 import { MessageList } from './list/MessageList';
 import { accountMarks } from './mail/marks';
 import { conversationsIn, sampleMail, tabOf } from './mail/sample';
@@ -22,7 +25,7 @@ import { folderKey, folderTitle, Navigation } from './nav/Navigation';
 import { ReadingPane } from './reading/ReadingPane';
 import { closeWindow, setWindowMode } from './native';
 import { ROWS, type RowId } from './settings/rows';
-import { DENSITIES, loadSettings, MODES, saveSettings, watchSettings, type Settings } from './settings/settings';
+import { DENSITIES, keepSame, loadSettings, MODES, saveSettings, watchSettings, type Settings } from './settings/settings';
 import { SettingsPage } from './settings/SettingsPage';
 import { HelpDialog, type HelpTopic } from './shell/HelpDialog';
 import { Icon } from './shell/Icon';
@@ -62,13 +65,14 @@ function useSize() {
   return [size, setElement] as const;
 }
 
-/** The time, read again at midnight and when the window is looked at, so that dates in the list stay right. */
+/** The time, and the time zone, read again at midnight and when the window is looked at, so that dates in the list stay right. */
 function useNow(): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     let timer = 0;
     const read = () => {
       clearTimeout(timer);
+      readTimeZone();
       setNow(Date.now());
       timer = window.setTimeout(read, new Date().setHours(24, 0, 0, 0) - Date.now());
     };
@@ -102,7 +106,7 @@ export function App() {
   const [readIds, setReadIds] = useState<ReadonlySet<string>>(new Set());
   const [page, setPage] = useState<'mail' | 'settings'>('mail');
   const [help, setHelp] = useState<HelpTopic | null>(null);
-  const [size, panesRef] = useSize();
+  const [size, pageRef] = useSize();
   /** The setting that Settings opens at. */
   const [row, setRow] = useState<{ row: RowId } | null>(null);
   /** In a very small window, whether the folders show in place of the mail. */
@@ -123,7 +127,8 @@ export function App() {
   }, [settings]);
   useEffect(
     () =>
-      watchSettings((next) => {
+      watchSettings((stored) => {
+        const next = keepSame(saved.current, stored);
         saved.current = next;
         setSettings(next);
       }),
@@ -166,12 +171,17 @@ export function App() {
   // Panes
 
   const { layout } = settings;
-  const fit = fitLayout(layout, size.width, size.height, settings.textSize / 100);
+  const textScale = settings.textSize / 100;
+  const fit = fitLayout(layout, size.width, size.height, textScale);
+  // The folders open over the mail only while there is no room beside it.
+  if (navOpen && !fit.tight) setNavOpen(false);
   const single = fit.view === 'single';
   const reading = single && messageOpen && selected !== null;
   const drawn = arrangePanes(layout, fit.view, reading, fit.tight, navOpen);
-  /** Three panes are chosen, and the window has no room for them. */
-  const cramped = single && layout.view === 'panes';
+  /** Whether three panes have room with the reading pane there. */
+  const hasRoom = (reading: Layout['reading']) => fitLayout({ ...layout, view: 'panes', reading }, size.width, size.height, textScale).view === 'panes';
+  const room = { right: hasRoom('right'), bottom: hasRoom('bottom') };
+  const cramped = !room[layout.reading];
 
   const goTo = useCallback((next: FolderRef) => {
     setFolder(next);
@@ -223,16 +233,19 @@ export function App() {
     return () => window.removeEventListener('keydown', listen);
   }, []);
 
-  const readingPlace = layout.view === 'single' ? 'off' : layout.reading;
-  const placeReading = useCallback(
-    (place: 'right' | 'bottom' | 'off') =>
-      setLayout((old) => (place !== 'off' ? { ...old, view: 'panes', reading: place } : old.view === 'single' ? old : togglePane(old, 'reading'))),
-    [setLayout],
-  );
-  const noRoom = cramped ? { unavailable: 'Needs a larger window' } : {};
+  // A pane that goes away takes focus with it, so focus moves to what is left.
+  const hadFocus = document.activeElement;
+  useLayoutEffect(() => {
+    if (!hadFocus || hadFocus.isConnected) return;
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) focusContent();
+    });
+  });
+
+  const noRoom = (fits: boolean) => (fits ? {} : { unavailable: 'Needs a larger window' });
 
   const viewItems: MenuItem[] = [
-    { label: 'Three panes', radio: true, checked: layout.view === 'panes', onSelect: () => setLayout((l) => ({ ...l, view: 'panes' })), ...noRoom },
+    { label: 'Three panes', radio: true, checked: layout.view === 'panes', onSelect: () => setLayout((l) => ({ ...l, view: 'panes' })), ...noRoom(!cramped) },
     { label: 'Gmail-style', radio: true, checked: layout.view === 'single', onSelect: () => setLayout((l) => ({ ...l, view: 'single' })) },
     'line',
     ...(['nav', 'list'] as const).map((id) => ({
@@ -245,9 +258,9 @@ export function App() {
     ...(['right', 'bottom', 'off'] as const).map((place) => ({
       label: place === 'off' ? 'Reading pane off' : `Reading pane at the ${place}`,
       radio: true,
-      checked: readingPlace === place,
-      onSelect: () => placeReading(place),
-      ...(place === 'off' ? {} : noRoom),
+      checked: readingPlace(layout) === place,
+      onSelect: () => setLayout((l) => (place !== 'off' ? placeReading(l, place) : l.view === 'single' ? l : togglePane(l, 'reading'))),
+      ...(place === 'off' ? {} : noRoom(room[place])),
     })),
     'line',
     ...DENSITIES.map((density) => ({
@@ -260,28 +273,24 @@ export function App() {
     { label: 'Reset layout', onSelect: () => setLayout(() => DEFAULT_LAYOUT) },
   ];
 
+  const { right: roomRight, bottom: roomBottom } = room;
   const commands = useMemo<Command[]>(() => {
     // From Settings, these go back to the mail, where the change shows.
     const arrange = (edit: (layout: Layout) => Layout) => () => {
       setPage('mail');
       setLayout(edit);
     };
-    const roomy: Command[] = [
-      { id: 'three', title: 'Three panes', group: 'Command', keywords: 'view layout', run: arrange((l) => ({ ...l, view: 'panes' })) },
-      ...(['right', 'bottom'] as const).map((place): Command => ({
+    const places = (['right', 'bottom'] as const).filter((place) => (place === 'right' ? roomRight : roomBottom));
+    return [
+      { id: 'reset', title: 'Reset layout', group: 'Command', keywords: 'panes default view', run: arrange(() => DEFAULT_LAYOUT) },
+      ...(cramped ? [] : [{ id: 'three', title: 'Three panes', group: 'Command', keywords: 'view layout', run: arrange((l) => ({ ...l, view: 'panes' })) } satisfies Command]),
+      ...places.map((place): Command => ({
         id: `reading-${place}`,
         title: `Reading pane at the ${place}`,
         group: 'Command',
         keywords: 'preview layout',
-        run: () => {
-          setPage('mail');
-          placeReading(place);
-        },
+        run: arrange((l) => placeReading(l, place)),
       })),
-    ];
-    return [
-      { id: 'reset', title: 'Reset layout', group: 'Command', keywords: 'panes default view', run: arrange(() => DEFAULT_LAYOUT) },
-      ...(cramped ? [] : roomy),
       { id: 'single', title: 'Gmail-style view', group: 'Command', keywords: 'single full width layout reading pane off hide', run: arrange((l) => (l.view === 'single' ? l : togglePane(l, 'reading'))) },
       ...(fit.tight ? [] : [{ id: 'nav', title: 'Show or hide folders', group: 'Command', keywords: 'pane navigation sidebar', run: arrange((l) => togglePane(l, 'nav')) } satisfies Command]),
       ...(single ? [] : [{ id: 'list', title: 'Show or hide the message list', group: 'Command', keywords: 'pane', run: arrange((l) => togglePane(l, 'list')) } satisfies Command]),
@@ -306,7 +315,7 @@ export function App() {
         }),
       ),
     ];
-  }, [box, change, cramped, fit.tight, goTo, openSettings, placeReading, setLayout, single]);
+  }, [box, change, cramped, fit.tight, goTo, openSettings, roomRight, roomBottom, setLayout, single]);
 
   function paneMenu(id: PaneId): MenuItem[] {
     const [before, after] = drawn.stacked && id !== 'nav' ? ['Move up', 'Move down'] : ['Move left', 'Move right'];
@@ -398,6 +407,7 @@ export function App() {
           now={now}
           accounts={folder.account === 'all' ? marks : null}
           isUnread={isUnread}
+          justRead={visible !== null && opened?.id === visible && opened.unreadIds.length ? visible : null}
           onSelect={setSelectedId}
           onOpen={openMessage}
         />
@@ -453,7 +463,9 @@ export function App() {
       single && (
         <button type="button" className="btn ghost" onClick={backToList}>
           <Icon name="back" />
-          Back to list
+          <span>
+            Back<span className="back-where"> to list</span>
+          </span>
         </button>
       ),
     );
@@ -470,9 +482,9 @@ export function App() {
         orientation={below ? 'horizontal' : 'vertical'}
         value={px}
         min={SIZE_LIMITS[key].min}
-        max={id === 'nav' ? SIZE_LIMITS.nav.max : Math.max(px, (below ? size.height : size.width) - 240)}
+        max={fit.most[key]}
         direction={growDirection(drawn, id)}
-        onResize={(next) => setLayout((l) => resizePane(l, key, next))}
+        onResize={(next) => setLayout((l) => resizePane(l, key, Math.min(next, fit.most[key])))}
       />
     );
   }
@@ -494,7 +506,7 @@ export function App() {
           <Menu
             label="File"
             items={[
-              { label: 'New message', unavailable: LATER },
+              { label: 'Compose', unavailable: LATER },
               { label: 'Settings', onSelect: () => openSettings(null) },
               ...(closeWindow ? (['line', { label: 'Quit', onSelect: closeWindow }] satisfies MenuItem[]) : []),
             ]}
@@ -529,14 +541,16 @@ export function App() {
           </button>
         </div>
       </header>
-      {page === 'settings' ? (
-        <SettingsPage settings={settings} accounts={box.accounts} marks={marks} tabNames={TAB_NAMES} onChange={change} onClose={closeSettings} goTo={row} />
-      ) : (
-        <main className="panes" aria-label="Mail" ref={panesRef} style={{ gridTemplate: gridTemplate(drawn, fit.sizes) }}>
-          <h1 className="sr-only">Mail</h1>
-          {parts}
-        </main>
-      )}
+      <div className="column" ref={pageRef}>
+        {page === 'settings' ? (
+          <SettingsPage settings={settings} accounts={box.accounts} marks={marks} tabNames={TAB_NAMES} onChange={change} onClose={closeSettings} goTo={row} />
+        ) : (
+          <main className="panes" aria-label="Mail" style={{ gridTemplate: gridTemplate(drawn, fit.sizes) }}>
+            <h1 className="sr-only">Mail</h1>
+            {parts}
+          </main>
+        )}
+      </div>
       <footer className="statusbar">
         <span>Sample mail. Heron is not connected to any account.</span>
         <span>{conversations.length.toLocaleString('en-US')} conversations</span>

@@ -3,6 +3,7 @@ import { flushSync } from 'react-dom';
 import { defaultLook, PATTERNS, type AccountMarks } from '../mail/marks';
 import type { Account, Tab } from '../mail/types';
 import { Icon } from '../shell/Icon';
+import { INK } from '../theme/color';
 import {
   CORNERS,
   DEFAULT_SETTINGS,
@@ -32,12 +33,12 @@ type Props = {
 const capital = (text: string) => text[0]!.toUpperCase() + text.slice(1);
 const FONT_NAMES: Record<Settings['font'], string> = { hyperlegible: 'Easy to read', system: 'System', serif: 'Serif' };
 const ACCENTS: [string, string][] = [
-  ['Ink', '#333333'],
+  ['Ink', INK],
   ['Bill orange', '#b34700'],
   ['Postbox red', '#b3262e'],
-  ['Plum', '#8f2468'],
+  ['Wine', '#7a1f3d'],
   ['Violet', '#6b45b5'],
-  ['Teal', '#0b6670'],
+  ['Olive', '#5f6b00'],
   ['Green', '#2d5a3d'],
   ['Airmail blue', '#2252a8'],
 ];
@@ -75,6 +76,7 @@ export function SettingsPage({ settings, accounts, marks, tabNames, onChange, on
     (next ? keep : resetAll).current?.focus();
   }
 
+  const ownAccent = !ACCENTS.some(([, color]) => color === settings.accent);
   const look = (id: string, index: number) => settings.accounts[id] ?? defaultLook(index);
   const setLook = (id: string, next: AccountLook) => onChange({ accounts: { ...settings.accounts, [id]: next } });
 
@@ -103,9 +105,10 @@ export function SettingsPage({ settings, accounts, marks, tabNames, onChange, on
                   onClick={() => onChange({ accent: color })}
                 />
               ))}
-              <label className="own-color">
+              <label className={`own-color${ownAccent ? ' chosen' : ''}`}>
                 <input type="color" value={settings.accent} onChange={(event) => onChange({ accent: event.target.value })} />
                 Your own
+                {ownAccent && <span className="sr-only"> (in use)</span>}
               </label>
             </div>
           ),
@@ -182,7 +185,7 @@ export function SettingsPage({ settings, accounts, marks, tabNames, onChange, on
               label="Inbox tabs"
               options={HIDEABLE_TABS.map((tab) => ({ id: tab, name: tabNames[tab], on: !settings.hiddenTabs.includes(tab) }))}
               onChange={(tab, on) =>
-                onChange({ hiddenTabs: on ? settings.hiddenTabs.filter((t) => t !== tab) : [...settings.hiddenTabs, tab] })
+                onChange({ hiddenTabs: HIDEABLE_TABS.filter((t) => (t === tab ? !on : settings.hiddenTabs.includes(t))) })
               }
             />
           ),
@@ -194,7 +197,7 @@ export function SettingsPage({ settings, accounts, marks, tabNames, onChange, on
               label="Message list"
               options={[
                 { id: 'preview' as const, name: 'Preview text', on: settings.list.preview },
-                { id: 'edges' as const, name: 'Account edge', on: settings.list.edges },
+                { id: 'edges' as const, name: 'Account mark', on: settings.list.edges },
                 { id: 'accountName' as const, name: 'Account name', on: settings.list.accountName },
               ]}
               onChange={(id, on) => onChange({ list: { ...settings.list, [id]: on } })}
@@ -276,7 +279,8 @@ export function SettingsPage({ settings, accounts, marks, tabNames, onChange, on
             })}
           </section>
         ))}
-        {!shown.length && <p>No setting matches. Try a shorter word.</p>}
+        {/* Always here, because a screen reader says only what changes inside it. */}
+        <div role="status">{!shown.length && <p>No setting matches. Try a shorter word.</p>}</div>
         <div className="reset-all">
           {asking ? (
             <>

@@ -56,6 +56,7 @@
     "license": "Apache-2.0",
     "licenseFile": "../../LICENSE",
     "resources": {
+      "../../LICENSE": "LICENSE.txt",
       "../../NOTICE": "NOTICE.txt",
       "../src/theme/fonts/OFL.txt": "OFL.txt",
       "../dist/licenses-page.md": "licenses-page.md",

@@ -11,11 +11,12 @@ export const FOLDER_NAMES: Record<Folder, string> = {
   spam: 'Spam',
   trash: 'Trash',
 };
-const COMBINED: Folder[] = ['inbox', 'drafts', 'sent', 'archive'];
+/** The folders that every account has together. */
+const COMBINED = { inbox: 'All inboxes', drafts: 'All drafts', sent: 'All sent', archive: 'All archived' };
 const PER_ACCOUNT: Folder[] = ['inbox', 'drafts', 'sent', 'archive', 'spam', 'trash'];
 
 export function folderTitle({ account, folder }: FolderRef, accounts: Account[]): string {
-  if (account === 'all') return folder === 'inbox' ? 'All inboxes' : `All ${FOLDER_NAMES[folder].toLowerCase()}`;
+  if (account === 'all') return COMBINED[folder as keyof typeof COMBINED];
   return `${FOLDER_NAMES[folder]}, ${accounts.find((a) => a.id === account)?.name ?? ''}`;
 }
 
@@ -70,8 +71,8 @@ export function Navigation({ accounts, marks, current, unread, closed, onClosedC
       </button>
       <nav aria-label="Folders">
         <h3 className="label nav-label">All accounts</h3>
-        <ul>
-          {COMBINED.map((folder) => item({ account: 'all', folder }, folderTitle({ account: 'all', folder }, accounts)))}
+        <ul aria-label="All accounts">
+          {(Object.keys(COMBINED) as (keyof typeof COMBINED)[]).map((folder) => item({ account: 'all', folder }, COMBINED[folder]))}
           {later('Reminders', 'reminders')}
           {later('Scheduled', 'scheduled')}
         </ul>
@@ -93,7 +94,7 @@ export function Navigation({ accounts, marks, current, unread, closed, onClosedC
                   <span className="cut">{account.name}</span>
                 </button>
               </h3>
-              {open && <ul>{PER_ACCOUNT.map((folder) => item({ account: account.id, folder }, FOLDER_NAMES[folder]))}</ul>}
+              {open && <ul aria-label={account.name}>{PER_ACCOUNT.map((folder) => item({ account: account.id, folder }, FOLDER_NAMES[folder]))}</ul>}
             </div>
           );
         })}

@@ -1,6 +1,6 @@
 import { DEFAULT_LAYOUT, parseLayout, type Layout } from '../layout/layout';
 import type { Tab } from '../mail/types';
-import { isColor } from '../theme/color';
+import { INK, isColor } from '../theme/color';
 
 export const MODES = ['system', 'light', 'dark'] as const;
 export const DENSITIES = ['compact', 'comfortable', 'roomy'] as const;
@@ -35,7 +35,7 @@ export type Settings = {
 
 export const DEFAULT_SETTINGS: Settings = {
   mode: 'system',
-  accent: '#333333',
+  accent: INK,
   textSize: 100,
   font: 'hyperlegible',
   density: 'comfortable',
@@ -108,6 +108,12 @@ export function saveSettings(before: Settings, after: Settings): void {
     // Nothing usable is stored yet.
   }
   localStorage.setItem(KEY, JSON.stringify({ ...stored, ...Object.fromEntries(changed.map((key) => [key, after[key]])) }));
+}
+
+/** `next`, with every part that says the same as before kept as it was, so nothing is drawn again for it. */
+export function keepSame(before: Settings, next: Settings): Settings {
+  const kept = (Object.keys(next) as (keyof Settings)[]).filter((key) => JSON.stringify(next[key]) === JSON.stringify(before[key]));
+  return { ...next, ...Object.fromEntries(kept.map((key) => [key, before[key]])) };
 }
 
 /** Calls back when another window saves settings. Returns how to stop. */

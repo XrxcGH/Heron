@@ -29,12 +29,14 @@ type Props = {
   /** Shows which account each row belongs to, by account id. Null in a single account's folder. */
   accounts: AccountMarks | null;
   isUnread(conversation: Conversation): boolean;
+  /** The conversation on screen, when it was unread until it was opened. A screen reader still says so. */
+  justRead: string | null;
   onSelect(id: string): void;
   onOpen(id: string): void;
 };
 
 export function MessageList(props: Props) {
-  const { label, conversations, selectedId, density, textSize, wide, show, now, accounts, isUnread, onSelect, onOpen } = props;
+  const { label, conversations, selectedId, density, textSize, wide, show, now, accounts, isUnread, justRead, onSelect, onOpen } = props;
   const listId = useId();
   const scroller = useRef<HTMLDivElement>(null);
   const height = rowHeight(density, wide ? 1 : show.preview ? 3 : 2, textSize);
@@ -61,9 +63,15 @@ export function MessageList(props: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversations]);
 
+  const lastHeight = useRef(height);
   useLayoutEffect(() => {
+    const first = Math.floor((virtual.scrollOffset ?? 0) / lastHeight.current);
+    const changed = lastHeight.current !== height;
+    lastHeight.current = height;
     virtual.measure();
     if (selected >= 0) virtual.scrollToIndex(selected, { align: 'center' });
+    // The row that was first in view stays first.
+    else if (changed) scroller.current?.scrollTo({ top: first * height });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [height]);
 
@@ -120,6 +128,7 @@ export function MessageList(props: Props) {
               now={now}
               selected={item.index === selected}
               unread={isUnread(conversation)}
+              justRead={conversation.id === justRead}
               account={accounts?.[conversation.accountId] ?? null}
               show={show}
               onSelect={onSelect}
@@ -142,6 +151,7 @@ type RowProps = {
   now: number;
   selected: boolean;
   unread: boolean;
+  justRead: boolean;
   account: AccountMark | null;
   show: Settings['list'];
   onSelect(id: string): void;
@@ -149,9 +159,12 @@ type RowProps = {
 };
 
 const Row = memo(function Row(props: RowProps) {
-  const { id, conversation, position, total, top, height, now, selected, unread, account, show, onSelect, onOpen } = props;
-  const { messages, subject, starred } = conversation;
+  const { id, conversation, position, total, top, height, now, selected, unread, justRead, account, show, onSelect, onOpen } = props;
+  const { messages, subject, starred, folder } = conversation;
   const latest = messages.at(-1)!;
+  // In Sent and Drafts, every message is from the same person: whoever is reading.
+  const outgoing = folder === 'sent' || folder === 'drafts';
+  const who = outgoing ? `To ${latest.to.map((person) => person.name).join(', ')}` : latest.from.name;
   const attached = messages.some((message) => message.attachment);
   return (
     <div
@@ -169,8 +182,8 @@ const Row = memo(function Row(props: RowProps) {
     >
       {account && show.edges && <span className={`edge ${account.className}`} style={account.style} aria-hidden="true" />}
       {/* A screen reader reads the row's own text, so marks that are only drawn also have words. */}
-      {unread && <span className="sr-only">Unread, </span>}
-      <span className="row-from cut">{latest.from.name}</span>
+      {(unread || justRead) && <span className="sr-only">Unread, </span>}
+      <span className="row-from cut">{who}</span>
       {messages.length > 1 && (
         <span className="row-count">
           {messages.length}
@@ -184,6 +197,11 @@ const Row = memo(function Row(props: RowProps) {
           </span>
         )}
         {attached && <Mark icon="clip" words="Has attachment, " />}
+        {account && (show.edges || show.accountName) && (
+          <span className="tile" style={account.style} aria-hidden="true">
+            {account.letter}
+          </span>
+        )}
         {account && <span className={show.accountName ? 'row-account cut' : 'sr-only'}>{account.name} </span>}
         <span className="row-date">{shortDate(latest.date, now)}</span>
       </span>

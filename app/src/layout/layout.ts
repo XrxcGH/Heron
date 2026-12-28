@@ -69,19 +69,21 @@ export function arrangePanes(layout: Layout, view: Layout['view'], messageOpen: 
     : isBefore(layout, 'nav', anchor) ? ['nav', ...content]
     : [...content, 'nav'];
   if (view === 'single') return { panes: besideNav([messageOpen ? 'reading' : 'list'], 'list'), stacked: false, single: true };
-  if (layout.hidden.includes('list')) return { panes: besideNav(['reading'], 'reading'), stacked: false, single: false };
+  // At the bottom, the folders keep to the side of the list, which is where they are when it shows.
+  if (layout.hidden.includes('list')) return { panes: besideNav(['reading'], layout.reading === 'bottom' ? 'list' : 'reading'), stacked: false, single: false };
   if (layout.reading === 'right') return { panes: layout.order.filter((id) => !layout.hidden.includes(id)), stacked: false, single: false };
   const content: PaneId[] = isBefore(layout, 'list', 'reading') ? ['list', 'reading'] : ['reading', 'list'];
   return { panes: besideNav(content, 'list'), stacked: true, single: false };
 }
 
-/** Swaps two panes. The folders move past the list and the reading pane together when those share one place. */
-export function swapPanes(layout: Layout, a: PaneId, b: PaneId, { stacked, single }: Arrangement): Layout {
-  if (!stacked && !single) return { ...layout, order: layout.order.map((id) => (id === a ? b : id === b ? a : id)) };
+/** Swaps two panes. The folders move past the list and the reading pane together when those share one place, or one is hidden. */
+export function swapPanes(layout: Layout, a: PaneId, b: PaneId, { panes, stacked, single }: Arrangement): Layout {
+  if (!stacked && !single && panes.includes('list')) return { ...layout, order: layout.order.map((id) => (id === a ? b : id === b ? a : id)) };
   const content = layout.order.filter((id) => id !== 'nav');
   const movesNav = a === 'nav' || b === 'nav';
   if (!movesNav) content.reverse();
-  return { ...layout, order: isBefore(layout, 'nav', 'list') !== movesNav ? ['nav', ...content] : [...content, 'nav'] };
+  const navFirst = panes.includes('nav') ? panes[0] === 'nav' : isBefore(layout, 'nav', 'list');
+  return { ...layout, order: navFirst !== movesNav ? ['nav', ...content] : [...content, 'nav'] };
 }
 
 /** Moves a pane past its neighbor on the screen. At the edge, it returns the same layout. */
@@ -89,6 +91,18 @@ export function movePane(layout: Layout, id: PaneId, direction: -1 | 1, drawn: A
   const line = drawn.stacked ? drawn.panes.filter((pane) => pane !== (id === 'nav' ? 'reading' : 'nav')) : drawn.panes;
   const neighbor = line[line.indexOf(id) + direction];
   return line.includes(id) && neighbor ? swapPanes(layout, id, neighbor, drawn) : layout;
+}
+
+/** Where the reading pane is in relation to the list. Null when it is before the list, where someone moved it. */
+export function readingPlace(layout: Layout): 'right' | 'bottom' | 'off' | null {
+  if (layout.view === 'single') return 'off';
+  return isBefore(layout, 'reading', 'list') && !layout.hidden.includes('list') ? null : layout.reading;
+}
+
+/** Puts the reading pane after the list, at its right or below it. */
+export function placeReading(layout: Layout, reading: Layout['reading']): Layout {
+  const order = isBefore(layout, 'reading', 'list') ? layout.order.flatMap((id) => (id === 'reading' ? [] : id === 'list' ? [id, 'reading' as const] : [id])) : layout.order;
+  return { ...layout, order, view: 'panes', reading };
 }
 
 export function togglePane(layout: Layout, id: PaneId): Layout {
@@ -126,11 +140,14 @@ export function resizePane(layout: Layout, key: SizeKey, px: number): Layout {
   return { ...layout, sizes: { ...layout.sizes, [key]: clampSize(key, px) } };
 }
 
+/** `most` is the largest each size can be here. */
+export type Fit = Pick<Layout, 'sizes' | 'view'> & { tight: boolean; most: Layout['sizes'] };
+
 /**
  * What to draw in a window of this size. Stored sizes stay as they are, so a pane gets its width back when the window
  * grows. When the panes cannot all fit, a message takes the place of the list. When it is `tight`, even the folders do.
  */
-export function fitLayout(layout: Layout, width: number, height: number, textScale = 1): Pick<Layout, 'sizes' | 'view'> & { tight: boolean } {
+export function fitLayout(layout: Layout, width: number, height: number, textScale = 1): Fit {
   const navShown = !layout.hidden.includes('nav');
   const listShown = !layout.hidden.includes('list');
   const beside = layout.reading === 'right';
@@ -145,13 +162,19 @@ export function fitLayout(layout: Layout, width: number, height: number, textSca
 
   const navMax = width - (single ? leastList : contentMin);
   const navWidth = navShown ? clamp(layout.sizes.nav, nav.min, navMax) : 0;
+  const most = {
+    nav: clamp(navMax, nav.min, nav.max),
+    reading: clamp(width - navWidth - listMin, reading.min, reading.max),
+    readingHeight: clamp(height - LIST_MIN_HEIGHT, readingHeight.min, readingHeight.max),
+  };
   return {
     view: single ? 'single' : 'panes',
     tight,
+    most,
     sizes: {
       nav: navShown ? navWidth : layout.sizes.nav,
-      reading: clamp(layout.sizes.reading, reading.min, width - navWidth - listMin),
-      readingHeight: clamp(layout.sizes.readingHeight, readingHeight.min, height - LIST_MIN_HEIGHT),
+      reading: clamp(layout.sizes.reading, reading.min, most.reading),
+      readingHeight: clamp(layout.sizes.readingHeight, readingHeight.min, most.readingHeight),
     },
   };
 }

@@ -8,6 +8,7 @@ import { missingTokens, styleProblems } from './check-source.mjs';
 import { ITEMS } from './checklist.mjs';
 import { LIMITS } from './limits.mjs';
 import { gateProblems } from './release-gate.mjs';
+import { hiddenText } from './text-shows.mjs';
 import { problemsIn } from './writing.mjs';
 
 const read = (file) => readFileSync(join(import.meta.dirname, file), 'utf8');
@@ -68,6 +69,16 @@ test('an allowed exception needs a reason', async () => {
   assert.ok((await rulesFor('<button data-ui-ok="padding-sides:" style="padding:0 12px 0 4px">Save</button>')).includes('padding-sides'));
 });
 
+test('text-shows catches selected text that a contrast theme hides', async () => {
+  const themed = await browser.newPage({ viewport: { width: 400, height: 200 }, forcedColors: 'active' });
+  const chosen = (style) => `<!doctype html><p style="font:14px/20px Arial;background:Highlight;color:HighlightText;${style}">Chosen message</p><p>Another one</p>`;
+  await themed.setContent(chosen(''));
+  assert.deepEqual((await hiddenText(themed)).map((f) => f.text), ['Chosen message']);
+  await themed.setContent(chosen('forced-color-adjust:none'));
+  assert.deepEqual(await hiddenText(themed), []);
+  await themed.close();
+});
+
 test('every rule in the code is on the checklist, and every scripted rule exists', () => {
   const code = ['page-checks.js', 'run.mjs', 'behavior.mjs'].map(read).join('\n');
   const used = new Set([...code.matchAll(/\b(?:add|note)\('([\w-]+)'/g)].map((m) => m[1]));
@@ -87,9 +98,10 @@ test('writing rules catch faults and pass clean text', async () => {
 });
 
 test('source rules catch raw values and pass tokens', () => {
-  const bad = ['a{color:#123456}', 'a{padding:6px 2px}', 'a{gap:10px}', 'a{font-size:13px}', 'a{color:white}', 'a{margin-left:-5px}', 'a{background:url(https://x.example.com/a.png)}', 'a{color:var(--nope)}', 'a{forced-color-adjust:none}', '.tile,.row{forced-color-adjust:none}'];
+  const bad = ['a{color:#123456}', 'a{padding:6px 2px}', 'a{gap:10px}', 'a{font-size:13px}', 'a{color:white}', 'a{margin-left:-5px}', 'a{background:url(https://x.example.com/a.png)}', 'a{color:var(--nope)}', 'a{forced-color-adjust:none}', '.tile,.row{forced-color-adjust:none}', '.row{forced-color-adjust:none;color:HighlightText}'];
   for (const css of bad) assert.equal(styleProblems(css, false, new Set(['--text'])).length > 0, true, css);
   assert.deepEqual(styleProblems('a{color:var(--text);padding:0 var(--space-2);border:1px solid var(--text);margin:0 auto}', false, new Set(['--text', '--space-2'])), []);
+  assert.deepEqual(styleProblems('.row{forced-color-adjust:none;background:Highlight;color:HighlightText}', false), []);
   assert.equal(styleProblems(':root{--accent:#2563eb}', true).length, 1);
   assert.deepEqual(missingTokens(":root[data-theme='light']{--a:1;--b:2}:root[data-theme='dark']{--a:1}"), ['--b is set in only one of light and dark.']);
 });

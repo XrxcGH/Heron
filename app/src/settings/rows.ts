@@ -11,7 +11,7 @@ export const ROWS: Record<RowId, { title: string; about: string; words: string }
   },
   accent: {
     title: 'Accent color',
-    about: 'Marks what is selected and what can be pressed. Heron adjusts any color until it can be read.',
+    about: 'Marks what is selected, focused, or unread. Heron adjusts any color until it can be read.',
     words: 'theme highlight custom',
   },
   textSize: {
@@ -46,7 +46,7 @@ export const ROWS: Record<RowId, { title: string; about: string; words: string }
   },
   list: {
     title: 'Message list',
-    about: 'What each row shows. Edges and account names appear where accounts are combined.',
+    about: 'What each row shows. Account marks and names appear where accounts are combined.',
     words: 'preview snippet stripe rows details',
   },
   layout: {

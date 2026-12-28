@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { page, userEvent } from 'vitest/browser';
+import { cdp, page, userEvent } from 'vitest/browser';
 import { App } from './App';
+import { sampleMail } from './mail/sample';
 import { render, settle, unmount } from './test/render';
 
 const pane = (name: string) => document.querySelector<HTMLElement>(`section[aria-label="${name}"]`);
@@ -233,10 +234,10 @@ describe('a very small window', () => {
     await settle();
     expect(order()).toEqual(['Folders']);
     expect(document.activeElement?.getAttribute('aria-current')).toBe('page');
-    await page.getByRole('button', { name: 'All archive' }).click();
+    await page.getByRole('button', { name: 'All archived' }).click();
     await settle();
     expect(order()).toEqual(['Message list']);
-    expect(focused()).toBe('All archive');
+    expect(focused()).toBe('All archived');
     rows()[0]!.click();
     await settle();
     expect(order()).toEqual(['Reading pane']);
@@ -353,8 +354,8 @@ describe('reading', () => {
     await render(<App />);
     await page.getByRole('tab', { name: /Newsletters/ }).click();
     expect(page.getByRole('listbox', { name: 'All inboxes, Newsletters' }).query()).not.toBeNull();
-    await page.getByRole('button', { name: 'All archive' }).click();
-    expect(page.getByRole('listbox', { name: 'All archive' }).query()).not.toBeNull();
+    await page.getByRole('button', { name: 'All archived' }).click();
+    expect(page.getByRole('listbox', { name: 'All archived' }).query()).not.toBeNull();
     expect(document.querySelector('[role="tablist"]')).toBeNull();
   });
 });
@@ -446,7 +447,7 @@ describe('settings', () => {
     const root = document.documentElement;
     const before = getComputedStyle(root).getPropertyValue('--accent');
     await openSettings();
-    await page.getByRole('button', { name: 'Plum' }).click();
+    await page.getByRole('button', { name: 'Wine' }).click();
     await page.getByRole('radio', { name: '150%' }).click({ force: true });
     await page.getByRole('radio', { name: 'Square' }).click({ force: true });
     await page.getByRole('group', { name: 'Pattern for Home' }).getByRole('button', { name: 'Thin line' }).click();
@@ -564,4 +565,363 @@ describe('settings', () => {
     await settle();
     expect(rows()[0]!.offsetHeight).toBe(100);
   });
+});
+
+const row = (words: string) => [...document.querySelectorAll<HTMLElement>('[role="menu"] button')].find((item) => item.textContent!.includes(words))!;
+async function search(words: string) {
+  await userEvent.keyboard(`{Control>}f{/Control}${words}{Enter}`);
+  await settle();
+  await settle();
+}
+async function resize(width: number, height = 800) {
+  await page.viewport(width, height);
+  await settle();
+  await settle();
+}
+/** Asks the browser itself, for what a page cannot change. */
+const browser = (method: string, params: object) => (cdp() as unknown as { send(method: string, params: object): Promise<unknown> }).send(method, params);
+
+describe('room for the panes', () => {
+  it('offers each place for the reading pane only where it fits', async () => {
+    await page.viewport(650, 800);
+    store({ layout: { reading: 'bottom' } });
+    await render(<App />);
+    expect(order()).toHaveLength(3);
+    await page.getByRole('button', { name: 'View', exact: true }).click();
+    expect(row('at the right').getAttribute('aria-disabled')).toBe('true');
+    expect(row('at the bottom').getAttribute('aria-disabled')).toBeNull();
+    store({});
+    await render(<App />);
+    expect(order()).toHaveLength(2);
+    await menu('View', 'Reading pane at the bottom');
+    expect(order()).toHaveLength(3);
+  });
+
+  it('puts the reading pane after the list when a place is chosen', async () => {
+    await render(<App />);
+    await menu('Reading pane options', 'Move left');
+    await page.getByRole('button', { name: 'View', exact: true }).click();
+    expect(row('at the right').getAttribute('aria-checked')).toBe('false');
+    row('at the bottom').click();
+    await settle();
+    expect(order()).toEqual(['Folders', 'Message list', 'Reading pane']);
+  });
+
+  it('measures the window while Settings is open', async () => {
+    await page.viewport(600, 800);
+    await render(<App />);
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    expect(document.querySelector('[aria-label="Gmail-style view"]')!.getAttribute('aria-disabled')).toBe('true');
+    await resize(1280);
+    expect(document.querySelector('[aria-label="Gmail-style view"]')!.getAttribute('aria-disabled')).toBeNull();
+  });
+
+  it('puts the folders away when the window grows', async () => {
+    store({ textSize: 150 });
+    await page.viewport(480, 800);
+    await render(<App />);
+    await page.getByRole('button', { name: 'Folders', exact: true }).click();
+    await resize(1200);
+    await resize(480);
+    expect(order()).toEqual(['Message list']);
+  });
+
+  it('stores no more than a divider can show', async () => {
+    await render(<App />);
+    const line = divider('Resize the reading pane');
+    line.focus();
+    await userEvent.keyboard('{End}');
+    await settle();
+    expect(line.getAttribute('aria-valuenow')).toBe(line.getAttribute('aria-valuemax'));
+    const width = pane('Reading pane')!.offsetWidth;
+    await resize(1920);
+    expect(pane('Reading pane')!.offsetWidth).toBe(width);
+  });
+});
+
+describe('focus is never lost', () => {
+  it.each([
+    ['.nav [aria-current]', 'show or hide folders'],
+    ['.message-list', 'show or hide the message list'],
+    ['.reading-scroll', 'gmail'],
+  ])('after a command removes %s', async (place, command) => {
+    await render(<App />);
+    list().focus();
+    await userEvent.keyboard('{ArrowDown}');
+    document.querySelector<HTMLElement>(place)!.focus();
+    await search(command);
+    expect(document.querySelector(place)).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('after a command leaves Settings', async () => {
+    await render(<App />);
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    document.querySelector<HTMLElement>('.settings-find')!.focus();
+    await search('three panes');
+    expect(focused()).toBe('All inboxes, People');
+  });
+
+  it.each([
+    ['.message-list', true, 100, 1280, 650],
+    ['.reading-scroll', false, 100, 1280, 650],
+    ['.nav [aria-current]', false, 150, 1000, 600],
+  ])('when the window folds %s', async (place, click, textSize, from, to) => {
+    store({ textSize });
+    await page.viewport(from, 800);
+    await render(<App />);
+    if (click) rows()[2]!.click();
+    list().focus();
+    if (!click) await userEvent.keyboard('{ArrowDown}');
+    document.querySelector<HTMLElement>(place)!.focus();
+    await resize(to);
+    expect(document.querySelector(place)).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('but a new window takes no focus', async () => {
+    await render(<App />);
+    expect(document.activeElement).toBe(document.body);
+  });
+});
+
+describe('what a row says', () => {
+  it('still says unread when the keyboard reaches a message', async () => {
+    await render(<App />);
+    const at = rows().findIndex((r) => r.classList.contains('unread'));
+    list().focus();
+    for (let i = 0; i <= at; i++) await userEvent.keyboard('{ArrowDown}');
+    await settle();
+    const active = () => document.getElementById(list().getAttribute('aria-activedescendant')!)!;
+    const id = active().id;
+    expect(active().classList.contains('unread')).toBe(false);
+    expect(active().textContent).toMatch(/^Unread, /);
+    await userEvent.keyboard('{ArrowDown}');
+    await settle();
+    expect(document.getElementById(id)!.textContent).not.toMatch(/^Unread, /);
+  });
+
+  it.each([[1280, 800, 100], [1000, 640, 100], [480, 480, 100], [1000, 640, 150]])('shows the account at %i by %i and %i percent', async (width, height, textSize) => {
+    store({ textSize });
+    await page.viewport(width, height);
+    await render(<App />);
+    for (const r of rows()) expect(r.querySelector<HTMLElement>('.tile')!.offsetWidth).toBeGreaterThanOrEqual(18);
+  });
+
+  it('names the recipient in Sent and Drafts', async () => {
+    await render(<App />);
+    for (const name of ['All sent', 'All drafts']) {
+      await page.getByRole('button', { name }).click();
+      await settle();
+      const names = rows().map((r) => r.querySelector('.row-from')!.textContent!);
+      expect(names.every((n) => /^To /.test(n) && !n.includes('Sam Rivera')), name).toBe(true);
+    }
+  });
+
+  it('counts unread conversations once each, and one less after reading', async () => {
+    await render(<App />);
+    const count = (at: string) => parseInt(document.querySelector(`${at} .count, ${at} .nav-count`)!.textContent!.replace(',', ''));
+    const inbox = count('.nav-item[aria-current]');
+    const tab = count('.tabs [aria-selected="true"]');
+    const box = sampleMail(2_000, Date.now()).conversations.filter((c) => c.folder === 'inbox' && c.messages.some((m) => !m.read));
+    expect(inbox).toBe(box.length);
+    expect(tab).toBe(box.filter((c) => c.tab === 'people').length);
+    rows().find((r) => r.classList.contains('unread'))!.click();
+    await settle();
+    expect(count('.nav-item[aria-current]')).toBe(inbox - 1);
+    expect(count('.tabs [aria-selected="true"]')).toBe(tab - 1);
+  });
+});
+
+describe('small windows', () => {
+  it.each([[1000, 640, 150], [480, 480, 100]])('shows the subject and the pane title at %i by %i and %i percent', async (width, height, textSize) => {
+    store({ textSize });
+    await page.viewport(width, height);
+    await render(<App />);
+    rows().find((r) => r.textContent!.includes('Lunch on Friday?'))!.click();
+    await settle();
+    const subject = document.querySelector('.reading-subject')!.getBoundingClientRect();
+    expect(subject.top).toBeGreaterThanOrEqual(document.querySelector('.pane-reading .pane-head')!.getBoundingClientRect().bottom);
+    expect(subject.bottom).toBeLessThan(document.querySelector('.reading-scroll')!.getBoundingClientRect().top + 1);
+    const title = document.querySelector('.pane-reading .pane-title')!;
+    expect(title.scrollWidth).toBeLessThanOrEqual(title.clientWidth);
+  });
+
+  it.each([
+    [840, 640, 150, 'right'],
+    [900, 600, 150, 'right'],
+    [1280, 800, 100, 'bottom'],
+    [1280, 800, 150, 'bottom'],
+  ])('leaves room for the message at %i by %i, %i percent, and the pane at the %s', async (width, height, textSize, reading) => {
+    store({ textSize, layout: { reading, sizes: { nav: 224, reading: 280, readingHeight: 160 } } });
+    await page.viewport(width, height);
+    await render(<App />);
+    rows().find((r) => r.textContent!.includes('Draft of the annual report'))!.click();
+    await settle();
+    const all = document.querySelector<HTMLElement>('.reading')!;
+    const bottom = pane('Reading pane')!.getBoundingClientRect().bottom;
+    expect(document.querySelector<HTMLElement>('.reading-scroll')!.clientHeight).toBeGreaterThanOrEqual((65 * textSize) / 100);
+    expect(all.getBoundingClientRect().bottom).toBeLessThanOrEqual(bottom + 0.5);
+    all.scrollTop = all.scrollHeight;
+    expect(document.querySelector('.reading-actions')!.getBoundingClientRect().bottom).toBeLessThanOrEqual(bottom + 0.5);
+  });
+
+  it('shows a short subject whole in a narrow, short pane', async () => {
+    store({ textSize: 150 });
+    await page.viewport(900, 600);
+    await render(<App />);
+    rows().find((r) => r.textContent!.includes('Lunch on Friday?'))!.click();
+    await settle();
+    const subject = document.querySelector('.reading-subject')!;
+    expect(subject.scrollWidth).toBeLessThanOrEqual(subject.clientWidth);
+  });
+
+  it.each([[480, 480], [700, 480]])('opens Keyboard shortcuts at the top at %i by %i', async (width, height) => {
+    store({ textSize: 150 });
+    await page.viewport(width, height);
+    await render(<App />);
+    await menu('Help', 'Keyboard shortcuts');
+    const dialog = document.querySelector('dialog')!.getBoundingClientRect();
+    const [title, close] = ['h2', 'dialog .btn'].map((at) => document.querySelector(at === 'h2' ? 'dialog h2' : at)!.getBoundingClientRect());
+    expect(title!.top).toBeGreaterThanOrEqual(dialog.top);
+    expect(close!.bottom).toBeLessThanOrEqual(dialog.bottom);
+    expect(document.querySelector('.dialog-body')!.scrollTop).toBe(0);
+  });
+
+  it.each([[2560, 100], [1920, 100], [1280, 100], [1000, 100], [1280, 150]])('centers the search box at %i pixels and %i percent', async (width, textSize) => {
+    store({ textSize });
+    await page.viewport(width, 800);
+    await render(<App />);
+    const box = document.querySelector('.search')!.getBoundingClientRect();
+    expect(Math.abs((box.left + box.right) / 2 - width / 2)).toBeLessThanOrEqual(1);
+    expect(box.width).toBeGreaterThan(200);
+  });
+});
+
+describe('the computer changes', () => {
+  it('follows the system between light and dark', async () => {
+    const set = (value: string) => browser('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value }] });
+    try {
+      await set('light');
+      await render(<App />);
+      expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+      await set('dark');
+      await vi.waitFor(() => expect(document.documentElement.getAttribute('data-theme')).toBe('dark'));
+    } finally {
+      await set('');
+    }
+  });
+
+  it('shows times in a new time zone once the window is looked at', async () => {
+    const set = (timezoneId: string) => browser('Emulation.setTimezoneOverride', { timezoneId });
+    try {
+      await set('America/Los_Angeles');
+      window.dispatchEvent(new Event('focus'));
+      await render(<App />);
+      rows()[0]!.click();
+      await settle();
+      const time = () => document.querySelector('.message:last-child .message-date')!.textContent;
+      const before = time();
+      await set('Asia/Tokyo');
+      window.dispatchEvent(new Event('focus'));
+      await settle();
+      expect(time()).not.toBe(before);
+    } finally {
+      await set('');
+      window.dispatchEvent(new Event('focus'));
+    }
+  });
+});
+
+describe('details in Settings', () => {
+  const openSettings = () => page.getByRole('button', { name: 'Settings', exact: true }).click();
+
+  it('announces that no setting matches', async () => {
+    await render(<App />);
+    await openSettings();
+    const status = document.querySelector('.settings [role="status"]')!;
+    expect(status.textContent).toBe('');
+    await page.getByRole('textbox', { name: 'Find a setting' }).fill('zzzz');
+    expect(status.isConnected).toBe(true);
+    expect(status.textContent).toContain('No setting matches');
+  });
+
+  it('shows that an accent of your own is in use', async () => {
+    store({ accent: '#00ff66' });
+    await render(<App />);
+    await openSettings();
+    expect(document.querySelector('.own-color.chosen')!.textContent).toContain('in use');
+    await page.getByRole('button', { name: 'Ink' }).click();
+    expect(document.querySelector('.own-color.chosen')).toBeNull();
+  });
+
+  it('shows focus on an accent of your own', async () => {
+    store({ accent: '#7a0019' });
+    await render(<App />);
+    await openSettings();
+    const input = document.querySelector<HTMLElement>('.own-color input')!;
+    const before = getComputedStyle(input).boxShadow;
+    [...document.querySelectorAll<HTMLElement>('.colors .color')].at(-1)!.focus();
+    await userEvent.keyboard('{Tab}');
+    expect(document.activeElement).toBe(input);
+    // Wider than the ring of the chosen color, which reaches 5 pixels out.
+    expect(getComputedStyle(input).boxShadow).toContain('0px 0px 0px 9px');
+    expect(before).not.toContain('9px');
+  });
+
+  it('stores hidden tabs in one order', async () => {
+    await render(<App />);
+    await openSettings();
+    await page.getByRole('checkbox', { name: 'Promotions' }).click();
+    await page.getByRole('checkbox', { name: 'Updates' }).click();
+    expect(JSON.parse(localStorage.getItem('heron.settings')!).hiddenTabs).toEqual(['updates', 'promotions']);
+  });
+
+  it('draws each pattern sample like the edge it stands for', async () => {
+    await render(<App />);
+    const width = document.querySelector<HTMLElement>('.edge')!.offsetWidth;
+    await openSettings();
+    for (const swatch of document.querySelectorAll<HTMLElement>('.swatch')) expect(swatch.offsetWidth).toBe(width);
+  });
+
+  it('resets the accent, account marks, and layout with everything else', async () => {
+    store({ accent: '#b3262e', accounts: { home: { color: '#112233', pattern: 4 } }, layout: { order: ['list', 'reading', 'nav'] } });
+    await render(<App />);
+    expect(order()[0]).toBe('Message list');
+    await openSettings();
+    await page.getByRole('button', { name: 'Reset all settings' }).click();
+    await page.getByRole('button', { name: 'Reset all settings' }).click();
+    expect(focused()).toBe('Reset all settings');
+    await page.getByRole('button', { name: 'Back to mail' }).click();
+    expect(order()[0]).toBe('Folders');
+    expect(JSON.parse(localStorage.getItem('heron.settings')!)).toMatchObject({ accent: '#333333', accounts: {} });
+  });
+
+  it('keeps the place in the list when another window changes a color', async () => {
+    store({ hiddenTabs: ['updates'] });
+    await render(<App />);
+    list().scrollTop = 20_000;
+    await settle();
+    store({ hiddenTabs: ['updates'], accent: '#b3262e' });
+    window.dispatchEvent(new StorageEvent('storage', { key: 'heron.settings' }));
+    await settle();
+    expect(list().scrollTop).toBe(20_000);
+  });
+});
+
+it('lines up the button for quoted text with the message', async () => {
+  await render(<App />);
+  rows().find((r) => r.textContent!.includes('Lunch on Friday?'))!.click();
+  await settle();
+  const left = (node: Node) => {
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    return range.getBoundingClientRect().left;
+  };
+  expect(Math.abs(left(document.querySelector('.message-body p:nth-child(2)')!) - left(document.querySelector('.message-body .btn')!))).toBeLessThan(0.6);
+});
+
+it('names each list of folders after its account', async () => {
+  await render(<App />);
+  expect([...document.querySelectorAll('.nav ul')].map((list) => list.getAttribute('aria-label'))).toEqual(['All accounts', 'Studio', 'Home', 'Garden club']);
 });
