@@ -820,7 +820,7 @@ describe('small windows', () => {
     expect(focused()).toBe('Show the whole subject');
     // With more room, the button goes away, but focus stays in the message.
     await userEvent.keyboard('{Enter}');
-    await resize(1920);
+    await resize(1920, 1100);
     await userEvent.keyboard('{Enter}');
     await settle();
     expect(document.querySelector('.reading-heading button')).toBeNull();
