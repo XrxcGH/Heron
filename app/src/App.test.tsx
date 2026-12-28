@@ -447,7 +447,7 @@ describe('settings', () => {
     const root = document.documentElement;
     const before = getComputedStyle(root).getPropertyValue('--accent');
     await openSettings();
-    await page.getByRole('button', { name: 'Wine' }).click();
+    await page.getByRole('button', { name: 'Plum' }).click();
     await page.getByRole('radio', { name: '150%' }).click({ force: true });
     await page.getByRole('radio', { name: 'Square' }).click({ force: true });
     await page.getByRole('group', { name: 'Pattern for Home' }).getByRole('button', { name: 'Thin line' }).click();
@@ -626,6 +626,21 @@ describe('room for the panes', () => {
     expect(order()).toEqual(['Message list']);
   });
 
+  it('keeps to the limits of the window when it changes in the middle of a drag', async () => {
+    await render(<App />);
+    const line = divider('Resize the reading pane');
+    line.setPointerCapture = () => {};
+    const { x, y } = line.getBoundingClientRect();
+    const fire = (type: string, clientX: number) => line.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1, button: 0, clientX, clientY: y }));
+    fire('pointerdown', x);
+    fire('pointermove', x - 10);
+    await resize(1000);
+    fire('pointermove', x - 600);
+    fire('lostpointercapture', x - 600);
+    await settle();
+    expect(JSON.parse(localStorage.getItem('heron.settings')!).layout.sizes.reading).toBe(pane('Reading pane')!.offsetWidth);
+  });
+
   it('stores no more than a divider can show', async () => {
     await render(<App />);
     const line = divider('Resize the reading pane');
@@ -701,6 +716,21 @@ describe('what a row says', () => {
     expect(document.getElementById(id)!.textContent).not.toMatch(/^Unread, /);
   });
 
+  it('stops saying unread once the conversation has left the screen', async () => {
+    await render(<App />);
+    const words = rows().find((r) => r.classList.contains('unread'))!;
+    const id = words.id;
+    words.click();
+    await settle();
+    expect(document.getElementById(id)!.textContent).toMatch(/^Unread, /);
+    for (const tab of ['updates', 'people']) {
+      document.querySelector<HTMLElement>(`.tab-${tab}`)!.click();
+      await settle();
+    }
+    expect(document.querySelector('.row[aria-selected="true"]')!.id).toBe(id);
+    expect(document.getElementById(id)!.textContent).not.toMatch(/^Unread, /);
+  });
+
   it.each([[1280, 800, 100], [1000, 640, 100], [480, 480, 100], [1000, 640, 150]])('shows the account at %i by %i and %i percent', async (width, height, textSize) => {
     store({ textSize });
     await page.viewport(width, height);
@@ -760,10 +790,66 @@ describe('small windows', () => {
     await settle();
     const all = document.querySelector<HTMLElement>('.reading')!;
     const bottom = pane('Reading pane')!.getBoundingClientRect().bottom;
-    expect(document.querySelector<HTMLElement>('.reading-scroll')!.clientHeight).toBeGreaterThanOrEqual((65 * textSize) / 100);
+    const scroll = document.querySelector('.reading-scroll')!.getBoundingClientRect();
+    expect(scroll.height).toBeGreaterThanOrEqual((65 * textSize) / 100);
+    if (reading === 'bottom') expect(document.querySelector('.message-body p:nth-child(2)')!.getBoundingClientRect().bottom).toBeLessThanOrEqual(scroll.bottom);
     expect(all.getBoundingClientRect().bottom).toBeLessThanOrEqual(bottom + 0.5);
     all.scrollTop = all.scrollHeight;
     expect(document.querySelector('.reading-actions')!.getBoundingClientRect().bottom).toBeLessThanOrEqual(bottom + 0.5);
+  });
+
+  it('shows the rest of a long subject with the keyboard', async () => {
+    store({ textSize: 150, layout: { sizes: { nav: 224, reading: 1200, readingHeight: 380 } } });
+    await page.viewport(900, 600);
+    await render(<App />);
+    rows().find((r) => r.textContent!.includes('Lunch on Friday?'))!.click();
+    await settle();
+    expect(document.querySelector('.reading-heading button')).toBeNull();
+    rows().find((r) => r.textContent!.includes('Draft of the annual report'))!.click();
+    await settle();
+    await settle();
+    const subject = document.querySelector('.reading-subject')!;
+    expect(subject.scrollWidth).toBeGreaterThan(subject.clientWidth);
+    document.querySelector<HTMLElement>('.reading-heading button')!.focus();
+    await userEvent.keyboard('{Enter}');
+    await settle();
+    expect(subject.scrollWidth).toBeLessThanOrEqual(subject.clientWidth);
+    expect(focused()).toBe('Show less of the subject');
+    await userEvent.keyboard('{Enter}');
+    await settle();
+    expect(focused()).toBe('Show the whole subject');
+    // With more room, the button goes away, but focus stays in the message.
+    await userEvent.keyboard('{Enter}');
+    await resize(1920);
+    await userEvent.keyboard('{Enter}');
+    await settle();
+    expect(document.querySelector('.reading-heading button')).toBeNull();
+    expect(focused()).toBe('Conversation');
+  });
+
+  it.each([[1280, 100], [1920, 100], [1920, 150]])('lines up the account with the messages at %i pixels and %i percent', async (width, textSize) => {
+    store({ textSize, layout: { reading: 'bottom' } });
+    await page.viewport(width, 800);
+    await render(<App />);
+    rows().find((r) => r.textContent!.includes('Lunch on Friday?'))!.click();
+    await settle();
+    const right = (at: string) => document.querySelector(at)!.getBoundingClientRect().right;
+    expect(Math.abs(right('.reading-account') - right('.message'))).toBeLessThanOrEqual(1);
+  });
+
+  it.each([[1000, 150], [1280, 150], [1600, 150], [950, 100], [1000, 100], [1280, 100], [901, 90]])('draws nothing over the text of a row in Gmail-style view at %i pixels and %i percent', async (width, textSize) => {
+    store({ textSize, layout: { view: 'single' } });
+    await page.viewport(width, 700);
+    await render(<App />);
+    for (const row of rows()) {
+      const boxes = ['.row-from', '.row-count', '.row-subject', '.row-snippet', '.row-marks'].map((at) => row.querySelector(at)?.getBoundingClientRect()).filter((box) => box !== undefined);
+      const edge = row.getBoundingClientRect().right;
+      boxes.forEach((a, index) => {
+        expect(a.right).toBeLessThanOrEqual(edge);
+        for (const b of boxes.slice(index + 1)) expect(a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1, row.textContent!).toBe(true);
+      });
+      expect(row.querySelector<HTMLElement>('.row-subject')!.offsetWidth).toBeGreaterThan(80);
+    }
   });
 
   it('shows a short subject whole in a narrow, short pane', async () => {

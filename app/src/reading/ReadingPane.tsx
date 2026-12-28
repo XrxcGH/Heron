@@ -33,7 +33,7 @@ export function ReadingPane({ account, conversation, unreadIds }: Props) {
   return (
     <div className="reading">
       <div className="reading-title">
-        <h3 className="reading-subject" title={subject}>{subject}</h3>
+        <Subject subject={subject} />
         <p className="reading-account">
           <span className="tile" style={account.style} aria-hidden="true">
             {account.letter}
@@ -64,6 +64,40 @@ export function ReadingPane({ account, conversation, unreadIds }: Props) {
           </button>
         ))}
       </div>
+    </div>
+  );
+}
+
+/** The subject, with a button to show the rest when it does not all fit. */
+function Subject({ subject }: { subject: string }) {
+  const [cut, setCut] = useState(false);
+  const [whole, setWhole] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(() => {
+    if (whole) return;
+    const element = heading.current!;
+    const measure = () => {
+      const now = element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight + 1;
+      // The button is about to go away, so its focus moves to the messages.
+      if (!now && element.nextElementSibling === document.activeElement) element.closest('.reading')!.querySelector<HTMLElement>('.reading-scroll')!.focus();
+      setCut(now);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [whole]);
+  const label = whole ? 'Show less of the subject' : 'Show the whole subject';
+  return (
+    <div className="reading-heading">
+      <h3 ref={heading} className={`reading-subject${whole ? ' whole' : ''}`} title={cut && !whole ? subject : undefined}>
+        {subject}
+      </h3>
+      {(cut || whole) && (
+        <button type="button" className="btn ghost icon-only" aria-expanded={whole} aria-label={label} title={label} onClick={() => setWhole(!whole)}>
+          <Icon name={whole ? 'up' : 'down'} />
+        </button>
+      )}
     </div>
   );
 }

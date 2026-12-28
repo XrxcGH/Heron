@@ -20,6 +20,20 @@
 .reading-scroll:focus-visible {
   box-shadow: inset 0 0 0 2px var(--accent);
 }
+.reading-heading {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.reading-heading .btn {
+  flex: none;
+  /* Level with the first line of the subject. */
+  margin-block: calc((1.25 * var(--t-h2) - var(--control-h-sm)) / 2);
+}
+.reading-heading .btn .icon {
+  translate: 0 var(--mark-drop);
+}
 .reading-subject {
   display: -webkit-box;
   max-width: 76ch;
@@ -38,12 +52,17 @@
   .reading-title {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: var(--space-3);
+    /* As wide as the messages, so the account lines up with their edge. */
+    max-width: calc(860px + 2 * var(--space-5));
     padding: var(--space-2) var(--space-5);
+  }
+  .reading-heading .btn {
+    margin-block: calc((1.25 * var(--t-h3) - var(--control-h-sm)) / 2);
   }
   .reading-title .reading-subject {
     display: block;
-    flex: 1;
     min-width: 0;
     margin: 0;
     padding: 0;
@@ -51,6 +70,9 @@
     font-size: var(--t-h3);
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .reading-title .reading-subject.whole {
+    white-space: normal;
   }
 }
 /* The letter still shows which account it is. */
@@ -63,7 +85,11 @@
     clip-path: inset(50%);
   }
 }
+.reading-subject.whole {
+  display: block;
+}
 .reading-account {
+  flex: none;
   display: flex;
   align-items: center;
   gap: var(--space-2);

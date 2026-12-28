@@ -17,6 +17,8 @@ const PATHS = {
   more: 'M8 3.5v.1M8 8v.1M8 12.5v.1',
   grip: 'M6 4v.1M6 8v.1M6 12v.1M10 4v.1M10 8v.1M10 12v.1',
   chevron: 'M6 4l4 4-4 4',
+  down: 'M4 6l4 4 4-4',
+  up: 'M4 10l4-4 4 4',
   back: 'M9 3.5 4.5 8 9 12.5M5 8h8',
   panes: 'M2 3h12v10H2zM6 3v10M10 3v10',
   single: 'M2 3h12v10H2zM6 3v10',

@@ -10,7 +10,6 @@ import {
   placeReading,
   readingPlace,
   resizePane,
-  SIZE_LIMITS,
   swapPanes,
   togglePane,
   type Layout,
@@ -203,12 +202,12 @@ export function App() {
   }
   // Reading a message marks it read, whichever way it was reached.
   const visible = page === 'mail' && selected !== null && (!single || messageOpen) ? selected.id : null;
-  const [opened, setOpened] = useState<{ id: string; unreadIds: string[] } | null>(null);
+  const [opened, setOpened] = useState<{ id: string; unreadIds: string[]; justRead: boolean } | null>(null);
   if (visible !== null && opened?.id !== visible) {
     const unread = readIds.has(visible) ? [] : selected!.messages.filter((m) => !m.read).map((m) => m.id);
-    setOpened({ id: visible, unreadIds: unread });
+    setOpened({ id: visible, unreadIds: unread, justRead: unread.length > 0 });
     if (unread.length) setReadIds(new Set(readIds).add(visible));
-  }
+  } else if (visible === null && opened?.justRead) setOpened({ ...opened, justRead: false });
 
   function backToList() {
     setMessageOpen(false);
@@ -375,6 +374,8 @@ export function App() {
   );
 
   const scope = folder.account;
+  // One line per conversation needs room for the names, the marks, and enough of the subject.
+  const wide = single && size.width - (drawn.panes.includes('nav') ? fit.sizes.nav : 0) >= 760 * textScale;
   const list = () => pane(
     'list',
     folderTitle(folder, box.accounts),
@@ -403,11 +404,11 @@ export function App() {
           density={settings.density}
           textSize={settings.textSize}
           show={settings.list}
-          wide={single && size.width > 900}
+          wide={wide}
           now={now}
           accounts={folder.account === 'all' ? marks : null}
           isUnread={isUnread}
-          justRead={visible !== null && opened?.id === visible && opened.unreadIds.length ? visible : null}
+          justRead={opened?.justRead ? opened.id : null}
           onSelect={setSelectedId}
           onOpen={openMessage}
         />
@@ -481,10 +482,10 @@ export function App() {
         pane={id}
         orientation={below ? 'horizontal' : 'vertical'}
         value={px}
-        min={SIZE_LIMITS[key].min}
+        min={fit.least[key]}
         max={fit.most[key]}
         direction={growDirection(drawn, id)}
-        onResize={(next) => setLayout((l) => resizePane(l, key, Math.min(next, fit.most[key])))}
+        onResize={(next) => setLayout((l) => resizePane(l, key, Math.min(Math.max(next, fit.least[key]), fit.most[key])))}
       />
     );
   }

@@ -17,11 +17,13 @@ export type Layout = {
 };
 
 export const LIST_MIN = 240;
+/** Heights are for the default text size, and grow with it. */
 export const LIST_MIN_HEIGHT = 140;
 export const SIZE_LIMITS: Record<SizeKey, { min: number; max: number }> = {
   nav: { min: 180, max: 420 },
   reading: { min: 280, max: 2400 },
-  readingHeight: { min: 160, max: 1600 },
+  /** Room for the subject, the actions, and a line of the message. */
+  readingHeight: { min: 240, max: 1600 },
 };
 
 export const DEFAULT_LAYOUT: Layout = {
@@ -101,6 +103,12 @@ export function readingPlace(layout: Layout): 'right' | 'bottom' | 'off' | null 
 
 /** Puts the reading pane after the list, at its right or below it. */
 export function placeReading(layout: Layout, reading: Layout['reading']): Layout {
+  if (readingPlace(layout) === reading) return layout;
+  if (layout.hidden.includes('list')) {
+    // Only the folders and the reading pane are seen, so the folders stay on the side they are on.
+    const navFirst = isBefore(layout, 'nav', layout.view === 'single' || layout.reading === 'bottom' ? 'list' : 'reading');
+    return { ...layout, order: navFirst ? ['nav', 'list', 'reading'] : ['list', 'reading', 'nav'], view: 'panes', reading };
+  }
   const order = isBefore(layout, 'reading', 'list') ? layout.order.flatMap((id) => (id === 'reading' ? [] : id === 'list' ? [id, 'reading' as const] : [id])) : layout.order;
   return { ...layout, order, view: 'panes', reading };
 }
@@ -140,8 +148,8 @@ export function resizePane(layout: Layout, key: SizeKey, px: number): Layout {
   return { ...layout, sizes: { ...layout.sizes, [key]: clampSize(key, px) } };
 }
 
-/** `most` is the largest each size can be here. */
-export type Fit = Pick<Layout, 'sizes' | 'view'> & { tight: boolean; most: Layout['sizes'] };
+/** `least` and `most` are the limits of each size here. */
+export type Fit = Pick<Layout, 'sizes' | 'view'> & { tight: boolean; least: Layout['sizes']; most: Layout['sizes'] };
 
 /**
  * What to draw in a window of this size. Stored sizes stay as they are, so a pane gets its width back when the window
@@ -154,27 +162,31 @@ export function fitLayout(layout: Layout, width: number, height: number, textSca
   const leastList = LIST_MIN * textScale;
   const listMin = listShown ? leastList : 0;
   const { nav, reading, readingHeight } = SIZE_LIMITS;
+  const listMinHeight = Math.round(LIST_MIN_HEIGHT * textScale);
+  const readingMinHeight = Math.round(readingHeight.min * Math.max(textScale, 1));
   const contentMin = beside ? listMin + reading.min : Math.max(listMin, reading.min);
   const tooNarrow = width < (navShown ? nav.min : 0) + contentMin;
-  const tooShort = !beside && listShown && height < LIST_MIN_HEIGHT + readingHeight.min;
+  const tooShort = !beside && listShown && height < listMinHeight + readingMinHeight;
   const tight = navShown && width < nav.min * textScale + leastList;
   const single = layout.view === 'single' || tooNarrow || tooShort || tight;
 
   const navMax = width - (single ? leastList : contentMin);
   const navWidth = navShown ? clamp(layout.sizes.nav, nav.min, navMax) : 0;
+  const least = { nav: nav.min, reading: reading.min, readingHeight: readingMinHeight };
   const most = {
     nav: clamp(navMax, nav.min, nav.max),
     reading: clamp(width - navWidth - listMin, reading.min, reading.max),
-    readingHeight: clamp(height - LIST_MIN_HEIGHT, readingHeight.min, readingHeight.max),
+    readingHeight: clamp(height - listMinHeight, readingMinHeight, readingHeight.max),
   };
   return {
     view: single ? 'single' : 'panes',
     tight,
+    least,
     most,
     sizes: {
       nav: navShown ? navWidth : layout.sizes.nav,
       reading: clamp(layout.sizes.reading, reading.min, most.reading),
-      readingHeight: clamp(layout.sizes.readingHeight, readingHeight.min, most.readingHeight),
+      readingHeight: clamp(layout.sizes.readingHeight, readingMinHeight, most.readingHeight),
     },
   };
 }

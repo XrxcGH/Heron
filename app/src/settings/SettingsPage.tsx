@@ -3,7 +3,7 @@ import { flushSync } from 'react-dom';
 import { defaultLook, PATTERNS, type AccountMarks } from '../mail/marks';
 import type { Account, Tab } from '../mail/types';
 import { Icon } from '../shell/Icon';
-import { INK } from '../theme/color';
+import { ACCENTS } from '../theme/color';
 import {
   CORNERS,
   DEFAULT_SETTINGS,
@@ -32,16 +32,6 @@ type Props = {
 
 const capital = (text: string) => text[0]!.toUpperCase() + text.slice(1);
 const FONT_NAMES: Record<Settings['font'], string> = { hyperlegible: 'Easy to read', system: 'System', serif: 'Serif' };
-const ACCENTS: [string, string][] = [
-  ['Ink', INK],
-  ['Bill orange', '#b34700'],
-  ['Postbox red', '#b3262e'],
-  ['Wine', '#7a1f3d'],
-  ['Violet', '#6b45b5'],
-  ['Olive', '#5f6b00'],
-  ['Green', '#2d5a3d'],
-  ['Airmail blue', '#2252a8'],
-];
 
 type Row = { id: RowId; /** More words that find it. */ words?: string; control: ReactNode; stacked?: boolean };
 

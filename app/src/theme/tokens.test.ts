@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { accountMarks, defaultLook } from '../mail/marks';
 import { MODE_COLORS } from './applyTheme';
-import { accentColors, contrast, INK, mix, readable } from './color';
+import { ACCENTS, accentColors, contrast, INK, mix, readable } from './color';
 
 const src = join(import.meta.dirname, '..');
 const css = readFileSync(join(src, 'theme/tokens.css'), 'utf8');
@@ -15,7 +15,7 @@ function tokens(mode: string): Record<string, string> {
 
 const SURFACES = ['bg', 'bg-2', 'panel', 'panel-2', 'panel-hover', 'accent-soft'];
 /** Colors that are hard to read somewhere: very pale, very dark, very bright, and gray. */
-const CHOSEN = ['#fffbcc', '#ffff00', '#ffffff', '#000000', '#0a0a0a', '#00ff00', '#ff00ff', '#808080', '#2252a8', '#b3262e', '#2d5a3d', '#b34700'];
+const CHOSEN = ['#fffbcc', '#ffff00', '#ffffff', '#000000', '#0a0a0a', '#00ff00', '#ff00ff', '#808080', ...ACCENTS.map(([, color]) => color)];
 const TABS = ['people', 'updates', 'newsletters', 'promotions'].map((tab) => `tab-${tab}`);
 
 /** How different two colors look (OKLab). Under about 0.05, they pass for the same. */
@@ -61,6 +61,17 @@ describe.each(['light', 'dark'] as const)('%s mode', (mode) => {
     const shown = Object.values(accountMarks(accounts, {}, MODE_COLORS[mode])).map((mark) => (mark.style as Record<string, string>)['--account']!);
     shown.forEach((color, index) => {
       for (const other of [...shown.slice(index + 1), ...TABS.map((tab) => t[tab]!)]) expect(difference(color, other), `${color} and ${other}`).toBeGreaterThan(0.06);
+    });
+  });
+  it('offers accents that differ from each other, the inbox tabs, the accounts, and warnings', () => {
+    const accounts = Array.from({ length: 8 }, (_, index) => ({ id: String(index), name: 'A', address: 'a@example.com' }));
+    const marks = Object.values(accountMarks(accounts, {}, MODE_COLORS[mode])).map((mark) => (mark.style as Record<string, string>)['--account']!);
+    const shown = ACCENTS.map(([name, color]) => ({ name, color: accentColors(color, MODE_COLORS[mode]).accent }));
+    shown.forEach(({ name, color }, index) => {
+      // Ink and the People tab are both neutral on purpose. The tab also has an icon and a word.
+      const tabs = TABS.filter((tab) => name !== 'Ink' || tab !== 'tab-people').map((tab) => t[tab]!);
+      const others = [...shown.slice(index + 1).map((other) => other.color), ...marks, ...tabs, t.good!, t.warn!, t.bad!];
+      for (const other of others) expect(difference(color, other), `${name} (${color}) and ${other}`).toBeGreaterThan(0.06);
     });
   });
   it('leaves a color alone when it can be read, and keeps white and black gray', () => {

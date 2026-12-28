@@ -42,6 +42,8 @@ export function combos(quick) {
     make('compact-large', 1000, 640, { textSize: 150, density: 'compact', font: 'serif' }),
     make('bottom-pane', 1280, 800, { layout: { order: ['nav', 'list', 'reading'], hidden: [], reading: 'bottom', view: 'panes' } }),
     make('single-view', 1280, 800, { mode: 'dark', layout: { order: ['nav', 'list', 'reading'], hidden: [], reading: 'right', view: 'single' } }),
+    make('single-view-large', 1000, 700, { textSize: 150, mode: 'dark', layout: { order: ['nav', 'list', 'reading'], hidden: [], reading: 'right', view: 'single' } }),
+    make('single-view-narrow', 950, 700, { mode: 'dark', layout: { order: ['nav', 'list', 'reading'], hidden: [], reading: 'right', view: 'single' } }),
     make('panes-reversed', 1280, 800, { layout: { order: ['reading', 'list', 'nav'], hidden: [], reading: 'right', view: 'panes' } }),
     ...EXTREME.flatMap((accent) => ['light', 'dark'].map((mode) => make(`accent-${accent.slice(1)}-${mode}`, 1280, 800, { mode, accent }))),
   ];

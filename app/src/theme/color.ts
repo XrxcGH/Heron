@@ -51,6 +51,18 @@ export function readable(color: string, surfaces: string[], ink: string, least: 
 /** The accent Heron starts with. Where it is too dark to read, the text color takes its place. */
 export const INK = '#333333';
 
+/** The accents to choose from. None looks like an inbox tab, a default account color, or a warning, in either mode. */
+export const ACCENTS: [string, string][] = [
+  ['Ink', INK],
+  ['Bill orange', '#b35e00'],
+  ['Postbox red', '#e4002c'],
+  ['Plum', '#481848'],
+  ['Rose', '#d6008f'],
+  ['Straw', '#867235'],
+  ['Sage', '#4a7f6a'],
+  ['Airmail blue', '#007cae'],
+];
+
 export type ModeColors = { panel: string; ink: string; muted: string; on: string };
 
 /** The accent family: the color itself, a stronger one, a soft surface, and what goes on top of the color. */

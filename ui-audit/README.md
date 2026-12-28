@@ -5,7 +5,7 @@ Measures the real window against the UI checklist. It needs no person and no AI 
 | Command | What it does |
 |---|---|
 | `npm run audit:ui` | Opens the built app in seven looks and measures every screen. Run `npm run build` first |
-| `npm run audit:ui -- --full` | The same in 30 looks, with extreme colors. Every release needs it |
+| `npm run audit:ui -- --full` | The same in 32 looks, with extreme colors. Every release needs it |
 | `npm run check:source` | Finds raw colors and spacing, and checks spelling, grammar, and style |
 | `npm run test:audit` | Plants a fault for each page rule and proves that it is caught |
 | `npm run check:release` | Fails unless every rule a script cannot check is recorded for this version |

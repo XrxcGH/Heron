@@ -42,6 +42,16 @@ describe('moving panes', () => {
     expect(placeReading({ ...SINGLE, order: ['list', 'nav', 'reading'] }, 'right')).toMatchObject({ order: ['list', 'nav', 'reading'], view: 'panes' });
     expect([D, BOTTOM, SINGLE, { ...D, order: ['reading', 'nav', 'list'] as PaneId[] }].map(readingPlace)).toEqual(['right', 'bottom', 'off', null]);
   });
+  it('leaves the folders on their side when a place is chosen while the list is hidden', () => {
+    const layout: Layout = { ...D, order: ['reading', 'nav', 'list'], hidden: ['list'] };
+    expect(placeReading(layout, 'right')).toBe(layout);
+    for (const from of [layout, { ...layout, reading: 'bottom' as const }, { ...layout, view: 'single' as const }]) {
+      for (const place of ['right', 'bottom'] as const) {
+        const side = (l: Layout) => drawn(l).panes.indexOf('nav');
+        expect(side(placeReading(from, place)), `${from.view} ${from.reading} to ${place}`).toBe(side(from));
+      }
+    }
+  });
   it('keeps the folders on their side when the list and the reading pane swap in a column', () => {
     for (const order of [D.order, ['list', 'nav', 'reading'], ['list', 'reading', 'nav']] as PaneId[][]) {
       const before = { ...BOTTOM, order };
@@ -105,6 +115,17 @@ describe('sizes', () => {
   it('leaves the list more room when the text is large', () => {
     const fit = fitLayout(D, 1000, 800, 1.5);
     expect(1000 - fit.sizes.nav - fit.sizes.reading).toBeGreaterThanOrEqual(LIST_MIN * 1.5);
+  });
+  it('needs more height for the panes when the text is large', () => {
+    const small = resizePane(BOTTOM, 'readingHeight', 0);
+    expect(fitLayout(small, 1280, 800).sizes.readingHeight).toBe(240);
+    expect(fitLayout(small, 1280, 800, 1.5)).toMatchObject({ view: 'panes', sizes: { readingHeight: 360 }, least: { readingHeight: 360 }, most: { readingHeight: 590 } });
+    for (const scale of [0.9, 1, 1.1, 1.25, 1.5]) {
+      const { least } = fitLayout(small, 1280, 800, scale);
+      expect(resizePane(small, 'readingHeight', least.readingHeight).sizes.readingHeight).toBe(least.readingHeight);
+    }
+    expect(fitLayout(small, 1280, 569, 1.5).view).toBe('single');
+    expect(fitLayout(small, 1280, 380).view).toBe('panes');
   });
   it('shows one thing at a time when the panes cannot fit', () => {
     expect(fitLayout(D, 699, 800).view).toBe('single');

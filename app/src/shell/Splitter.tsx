@@ -1,4 +1,4 @@
-import type { KeyboardEvent, PointerEvent } from 'react';
+import { useEffect, useRef, type KeyboardEvent, type PointerEvent } from 'react';
 import type { PaneId } from '../layout/layout';
 
 const STEP = 16;
@@ -19,13 +19,18 @@ type Props = {
 
 export function Splitter({ label, pane, orientation, value, min, max, direction, onResize }: Props) {
   const vertical = orientation === 'vertical';
+  // The window may change size in the middle of a drag, and the limits with it.
+  const resize = useRef(onResize);
+  useEffect(() => {
+    resize.current = onResize;
+  });
 
   function onPointerDown(event: PointerEvent<HTMLDivElement>) {
     if (event.button !== 0) return;
     const handle = event.currentTarget;
     const start = vertical ? event.clientX : event.clientY;
     handle.setPointerCapture(event.pointerId);
-    const move = (e: globalThis.PointerEvent) => onResize(value + ((vertical ? e.clientX : e.clientY) - start) * direction);
+    const move = (e: globalThis.PointerEvent) => resize.current(value + ((vertical ? e.clientX : e.clientY) - start) * direction);
     const stop = () => {
       handle.removeEventListener('pointermove', move);
       handle.removeEventListener('lostpointercapture', stop);

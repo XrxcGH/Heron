@@ -97,8 +97,9 @@
   display: none;
 }
 
+/* A long subject gives way. The list is this wide only where all of it has room. */
 .wide .row {
-  grid-template: auto / calc(180px * var(--text-scale)) calc(24px * var(--text-scale)) minmax(0, max-content) minmax(calc(160px * var(--text-scale)), 1fr) auto;
+  grid-template: auto / calc(180px * var(--text-scale)) calc(24px * var(--text-scale)) minmax(0, max-content) minmax(calc(96px * var(--text-scale)), 1fr) auto;
 }
 .wide .row-from {
   grid-column: 1;
