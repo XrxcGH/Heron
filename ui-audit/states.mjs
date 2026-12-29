@@ -30,11 +30,12 @@ function standIn(document_) {
     },
     async invoke(command, values) {
       if (command === 'show_message') return { id: ++id, address: document_, links: ['https://example.net/plan'], waiting: !values.pictures, plain: false };
+      if (command === 'choose_updates') return { is: 'unknown' };
       if (command === 'plugin:event|listen') heard.set(values.event, calls[values.handler]);
       return 0;
     },
   };
-  window.__ask = (question) => heard.get('link')({ event: 'link', id: 0, payload: question });
+  window.__tell = (event, payload) => heard.get(event)({ event, id: 0, payload });
 }
 
 /** A message in a frame says how tall it is, and which link is under the pointer. */
@@ -148,12 +149,26 @@ async function frameStates(page, open, state) {
     ['mail address', { address: 'mailto:ana@example.com', names: null, unknown: false }],
     ['link that cannot open', { address: 'https://odd.example.net/', names: null, unknown: true }],
   ]) {
-    await page.evaluate((q) => window.__ask(q), question);
+    await page.evaluate((q) => window.__tell('link', q), question);
     await page.getByRole('dialog').waitFor();
     await state(`dialog: ${name}`);
     await page.keyboard.press('Escape');
     await page.getByRole('dialog').waitFor({ state: 'detached' });
   }
+  // An update, in the status bar and in Settings.
+  const update = (is) => page.evaluate((progress) => window.__tell('update', progress), { is, version: '10.20.30-beta.40' });
+  await update('offered');
+  await page.getByRole('button', { name: 'Download', exact: true }).waitFor();
+  await state('update offered');
+  await page.getByRole('button', { name: 'Download', exact: true }).click();
+  await update('downloading');
+  await state('update downloading');
+  await update('broken');
+  await state('update broken');
+  await openSettings(page);
+  await page.getByRole('radiogroup', { name: 'Updates' }).scrollIntoViewIfNeeded();
+  await update('ready');
+  await state('settings: update ready');
 }
 
 export async function openSettings(page) {
