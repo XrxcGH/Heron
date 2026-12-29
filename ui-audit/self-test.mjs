@@ -75,6 +75,20 @@ test('the open list of a search box may cover what is under it, and a closed one
   assert.ok((await rulesFor(search(false))).includes('control-covered'));
 });
 
+test('a covered control is found in a dialog, under a wide edge, and beside an ordinary one', async () => {
+  const over = 'position:absolute;left:0;top:0;width:30px;height:32px;background:#fff';
+  const dialog = (inner) => `<div role="dialog" aria-modal="true" aria-label="Ask" style="position:fixed;left:200px;top:100px;width:200px;height:100px;background:#fff">${inner}</div>`;
+  const edge = (style) => `<div role="separator" aria-label="Edge" style="position:absolute;top:0;height:200px;${style}"></div>`;
+  const found = async (html) => (await rulesFor(html)).includes('control-covered');
+  assert.ok(await found(dialog(`<button>Save this</button><div style="${over}"></div>`)));
+  assert.ok(!(await found(`<button style="position:absolute;left:210px;top:110px">Save this</button>${dialog('Text')}`)));
+  assert.ok(await found(`<button>Save this</button>${edge('left:0;width:30px')}`));
+  const thin = '<style>[role=separator]::after{content:"";position:absolute;inset:0 -5px}</style>';
+  const beside = (inner) => `${thin}<button style="position:absolute;left:41px">Save this</button>${edge('left:40px;width:1px')}${inner}`;
+  assert.ok(!(await found(beside(''))));
+  assert.ok(await found(beside('<div style="position:absolute;left:100px;top:0;width:40px;height:32px;background:#fff"></div>')));
+});
+
 test('an allowed exception needs a reason', async () => {
   assert.deepEqual(await rulesFor('<button data-ui-ok="padding-sides: room for a check mark" style="padding:0 12px 0 4px">Save</button>'), []);
   assert.ok((await rulesFor('<button data-ui-ok="padding-sides:" style="padding:0 12px 0 4px">Save</button>')).includes('padding-sides'));

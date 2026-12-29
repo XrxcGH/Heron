@@ -3,6 +3,7 @@ import { page, userEvent } from 'vitest/browser';
 import script from '../../src-tauri/src/frame.js?raw';
 import style from '../../src-tauri/src/frame.css?raw';
 import tokens from '../theme/tokens.css?raw';
+import addresses from './addresses.txt?raw';
 import { render, settle, unmount } from '../test/render';
 import { Menu } from '../shell/Menu';
 import '../shell/shell.css';
@@ -20,7 +21,7 @@ const document_ = (html: string) =>
 function made(html: string, more: Partial<Shown> = {}) {
   let id = 0;
   return {
-    show: vi.fn<Frames['show']>(async (_raw, _look, pictures) => ({ id: ++id, address: document_(html), links: [LINK], waiting: !pictures, ...more })),
+    show: vi.fn<Frames['show']>(async (_raw, _look, pictures) => ({ id: ++id, address: document_(html), links: [LINK], waiting: !pictures, plain: true, ...more })),
     hide: vi.fn<Frames['hide']>(),
     open: vi.fn<Frames['open']>(),
     onQuestion: () => () => {},
@@ -169,6 +170,69 @@ describe('a message in its frame', () => {
     await vi.waitFor(() => expect(frames.hide).toHaveBeenCalledWith(2));
   });
 
+  it('leaves a message with its own colors alone when the app gets dark', async () => {
+    const frames = made('x', { plain: false });
+    await draw(frames);
+    await vi.waitFor(() => expect(frame()).not.toBe(null));
+    const before = frame();
+    document.documentElement.setAttribute('data-theme', 'dark');
+    await settle();
+    await settle();
+    expect(frames.show).toHaveBeenCalledTimes(1);
+    expect(frame()).toBe(before);
+    // Another message is still shown.
+    await draw(frames, false, 'y');
+    await vi.waitFor(() => expect(frames.show.mock.lastCall![0]).toBe('y'));
+  });
+
+  it('shows all of the text that flows out of a part with a height', async () => {
+    await draw(made('<div style="height:100px"><div style="height:700px"></div></div>'));
+    await tall(700);
+    await draw(made('<div style="height:100px"><details><summary style="all:unset;display:block;height:20px;font-size:10px">more</summary><div style="height:400px"></div></details></div>'));
+    await tall(100);
+    await userEvent.click(page.frameLocator(page.elementLocator(frame()!)).getByText('more'));
+    await tall(420);
+  });
+
+  it('stays where the person scrolled to inside a very tall message', async () => {
+    const report = `<script>setTimeout(() => { scrollTo(0, 40000); document.querySelector('details').open = true; setTimeout(() => parent.postMessage({ at: scrollY }, '*'), 300); }, 300)</script>`;
+    const heard: { at?: number }[] = [];
+    const listen = (event: MessageEvent) => heard.push(event.data as { at?: number });
+    window.addEventListener('message', listen);
+    await draw(made(`<div style="height:50px"><div style="height:100000px"></div><details><summary>more</summary>text</details></div>${report}`));
+    const at = await vi.waitFor(() => heard.find((one) => one.at !== undefined)?.at ?? Promise.reject(new Error('no place yet')));
+    window.removeEventListener('message', listen);
+    expect(at).toBe(40000);
+  });
+
+  it('keeps the shape of tables and pictures', async () => {
+    const picture = (width: number, height: number, own = [width, height]) => `<img width="${width}" height="${height}" src="data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${own[0]}" height="${own[1]}"/>`)}">`;
+    const sizes = `<script>addEventListener('load', () => parent.postMessage({ sizes: [...document.querySelectorAll('img, td')].map((one) => [Math.round(one.getBoundingClientRect().width), Math.round(one.getBoundingClientRect().height)]) }, '*'))</script>`;
+    const heard: { sizes?: number[][] }[] = [];
+    const listen = (event: MessageEvent) => heard.push(event.data as { sizes?: number[][] });
+    window.addEventListener('message', listen);
+    await draw(made(`${picture(1600, 400)}<table cellpadding="0" cellspacing="0"><tr><td>${picture(600, 60)}</td><td>${'word '.repeat(200)}</td></tr></table>${picture(600, 1, [1, 1])}${picture(1, 30, [1, 1])}${sizes}`));
+    const found = await vi.waitFor(() => heard.find((one) => one.sizes)?.sizes ?? Promise.reject(new Error('no sizes yet')));
+    window.removeEventListener('message', listen);
+    expect(found[0]).toEqual([800, 200]);
+    expect(found[2]).toEqual([600, 60]);
+    // A dot that is drawn as a line or a space.
+    expect(found.slice(4)).toEqual([
+      [600, 1],
+      [1, 30],
+    ]);
+  });
+
+  it('writes addresses as the cleaner does, so that every link is found again', () => {
+    const link = document.createElement('a');
+    const all = addresses.trim().split('\n');
+    expect(all.length).toBeGreaterThan(500);
+    for (const address of all) {
+      link.href = address;
+      expect(link.href).toBe(address);
+    }
+  });
+
   it('says so when the message cannot be shown', async () => {
     await draw({ ...made('x'), show: () => Promise.reject(new Error('no')) });
     await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain('could not show this message'));
@@ -251,9 +315,9 @@ describe('a conversation with a message in a frame', () => {
 });
 
 describe('the question about a link', () => {
-  const ask = async (address: string, names: string | null) => {
+  const ask = async (address: string, names: string | null, unknown = false) => {
     const [open, close] = [vi.fn(), vi.fn()];
-    await render(<LinkDialog question={{ address, names }} onOpen={open} onClose={close} />);
+    await render(<LinkDialog question={{ address, names, unknown }} onOpen={open} onClose={close} />);
     return { open, close };
   };
 
@@ -263,6 +327,7 @@ describe('the question about a link', () => {
     const { open, close } = await ask('https://bad.example.net/login', 'bank.example.com');
     const text = document.querySelector('dialog')!.textContent;
     for (const part of ['bank.example.com', 'bad.example.net', 'https://bad.example.net/login']) expect(text).toContain(part);
+    expect([...document.querySelectorAll('dd')].map((one) => one.textContent)).toEqual(['bank.example.com', 'bad.example.net']);
     expect(document.activeElement?.textContent).toBe('Cancel');
     await userEvent.keyboard('{Enter}');
     expect(close).toHaveBeenCalledOnce();
@@ -288,6 +353,25 @@ describe('the question about a link', () => {
     expect(document.querySelector('dialog')!.textContent).toContain('without an address');
     expect(page.getByRole('button', { name: 'Copy address' }).query()).toBe(null);
     expect(document.activeElement?.textContent).toBe('Close');
+  });
+
+  it('shows hidden marks and plus signs in a mail address as they are', async () => {
+    for (const [address, text] of [
+      ['mailto:?to=ana+news@example.com', 'ana+news@example.com'],
+      ['mailto:ana%E2%80%AE@example.com', 'ana%E2%80%AE@example.com'],
+      ['mailto:ana%E2%80%8B%C2%A0b%C3%A9@example.com', 'ana%E2%80%8B%C2%A0b\u00e9@example.com'],
+    ]) {
+      await ask(address!, null);
+      expect(document.querySelector('.link-whole')!.textContent).toBe(text);
+    }
+  });
+
+  it('says when a link cannot open', async () => {
+    await ask('https://odd.example.net/', null, true);
+    const dialog = document.querySelector('dialog')!;
+    expect(dialog.textContent).toContain('Heron cannot open this link');
+    expect(dialog.textContent).toContain('https://odd.example.net/');
+    expect([...dialog.querySelectorAll('button')].map((button) => button.textContent)).toEqual(['Close']);
   });
 
   it('copies a mail address', async () => {

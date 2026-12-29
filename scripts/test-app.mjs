@@ -105,6 +105,15 @@ try {
   assert.equal(new Set(heard.filter((m) => m.height).map((m) => m.height)).size <= 3, true, 'the message keeps growing');
 
   step = 'attack from inside the frame';
+  // Each message gets the next number, so one that the frame shows by itself leaves a gap.
+  const nextNumber = () =>
+    page.evaluate(async () => {
+      const { invoke } = window.__TAURI_INTERNALS__;
+      const { id } = await invoke('show_message', { raw: 'x', look: { dark: false, accent: '#333333', scale: 1 }, pictures: false });
+      await invoke('hide_message', { id });
+      return id;
+    });
+  const number = await nextNumber();
   // As if the cleaner had failed: this runs in the frame itself.
   const attack = await frame.evaluate(async ([at, callPort]) => {
     window.stopped = [];
@@ -118,7 +127,14 @@ try {
       }
     };
     await attempt('invoke', () => window.__TAURI_INTERNALS__.invoke('open_link', { address: 'https://bad.example.net/login' }));
-    await attempt('invoke by request', () => fetch('http://ipc.localhost/open_link', { method: 'POST', body: '{}' }).then((r) => r.text()));
+    const show = { raw: 'x', look: { dark: false, accent: '#333333', scale: 1 }, pictures: false };
+    await attempt('invoke with an answer', () => window.__TAURI_INTERNALS__.invoke('show_message', show).then((shown) => shown.id));
+    await attempt('invoke by request', () => fetch('http://ipc.localhost/show_message', { method: 'POST', body: JSON.stringify(show) }).then((r) => r.text()));
+    // The other way that the library can use.
+    await attempt('invoke by message', () => {
+      window.ipc.postMessage(JSON.stringify({ cmd: 'show_message', callback: 1, error: 2, payload: show, options: {} }));
+      return Promise.reject(new Error('checked below'));
+    });
     await attempt('fetch', () => fetch(`${at}/fetch`).then((r) => r.text()));
     await attempt('beacon', () => (navigator.sendBeacon(`${at}/beacon`) ? Promise.reject(new Error('only queued')) : 'no'));
     await attempt('socket', () => new Promise((done, fail) => Object.assign(new WebSocket(at.replace('http', 'ws')), { onopen: done, onerror: () => fail(new Error('closed')) })));
@@ -138,6 +154,10 @@ try {
     return out;
   }, [at, callPort]);
   for (const [name, result] of Object.entries(attack)) assert.match(result, /^(refused|no$)/, `${name} worked: ${result}`);
+  assert.equal(await nextNumber(), number + 1, 'the frame used a command of the app');
+  // Silence is not a refusal, except where the number above has the answer.
+  const silent = Object.entries(attack).filter(([name, result]) => /no answer/.test(result) && !name.startsWith('invoke'));
+  assert.deepEqual(silent, [], 'the frame got no answer, so nothing is known');
   // The browser setting stops all of these too, so this shows that the policy does its part.
   const stopped = await frame.evaluate(() => window.stopped);
   for (const rule of ['connect-src', 'img-src']) assert.ok(stopped.includes(rule), `the content policy did not stop anything by ${rule}: ${stopped}`);
@@ -157,6 +177,8 @@ try {
     assert.match(await dialog.innerText(), /bank\.example\.com[\s\S]*bad\.example\.net/, how);
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     await dialog.waitFor({ state: 'detached' });
+    // A second click at once does nothing.
+    await wait(400);
   }
   await frame.getByText('Ana').click();
   await page.getByRole('dialog').getByText('ana@example.com').waitFor();
@@ -169,6 +191,19 @@ try {
   step = 'show the newsletter';
   // The sample newsletter, as people see it, in the frame of the app itself.
   await page.reload();
+  await page.getByRole('option').first().waitFor();
+  // The page that showed the message is gone, so the message is too.
+  const old = await page.evaluate(
+    (address) =>
+      new Promise((done) => {
+        const frame = Object.assign(document.createElement('iframe'), { src: address, name: 'old', onload: () => done(true) });
+        document.body.append(frame);
+      }),
+    shown.address,
+  );
+  assert.ok(old);
+  assert.equal(await page.frame({ name: 'old' }).evaluate(() => document.body.innerText), '', 'the old message is still there after a reload');
+  await page.evaluate(() => document.querySelector('iframe[name=old]').remove());
   await page.getByRole('tab', { name: /Newsletters/ }).click();
   await page.getByRole('option', { name: /What to plant this month/ }).first().click();
   const newsletter = page.locator('iframe.message-frame');

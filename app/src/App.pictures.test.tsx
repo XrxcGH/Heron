@@ -1,14 +1,15 @@
+import { act } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
-import type { Frames } from './reading/frames';
+import type { Frames, LinkQuestion } from './reading/frames';
 import { App } from './App';
 import { render, unmount } from './test/render';
 
 const frames = vi.hoisted(() => ({
-  show: vi.fn(async () => ({ id: 1, address: 'about:blank', links: [], waiting: false })),
+  show: vi.fn(async () => ({ id: 1, address: 'about:blank', links: [], waiting: false, plain: false })),
   hide: () => {},
-  open: () => {},
-  onQuestion: () => () => {},
+  open: vi.fn(),
+  onQuestion: vi.fn((_ask: (question: LinkQuestion) => void) => () => {}),
 }));
 const native = vi.hoisted(() => ({ quit: vi.fn(), setUnread: vi.fn() }));
 vi.mock('./native', () => ({ frames, ...native, setWindowMode: () => {} }));
@@ -58,4 +59,14 @@ it('tells the tray how many conversations are unread, and quits from the File me
   await page.getByRole('button', { name: 'File' }).click();
   await page.getByRole('menuitem', { name: 'Quit' }).click();
   expect(native.quit).toHaveBeenCalledOnce();
+});
+
+it('opens a link after the question, and only then', async () => {
+  await render(<App />);
+  const ask = frames.onQuestion.mock.lastCall![0];
+  await act(async () => ask({ address: 'https://bad.example.net/login', names: 'bank.example.com', unknown: false }));
+  expect(frames.open).not.toHaveBeenCalled();
+  await page.getByRole('button', { name: 'Open bad.example.net' }).click();
+  expect(frames.open).toHaveBeenCalledExactlyOnceWith('https://bad.example.net/login');
+  expect(document.querySelector('dialog')).toBe(null);
 });
