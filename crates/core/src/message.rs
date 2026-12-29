@@ -300,7 +300,18 @@ fn plain_address(address: &str) -> String {
 /// The ids in a References or In-Reply-To header. Old programs write a sentence around the id, with the address of a person in it.
 /// If that counted, unrelated replies to the same person would be joined.
 fn ids(header: &Header, people: &HashSet<String>) -> Vec<String> {
-    let value = String::from_utf8_lossy(header.raw_value());
+    let mut value = String::from_utf8_lossy(header.raw_value());
+    // Some programs encode a long id like the words of a subject.
+    if value.contains("=?") {
+        let subject = format!("Subject: {}\r\n\r\n", value.trim());
+        if let Some(text) = MessageParser::new()
+            .parse(&subject)
+            .and_then(|message| Some(message.subject()?.to_string()))
+        {
+            value = text.into();
+        }
+    }
+    let one = header.name() == HeaderName::InReplyTo;
     let (mut found, mut words, mut sentence) = (vec![], vec![], false);
     let mut unclosed = [false; 2];
     let mut rest = &value[..];
@@ -316,7 +327,8 @@ fn ids(header: &Header, people: &HashSet<String>) -> Vec<String> {
                 // Without its end, it goes up to the next one.
                 let end = rest[1..].find(['<', '>']).map_or(rest.len(), |end| end + 1);
                 let (id, after) = rest.split_at(end);
-                if !names_a_person(&words) {
+                // A list of references holds no person, whatever stands between its ids.
+                if !(one && names_a_person(&words)) {
                     found.extend(usable_id(&id[1..]));
                 }
                 words.clear();
@@ -361,7 +373,7 @@ fn ids(header: &Header, people: &HashSet<String>) -> Vec<String> {
     }
     found.retain(|id| !people.contains(&id.to_lowercase()));
     // In a sentence, the id is at the end. A list of references is never a sentence.
-    if sentence && found.len() > 1 && header.name() == HeaderName::InReplyTo {
+    if sentence && found.len() > 1 && one {
         found.drain(..found.len() - 1);
     }
     found
@@ -384,7 +396,7 @@ fn comment_end(text: &str) -> Option<usize> {
 }
 
 /// Whether what follows these words is an address, as in `message from Ana <ana@example.com>`, and not an id, as in
-/// `Your message of "Tue, 1 Dec" <m1@example.com>`.
+/// `Your message of "Tue, 1 Dec" <m1@example.com>`. Words in an unknown language are before an id.
 fn names_a_person(words: &[&str]) -> bool {
     #[rustfmt::skip]
     const DAYS_AND_MONTHS: [&str; 37] = [
@@ -392,37 +404,29 @@ fn names_a_person(words: &[&str]) -> bool {
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
         "january", "february", "march", "april", "june", "july", "august", "september", "october", "november", "december",
     ];
+    #[rustfmt::skip]
     const BEFORE_AN_ID: [&str; 12] = [
-        "message",
-        "message-id",
-        "id",
-        "mail",
-        "email",
-        "e-mail",
-        "letter",
-        "article",
-        "post",
-        "re",
-        "wrote",
-        "writes",
+        "message", "message-id", "id", "mail", "email", "e-mail", "letter", "article", "post", "re", "wrote", "writes",
     ];
     // What is left of a damaged id is not a name.
-    let words: Vec<String> = words
+    let words: Vec<&str> = words
         .iter()
         .filter(|word| !word.contains(['@', '>']))
-        .map(|word| word.trim_end_matches([':', '.']).to_lowercase())
+        .flat_map(|word| word.split(|c: char| c.is_whitespace() || "\",.:;".contains(c)))
+        .filter(|word| word.contains(char::is_alphanumeric))
         .collect();
-    let Some(last) = words.last() else {
+    let small: Vec<String> = words.iter().map(|word| word.to_lowercase()).collect();
+    if small.last().is_none_or(|last| BEFORE_AN_ID.contains(&last.as_str())) {
         return false;
-    };
-    let dated = words.iter().rposition(|word| word == "of").is_some_and(|of| {
-        let after = words[of + 1..].join(" ");
-        let year = |word: &str| word.len() == 4 && (word.starts_with("19") || word.starts_with("20"));
-        after
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|word| DAYS_AND_MONTHS.contains(&word) || year(word))
+    }
+    let from = small.iter().rposition(|word| word == "from" || word == "by");
+    let dated = small[from.map_or(0, |from| from + 1)..].iter().any(|word| {
+        let year = word.len() == 4 && (word.starts_with("19") || word.starts_with("20"));
+        year || DAYS_AND_MONTHS.contains(&word.as_str())
     });
-    !dated && !BEFORE_AN_ID.contains(&last.as_str())
+    // Without `from`, only a few words that all look like names are one.
+    let is_name = |word: &&str| word.starts_with(char::is_uppercase) && !word.contains(|c: char| c.is_numeric());
+    !dated && (from.is_some() || (words.len() <= 4 && words.iter().all(is_name)))
 }
 
 /// Cuts where the parser found the parts. Each piece starts where the last one ends, so no byte is lost or repeated.
@@ -472,8 +476,24 @@ fn is_the_text(place: usize, parts: &[MessagePart]) -> bool {
         return false;
     };
     let kind = parent.content_type().and_then(|kind| kind.subtype()).unwrap_or("");
+    // Two of the same type are not two forms of one text, so the later one is a file.
+    let type_of = |part: &MessagePart| {
+        let kind = part.content_type();
+        let sub = kind.and_then(|kind| kind.subtype()).unwrap_or("plain");
+        (
+            kind.map_or("text", |kind| kind.ctype()).to_lowercase(),
+            sub.to_lowercase(),
+        )
+    };
+    let again = || {
+        let own = type_of(&parts[place]);
+        let mut before = parts[..place]
+            .iter()
+            .filter(|part| part.parent().map(|p| p.id()) == Some(parent.id()));
+        before.any(|part| type_of(part) == own)
+    };
     // The first part of a related one is the text, and the others are its pictures.
-    kind.eq_ignore_ascii_case("alternative")
+    (kind.eq_ignore_ascii_case("alternative") && !again())
         || (kind.eq_ignore_ascii_case("related") && parts[place - 1].id() == parent.id())
 }
 
@@ -718,6 +738,18 @@ mod tests {
             ),
             ("In-Reply-To: <lunch@x> from Zoe <zoe@example.com>", vec!["lunch@x"]),
             ("In-Reply-To: Zoe Park <zoe@example.com>", vec![]),
+            ("In-Reply-To: Message of Tue, 1 Dec 2026 from <ANA@example.com>", vec![]),
+            ("In-Reply-To: \"Your message of Tue, 1 Dec\" <m1@x>", vec!["m1@x"]),
+            ("In-Reply-To: Your message dated 1 Dec 2026 <m1@x>", vec!["m1@x"]),
+            ("In-Reply-To: Your message on Tuesday <m1@x>", vec!["m1@x"]),
+            ("In-Reply-To: Ihre Nachricht vom Dienstag <m1@x>", vec!["m1@x"]),
+            ("In-Reply-To: Your message from Tuesday <m1@x>", vec!["m1@x"]),
+            ("In-Reply-To: . <m1@x>", vec!["m1@x"]),
+            ("In-Reply-To: =?utf-8?q?=3Cm1?=\r\n =?utf-8?q?=40x=3E?=", vec!["m1@x"]),
+            (
+                "References: <a@x><b@x>...<c@x> Zoe <d@x>",
+                vec!["a@x", "b@x", "c@x", "d@x"],
+            ),
             ("In-Reply-To: \"Park, Zoe\" <zoe@example.com>", vec![]),
             ("In-Reply-To: message from Zoe of 3 Tools <zoe@example.com>", vec![]),
             ("In-Reply-To: <zoe@example.com> wrote <m1@x>", vec!["m1@x"]),
@@ -799,9 +831,25 @@ mod tests {
         assert_eq!(about("Content-Type: application/pdf\r\n\r\nx"), (0, 1, "".into()));
         // Its place says that this is the text, whatever its name is.
         let named = "Content-Type: text/html; name=mail.html\r\nContent-Disposition: inline; filename=mail.html\r\n\r\n<p>Hi</p>";
-        for (inside, files) in [("alternative", 0), ("related", 1), ("mixed", 1)] {
+        for (inside, files) in [("alternative", 1), ("related", 1), ("mixed", 1)] {
             assert_eq!(about(&two(named, named).replace("mixed", inside)).1, files, "{inside}");
         }
+        let plain = "Content-Type: text/plain; name=mail.txt\r\n\r\nHi";
+        assert_eq!(about(&two(plain, named).replace("mixed", "alternative")).1, 0);
+        // A third one is not another form of the same text, and nobody would see it if it was not listed.
+        let notes = "Content-Type: text/plain; name=notes.txt\r\n\r\nNotes";
+        let three = two(plain, &format!("{named}\r\n--b\r\n{notes}")).replace("mixed", "alternative");
+        assert_eq!(attached(&same(three.as_bytes())), [("notes.txt", "text/plain", 5)]);
+        // The first part of a related one is its text, also in a type that the parser does not know.
+        let known = "Content-Type: text/markdown; name=a.md\r\n\r\nHi";
+        let related = two(known, image)
+            .replace("mixed", "related")
+            .replace("--b", "--c")
+            .replace("=b", "=c");
+        assert_eq!(
+            attached(&same(two("\r\nHi", &related).as_bytes())),
+            [("", "image/png", 1)]
+        );
         let asked = named.replace("inline", "attachment");
         assert_eq!(
             about(&two("\r\nHi", &asked).replace("mixed", "alternative")),

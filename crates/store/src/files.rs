@@ -855,8 +855,13 @@ mod tests {
                 BY_MESSAGE_ID,
                 &[
                     "message_by_message_id (account_id=? AND message_id=?)",
-                    "reference_by_target (account_id=? AND refers_to=?)",
+                    "reference_by_target (refers_to=? AND account_id=?)",
                 ][..],
+            ),
+            // What deleting a message does with its references.
+            (
+                "DELETE FROM reference WHERE message_id = 1 AND account_id = 1",
+                &["PRIMARY KEY (message_id=?)"],
             ),
             (PLACES, &["place_of_message (message_id=?)"]),
             (
