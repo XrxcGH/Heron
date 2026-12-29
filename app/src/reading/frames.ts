@@ -10,6 +10,8 @@ export type Shown = {
   links: string[];
   /** Whether pictures from the internet are left out. */
   waiting: boolean;
+  /** Whether it has no look of its own, so it follows the app. */
+  plain: boolean;
 };
 
 /** A link that needs an answer before it opens, or that Heron cannot open yet. */
@@ -17,6 +19,8 @@ export type LinkQuestion = {
   address: string;
   /** The other site that its text names. */
   names: string | null;
+  /** It is not in the message as Heron checked it, so it never opens. */
+  unknown: boolean;
 };
 
 /** The part of the app that cleans messages. A plain browser, as in tests, does not have it. */

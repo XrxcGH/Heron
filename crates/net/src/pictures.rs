@@ -5,12 +5,12 @@ use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
     header::ACCEPT,
     redirect::Policy,
-    Client,
+    Client, ClientBuilder,
 };
 use std::{
     error::Error,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::Arc,
     time::Duration,
 };
@@ -18,6 +18,9 @@ use tokio::{select, sync::Semaphore, time::timeout};
 use url::{Host, Url};
 
 const MOST_BYTES: usize = 20 << 20;
+/// A small file can say that it is huge, and showing it takes four bytes for each pixel. The photos of good cameras have
+/// up to 61 million.
+const MOST_PIXELS: u64 = 65_000_000;
 const LONGEST: Duration = Duration::from_secs(20);
 const REDIRECTS: usize = 5;
 const AT_ONCE: usize = 8;
@@ -32,9 +35,11 @@ pub struct Picture {
 }
 
 impl Picture {
-    /// `None` if the bytes are not a picture.
+    /// `None` if the bytes are not a picture, or one that takes too much memory to show.
     pub fn from_bytes(bytes: Vec<u8>) -> Option<Picture> {
-        kind(&bytes).map(|kind| Picture { kind, bytes })
+        let kind = kind(&bytes)?;
+        let (width, height) = size(&bytes)?;
+        (u64::from(width) * u64::from(height) <= MOST_PIXELS).then_some(Picture { kind, bytes })
     }
 }
 
@@ -107,7 +112,7 @@ impl Pictures {
     }
 
     fn with(limits: Limits, names: Arc<dyn Names>) -> Result<Pictures, Refused> {
-        let client = client(limits, names, false).map_err(|_| Refused::Failed)?;
+        let client = client(web::client(), limits, names).map_err(|_| Refused::Failed)?;
         Ok(Pictures {
             client,
             limits,
@@ -137,7 +142,7 @@ impl Pictures {
         let request = self
             .client
             .get(address.clone())
-            .header(ACCEPT, "image/avif,image/webp,image/png,image/*;q=0.8");
+            .header(ACCEPT, "image/webp,image/png,image/*;q=0.8");
         let mut answer = request.send().await.map_err(why)?;
         if !answer.status().is_success() {
             return Err(Refused::Failed);
@@ -162,9 +167,8 @@ impl Pictures {
 }
 
 /// A client that reaches only public addresses, and says nothing about the reader.
-pub(crate) fn client(limits: Limits, names: Arc<dyn Names>, only_https: bool) -> reqwest::Result<Client> {
-    web::client()
-        .https_only(only_https)
+pub(crate) fn client(start: ClientBuilder, limits: Limits, names: Arc<dyn Names>) -> reqwest::Result<Client> {
+    start
         // A proxy would look up the name itself, and Heron could not check where it leads.
         .no_proxy()
         .referer(false)
@@ -204,7 +208,12 @@ pub(crate) fn check(address: &Url, public: fn(IpAddr) -> bool) -> Result<(), Ref
         return Err(Refused::Address);
     }
     let ip: IpAddr = match address.host().ok_or(Refused::Address)? {
-        Host::Domain(_) => return Ok(()),
+        // Windows asks everyone on the local network for a name without a dot, and for one that ends in `.local`.
+        Host::Domain(name) => {
+            let name = name.trim_end_matches('.');
+            let local = !name.contains('.') || name.to_ascii_lowercase().ends_with(".local");
+            return if local { Err(Refused::Private) } else { Ok(()) };
+        }
         Host::Ipv4(ip) => ip.into(),
         Host::Ipv6(ip) => ip.into(),
     };
@@ -251,9 +260,30 @@ impl Resolve for Checked {
 
 /// Whether an address belongs to the public internet, and not to this computer, its network, or a special use.
 pub(crate) fn public(ip: IpAddr) -> bool {
-    match ip {
+    let general = match ip {
         IpAddr::V4(ip) => public_v4(ip),
         IpAddr::V6(ip) => public_v6(ip),
+    };
+    general && !source_for(ip).is_some_and(|own| same_network(own, ip))
+}
+
+/// The address of this computer that a connection would come from. Windows only chooses it, and nothing is sent.
+fn source_for(ip: IpAddr) -> Option<IpAddr> {
+    let any: IpAddr = match ip {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let socket = UdpSocket::bind((any, 0)).ok()?;
+    socket.connect((ip, 443)).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// With the newer addresses, every computer at home has a public one, and all of them start the same. A home can get as
+/// much as everything after the first 56 bits, for networks of its own such as the one for guests.
+fn same_network(own: IpAddr, other: IpAddr) -> bool {
+    match (own, other) {
+        (IpAddr::V6(own), IpAddr::V6(other)) => own.octets()[..7] == other.octets()[..7],
+        _ => own == other,
     }
 }
 
@@ -287,9 +317,9 @@ fn public_v6(ip: Ipv6Addr) -> bool {
     }
 }
 
-/// What kind of picture the bytes are. SVG is not among them, because it is a document that can hold scripts.
+/// What kind of picture the bytes are. SVG is not among them, because it is a document that can hold scripts. AVIF is not, because its
+/// real size is only known after most of the work to show it.
 fn kind(bytes: &[u8]) -> Option<&'static str> {
-    let brand = bytes.get(4..8).filter(|mark| mark == b"ftyp").and(bytes.get(8..12));
     match bytes {
         [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("image/png"),
         [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
@@ -297,14 +327,110 @@ fn kind(bytes: &[u8]) -> Option<&'static str> {
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
         [b'B', b'M', _, _, _, _, 0, 0, 0, 0, ..] => Some("image/bmp"),
         [0, 0, 1, 0, count, 0, ..] if *count > 0 => Some("image/x-icon"),
-        _ if matches!(brand, Some(b"avif" | b"avis")) => Some("image/avif"),
         _ => None,
     }
+}
+
+/// The width and height that the browser will make room for, or `None` if they are not in the file. All of it must be there.
+fn size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let part = |at: usize, length: usize| bytes.get(at..at.checked_add(length)?);
+    let small = |at: usize| Some(u32::from(u16::from_le_bytes(part(at, 2)?.try_into().ok()?)));
+    let small_first_high = |at: usize| Some(u32::from(u16::from_be_bytes(part(at, 2)?.try_into().ok()?)));
+    let large = |at: usize| Some(u32::from_le_bytes(part(at, 4)?.try_into().ok()?));
+    match kind(bytes)? {
+        "image/png" => {
+            let side = |at: usize| Some(u32::from_be_bytes(part(at, 4)?.try_into().ok()?));
+            (part(12, 4)? == b"IHDR").then_some(())?;
+            Some((side(16)?, side(20)?))
+        }
+        "image/gif" => {
+            let (width, height) = (small(6)?, small(8)?);
+            // The browser makes the picture larger if the first image in it is. That is after the colors and the notes.
+            let colors = |flags: u8| if flags & 0x80 == 0 { 0 } else { 3 << ((flags & 7) + 1) };
+            let mut at = 13 + colors(*bytes.get(10)?);
+            while bytes.get(at) == Some(&0x21) {
+                at += 2;
+                while let Some(length) = bytes.get(at).filter(|length| **length > 0) {
+                    at += 1 + usize::from(*length);
+                }
+                at += 1;
+            }
+            if bytes.get(at) != Some(&0x2c) {
+                return Some((width, height));
+            }
+            let edge = |from: usize, length: usize| Some(small(at + from)? + small(at + length)?);
+            Some((width.max(edge(1, 5)?), height.max(edge(3, 7)?)))
+        }
+        "image/jpeg" => {
+            let mut at = 2;
+            loop {
+                // As the browser does: anything can stand before a part, and it starts with the last of these before another number.
+                while *bytes.get(at)? != 0xff || matches!(bytes.get(at + 1)?, 0 | 0xff) {
+                    at += 1;
+                }
+                match *bytes.get(at + 1)? {
+                    // The parts that say the size.
+                    0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
+                        return Some((small_first_high(at + 7)?, small_first_high(at + 5)?));
+                    }
+                    0x01 | 0xd0..=0xd7 => at += 2,
+                    // The picture itself, without a size before it, or nothing that a browser knows.
+                    0x02..=0xbf | 0xd8..=0xda => return None,
+                    _ => at += 2 + usize::try_from(small_first_high(at + 2)?).ok()?.max(2),
+                }
+            }
+        }
+        "image/webp" => match part(12, 4)? {
+            b"VP8 " => Some((small(26)? & 0x3fff, small(28)? & 0x3fff)),
+            b"VP8L" => {
+                let sides = large(21)?;
+                Some(((sides & 0x3fff) + 1, ((sides >> 14) & 0x3fff) + 1))
+            }
+            b"VP8X" => Some(((large(24)? & 0xff_ffff) + 1, (large(26)? >> 8) + 1)),
+            _ => None,
+        },
+        "image/bmp" => bitmap(bytes, 14),
+        "image/x-icon" => {
+            // One file holds the same icon in several sizes.
+            let count = usize::try_from(small(4)?).ok()?;
+            let mut most = (0, 0);
+            for one in 0..count {
+                let at = usize::try_from(large(6 + one * 16 + 12)?).ok()?;
+                // The browser skips one that is not in the file.
+                let Some(inside) = bytes.get(at..).filter(|inside| !inside.is_empty()) else {
+                    continue;
+                };
+                let (width, height) = match kind(inside) {
+                    Some("image/png") => size(inside)?,
+                    _ => bitmap(bytes, at)?,
+                };
+                most = (width.max(most.0), height.max(most.1));
+            }
+            (most != (0, 0)).then_some(most)
+        }
+        _ => None,
+    }
+}
+
+/// The size in the head of a bitmap, which starts at `at`. A height below zero says that the first line comes first.
+fn bitmap(bytes: &[u8], at: usize) -> Option<(u32, u32)> {
+    let number = |place: usize| {
+        Some(i32::from_le_bytes(
+            bytes.get(at + place..at + place + 4)?.try_into().ok()?,
+        ))
+    };
+    if number(0)? == 12 {
+        let both = number(4)?.to_le_bytes();
+        let side = |low: u8, high: u8| u32::from(u16::from_le_bytes([low, high]));
+        return Some((side(both[0], both[1]), side(both[2], both[3])));
+    }
+    Some((number(4)?.unsigned_abs(), number(8)?.unsigned_abs()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::Certificate;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Mutex,
@@ -315,6 +441,7 @@ mod tests {
     };
 
     const GIF: &[u8] = b"GIF89a\x01\0\x01\0\0\0\0;";
+    const LOCAL: fn(IpAddr) -> bool = |ip| ip == IpAddr::from([127, 0, 0, 1]);
 
     /// A server on this computer that gives the same answer to everyone, and what it was asked.
     async fn server(answer: Vec<u8>, hold: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
@@ -368,7 +495,7 @@ mod tests {
     /// Counts 127.0.0.1 as public, so the tests need no network. 127.0.0.2 stands for a private one.
     fn pictures(names: &[&'static str]) -> Pictures {
         let limits = Limits {
-            public: |ip| ip == IpAddr::from([127, 0, 0, 1]),
+            public: LOCAL,
             bytes: 1000,
             time: Duration::from_millis(1500),
         };
@@ -679,12 +806,187 @@ mod tests {
     }
 
     #[test]
+    fn the_own_network_is_not_public() {
+        let same = |own: &str, other: &str| same_network(own.parse().unwrap(), other.parse().unwrap());
+        assert!(same("2600:1:2:3::5", "2600:1:2:3:aaaa::9") && same("8.8.8.8", "8.8.8.8"));
+        assert!(same("2600:1:2:3::5", "2600:1:2:4::1"));
+        assert!(!same("2600:1:2:3::5", "2600:1:2:103::5") && !same("8.8.8.8", "8.8.8.9"));
+        // The computer that runs the test may have such an address, or not.
+        for far in ["2001:4860:4860::8888", "8.8.8.8"] {
+            if let Some(own) = source_for(far.parse().unwrap()) {
+                assert!(!public(own), "an address of this computer counts as public");
+                assert!(public(far.parse().unwrap()), "{far}");
+            }
+        }
+        assert_eq!(
+            source_for("127.0.0.1".parse().unwrap()),
+            Some("127.0.0.1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn names_on_the_local_network_are_not_asked_for() {
+        let is = |host: &str| check(&Url::parse(&format!("http://{host}/a.gif")).unwrap(), |_| true).is_ok();
+        for host in [
+            "router",
+            "router.",
+            "printer.local",
+            "PRINTER.LOCAL.",
+            "a.b.local",
+            "localhost",
+        ] {
+            assert!(!is(host), "{host}");
+        }
+        assert!(is("example.com") && is("example.com.") && is("local.example.com") && is("notlocal.example"));
+    }
+
+    #[test]
+    fn a_picture_says_how_large_it_is() {
+        let png = |width: u32, height: u32| {
+            [
+                &b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR"[..],
+                &width.to_be_bytes(),
+                &height.to_be_bytes(),
+                &[8, 6, 0, 0, 0],
+            ]
+            .concat()
+        };
+        let icon = |inside: &[u8]| {
+            [
+                &b"\0\0\x01\0\x01\0\x10\x10\0\0\x01\0\x20\0"[..],
+                &(inside.len() as u32).to_le_bytes(),
+                &22u32.to_le_bytes(),
+                inside,
+            ]
+            .concat()
+        };
+        let bitmap =
+            |width: i32, height: i32| [&40u32.to_le_bytes()[..], &width.to_le_bytes(), &height.to_le_bytes()].concat();
+        let huge = 16_000u32;
+        for (name, bytes, expected) in [
+            ("png", png(300, 20), Some((300, 20))),
+            ("gif", GIF.to_vec(), Some((1, 1))),
+            (
+                "gif with a larger image after its colors and a note",
+                b"GIF89a\x01\0\x01\0\x80\0\0abcdef\x21\xf9\x04\0\0\0\0\0\x2c\x01\0\x02\0\x80\x3e\x80\x3e\0".to_vec(),
+                Some((huge + 1, huge + 2)),
+            ),
+            (
+                "jpeg",
+                b"\xff\xd8\xff\xe0\0\x04ab\xff\xff\xc4\0\x02\xff\xc2\0\x0b\x08\x01\0\x02\0\x01".to_vec(),
+                Some((512, 256)),
+            ),
+            (
+                // The browser goes on searching at a zero, and at anything else between the parts.
+                "jpeg with a false size in a note",
+                b"\xff\xd8\xff\0\0\x09\xff\xfe\0\x11aa\xff\xc0\0\x0b\x08\0\x01\0\x01\x01\x01\x11\0\0x\xff\xc0\0\x0b\x08\x3e\x80\x3e\x80\x01".to_vec(),
+                Some((huge, huge)),
+            ),
+            ("photo of 61 million", b"\xff\xd8\xff\xc0\0\x0b\x08\x18\xc0\x25\x20\x01".to_vec(), Some((9504, 6336))),
+            ("jpeg with a number that nobody uses", b"\xff\xd8\xff\x02\xff\xc0\0\x0b\x08\0\x01\0\x01\x01".to_vec(), None),
+            ("jpeg without a size", b"\xff\xd8\xff\xda\0\x02".to_vec(), None),
+            (
+                "webp",
+                [
+                    &b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9d\x01\x2a"[..],
+                    &[0x80, 0x7e, 0x80, 0x3e],
+                ]
+                .concat(),
+                Some((huge, huge)),
+            ),
+            (
+                "webp without loss",
+                [
+                    &b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f"[..],
+                    &((huge - 1) | (9 << 14)).to_le_bytes(),
+                ]
+                .concat(),
+                Some((huge, 10)),
+            ),
+            (
+                "webp with more",
+                b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\x7f\x3e\0\x0f\0\0".to_vec(),
+                Some((huge, 16)),
+            ),
+            (
+                "bmp",
+                [&b"BM\0\0\0\0\0\0\0\0\x36\0\0\0"[..], &bitmap(30, -40)].concat(),
+                Some((30, 40)),
+            ),
+            ("icon", icon(&bitmap(16, 32)), Some((16, 32))),
+            (
+                "icon with an entry that is not there",
+                [
+                    &b"\0\0\x01\0\x02\0\x10\x10\0\0\x01\0\x20\0\x0c\0\0\0\x26\0\0\0\x20\x20\0\0\x01\0\x20\0\x0c\0\0\0\x3f\x42\x0f\0"[..],
+                    &bitmap(16, 32),
+                ]
+                .concat(),
+                Some((16, 32)),
+            ),
+            ("icon with a png", icon(&png(huge, huge)), Some((huge, huge))),
+        ] {
+            assert_eq!(size(&bytes), expected, "{name}");
+            let fits = expected.is_some_and(|(width, height)| width * height < 65_000_000);
+            assert_eq!(Picture::from_bytes(bytes.clone()).is_some(), fits, "{name}");
+            // One that is cut off is no picture, and stops nothing.
+            for end in 0..bytes.len() {
+                let _ = size(&bytes[..end]);
+            }
+        }
+    }
+
+    /// A server for `shop.example` with a certificate that `ca` signed.
+    async fn secure_server(answer: Vec<u8>) -> (u16, Certificate) {
+        let [ca_key, key] = [(); 2].map(|_| rcgen::KeyPair::generate().unwrap());
+        let mut ca = rcgen::CertificateParams::new(vec![]).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let root = Certificate::from_der(ca.self_signed(&ca_key).unwrap().der()).unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["shop.example".into()]).unwrap();
+        let leaf = leaf.signed_by(&key, &rcgen::Issuer::new(ca, ca_key)).unwrap();
+        let config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf.der().clone()], key.serialize_der().try_into().unwrap())
+                .unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                if let Ok(mut stream) = tls.accept(stream).await {
+                    let _ = stream.read(&mut [0; 4096]).await;
+                    let _ = stream.write_all(&answer).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+        (port, root)
+    }
+
+    #[tokio::test]
+    async fn a_secure_connection_is_verified() {
+        let (port, root) = secure_server(answer("200 OK", GIF)).await;
+        let mut pictures = pictures(&["127.0.0.1"]);
+        let names = || Arc::new(Made(vec!["127.0.0.1"], AtomicUsize::new(0)));
+        let good = format!("https://shop.example:{port}/a.gif");
+        // Nobody signed it that the computer knows.
+        assert_eq!(get(&pictures, good.clone()).await, Err(Refused::Failed));
+        pictures.client = client(Client::builder().tls_certs_only([root]), pictures.limits, names()).unwrap();
+        assert_eq!(get(&pictures, good).await.unwrap().bytes, GIF);
+        // The certificate is for another name.
+        let other = format!("https://other.example:{port}/a.gif");
+        assert_eq!(get(&pictures, other).await, Err(Refused::Failed));
+    }
+
+    #[test]
     fn pictures_are_known_by_their_first_bytes() {
         for (bytes, expected) in [
             (&b"\x89PNG\r\n\x1a\n"[..], Some("image/png")),
             (b"\xff\xd8\xff\xe0", Some("image/jpeg")),
             (b"RIFF\x10\0\0\0WEBPVP8 ", Some("image/webp")),
-            (b"\0\0\0\x1cftypavif\0\0", Some("image/avif")),
+            (b"\0\0\0\x1cftypavif\0\0", None),
             (b"\0\0\0\x1cftypisom\0\0", None),
             (b"BM\x10\0\0\0\0\0\0\0\x36", Some("image/bmp")),
             (b"BMW is a car maker", None),

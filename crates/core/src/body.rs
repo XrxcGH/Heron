@@ -1,14 +1,14 @@
 //! Chooses which parts of a message are its text.
 
 use crate::{
-    clean::text_to_html,
+    clean::{shows_nothing, text_to_html},
     message::{kind, text, Stored, Text},
 };
 
-/// The text of a message as HTML that is not cleaned yet.
+/// The texts of a message as HTML that is not cleaned yet.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Body {
-    pub html: String,
+    pub texts: Vec<String>,
     /// It has no HTML of its own, so it can follow the look of the app.
     pub plain: bool,
 }
@@ -20,12 +20,12 @@ pub fn body(message: &Stored) -> Body {
         texts(message, 0)
     };
     let plain = texts.iter().all(|text| matches!(text, Text::Plain(_)));
-    let html = texts.into_iter().map(|text| match text {
+    let texts = texts.into_iter().map(|text| match text {
         Text::Html(html) => html,
         Text::Plain(text) => text_to_html(&text),
     });
     Body {
-        html: html.collect::<Vec<_>>().join("<hr>"),
+        texts: texts.collect(),
         plain,
     }
 }
@@ -43,7 +43,10 @@ fn texts(message: &Stored, place: usize) -> Vec<Text> {
         // Versions for a watch, or for programs that run scripts in mail. The same text is there without them.
         let other_version = kind == "text/x-amp-html" || kind == "text/watch-html";
         return match &part.body {
-            Some(body) if part.attachment.is_none() && !other_version => vec![text(headers, body)],
+            Some(body) if part.attachment.is_none() && !other_version => match text(headers, body) {
+                Text::Html(html) if shows_nothing(&html) => vec![],
+                text => vec![text],
+            },
             _ => vec![],
         };
     }
@@ -79,7 +82,8 @@ mod tests {
     fn shown(raw: &str) -> (String, bool) {
         let body = body(&parse(raw.as_bytes()).stored);
         (
-            body.html
+            body.texts
+                .join("<hr>")
                 .replace("<div class=\"heron-text\">", "[")
                 .replace("\n</div>", "]"),
             body.plain,
@@ -100,7 +104,7 @@ mod tests {
     #[test]
     fn the_best_version_is_shown_once() {
         let amp = "Content-Type: text/x-amp-html\r\n\r\n<html amp>";
-        let empty = "Content-Type: text/html\r\n\r\n ";
+        let empty = "Content-Type: text/html\r\n\r\n<html><head><title>x</title><style>a{}</style></head><body><p>&nbsp;</p></body></html>";
         for (raw, html, plain) in [
             (PLAIN.to_string(), "[plain]", true),
             (HTML.to_string(), "<p>html</p>", false),
