@@ -3,17 +3,19 @@
 use super::{Security, Server, Servers};
 use crate::web;
 use base64::{prelude::BASE64_STANDARD, Engine};
-use rustls::pki_types::ServerName;
+use rustls::{pki_types::ServerName, AlertDescription};
 use std::{io, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
-    time::timeout,
+    time::{timeout, timeout_at, Instant},
 };
 use tokio_rustls::{client::TlsStream, TlsConnector};
 use zeroize::Zeroizing;
 
 const LONGEST: Duration = Duration::from_secs(30);
+/// For the answer that can follow when a server says that it leaves.
+const LONGEST_BYE: Duration = Duration::from_secs(2);
 const LONGEST_LINE: u64 = 8 << 10;
 const MOST_LINES: usize = 200;
 
@@ -32,6 +34,8 @@ pub enum CheckError {
     Certificate,
     #[error("the server offers no encryption")]
     NoEncryption,
+    #[error("the server offers only encryption that is too old to be safe")]
+    OldEncryption,
     #[error("the server does not accept this name and password")]
     Refused,
     #[error("the server does not allow signing in with a password")]
@@ -102,12 +106,11 @@ async fn connect_with(server: &Server, kind: Kind, tls: &TlsConnector) -> Result
     let mut wire = Wire::new(stream);
     wire.greeting(kind).await?;
     match kind {
-        Kind::Imap => {
-            let (answer, _) = wire.imap("STARTTLS").await?;
-            if answer != Status::Ok {
-                return Err(CheckError::NoEncryption);
-            }
-        }
+        Kind::Imap => match wire.imap("STARTTLS").await? {
+            (Status::Ok, _) => {}
+            (_, lines) if busy(&lines) => return Err(CheckError::Busy),
+            _ => return Err(CheckError::NoEncryption),
+        },
         Kind::Smtp => {
             if !wire
                 .hello()
@@ -117,8 +120,10 @@ async fn connect_with(server: &Server, kind: Kind, tls: &TlsConnector) -> Result
             {
                 return Err(CheckError::NoEncryption);
             }
-            if wire.smtp("STARTTLS").await?.0 != 220 {
-                return Err(CheckError::NoEncryption);
+            match wire.smtp("STARTTLS").await?.0 {
+                220 => {}
+                400..=499 => return Err(CheckError::Busy),
+                _ => return Err(CheckError::NoEncryption),
             }
         }
     }
@@ -135,8 +140,13 @@ fn why(error: io::Error) -> CheckError {
         .and_then(|inside| inside.downcast_ref::<rustls::Error>());
     match tls {
         Some(rustls::Error::InvalidCertificate(_)) => CheckError::Certificate,
+        Some(
+            rustls::Error::PeerIncompatible(_)
+            | rustls::Error::AlertReceived(AlertDescription::ProtocolVersion | AlertDescription::HandshakeFailure),
+        ) => CheckError::OldEncryption,
         // Such as a server that talks without encryption on this port.
-        Some(_) => CheckError::NoEncryption,
+        Some(rustls::Error::InvalidMessage(_)) => CheckError::NoEncryption,
+        Some(_) => CheckError::Unexpected,
         None => CheckError::Unreachable,
     }
 }
@@ -150,39 +160,46 @@ async fn imap_sign_in(wire: &mut Secure, name: &str, password: &str) -> Result<(
             .any(|word| word.eq_ignore_ascii_case(what))
     };
     let (status, lines) = if offered("AUTH=PLAIN") {
-        wire.send("a AUTHENTICATE PLAIN").await?;
-        match wire.line().await? {
-            line if line.starts_with('+') => {
+        match wire.imap("AUTHENTICATE PLAIN").await? {
+            (Status::GoOn, _) => {
                 wire.send(&plain(name, password)).await?;
                 wire.imap_answer().await?
             }
+            (_, lines) if busy(&lines) => return Err(CheckError::Busy),
             _ => return Err(CheckError::NoPasswords),
         }
     } else if offered("LOGINDISABLED") {
         return Err(CheckError::NoPasswords);
     } else if name.is_ascii() && password.is_ascii() {
         let quoted = |text: &str| Zeroizing::new(text.replace('\\', "\\\\").replace('"', "\\\""));
-        let command = format!("LOGIN \"{}\" \"{}\"", *quoted(name), *quoted(password));
-        wire.imap(&Zeroizing::new(command)).await?
+        let command = format!("a LOGIN \"{}\" \"{}\"", *quoted(name), *quoted(password));
+        wire.send(&Zeroizing::new(command)).await?;
+        wire.imap_answer().await?
     } else {
         return Err(CheckError::Characters);
     };
-    let last = lines.last().map(|line| line.to_uppercase()).unwrap_or_default();
     match status {
         Status::Ok => {
             let _ = wire.send("a LOGOUT").await;
             Ok(())
         }
-        Status::No
-            if ["[UNAVAILABLE]", "[INUSE]", "[LIMIT]"]
-                .iter()
-                .any(|code| last.contains(code)) =>
-        {
-            Err(CheckError::Busy)
-        }
+        Status::No if busy(&lines) => Err(CheckError::Busy),
         Status::No => Err(CheckError::Refused),
-        Status::Bad => Err(CheckError::Unexpected),
+        Status::GoOn | Status::Bad => Err(CheckError::Unexpected),
     }
+}
+
+/// Whether the last line says that another try can work later.
+fn busy(lines: &[String]) -> bool {
+    let last = lines.last().map(|line| line.to_uppercase()).unwrap_or_default();
+    ["[UNAVAILABLE]", "[INUSE]", "[LIMIT]"]
+        .iter()
+        .any(|code| last.contains(code))
+}
+
+/// Whether the server says that it ends the connection.
+fn leaves(line: &str) -> bool {
+    line.get(..5).is_some_and(|start| start.eq_ignore_ascii_case("* BYE"))
 }
 
 async fn smtp_sign_in(wire: &mut Secure, name: &str, password: &str) -> Result<(), CheckError> {
@@ -211,6 +228,8 @@ async fn smtp_sign_in(wire: &mut Secure, name: &str, password: &str) -> Result<(
     match code {
         235 => Ok(()),
         400..=499 => Err(CheckError::Busy),
+        // The way to sign in is not allowed, whatever the password is.
+        504 | 530 => Err(CheckError::NoPasswords),
         500..=599 => Err(CheckError::Refused),
         _ => Err(CheckError::Unexpected),
     }
@@ -223,6 +242,8 @@ fn plain(name: &str, password: &str) -> Zeroizing<String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
+    /// The server waits for more.
+    GoOn,
     Ok,
     No,
     Bad,
@@ -259,10 +280,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     async fn greeting(&mut self, kind: Kind) -> Result<(), CheckError> {
         match kind {
             Kind::Imap => {
-                let line = self.line().await?.to_uppercase();
-                match line.starts_with("* OK") {
+                let line = self.line().await?;
+                match line.to_uppercase().starts_with("* OK") {
                     true => Ok(()),
-                    false if line.starts_with("* BYE") => Err(CheckError::Busy),
+                    false if leaves(&line) => Err(CheckError::Busy),
                     false => Err(CheckError::Unexpected),
                 }
             }
@@ -274,27 +295,46 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         }
     }
 
+    /// For what comes before the password. A server that leaves then says nothing about the password.
     async fn imap(&mut self, command: &str) -> Result<(Status, Vec<String>), CheckError> {
-        self.send(&Zeroizing::new(format!("a {command}"))).await?;
-        self.imap_answer().await
+        self.send(&format!("a {command}")).await?;
+        let (status, lines) = self.imap_answer().await?;
+        match lines.iter().any(|line| leaves(line)) {
+            true => Err(CheckError::Busy),
+            false => Ok((status, lines)),
+        }
     }
 
     /// The status of a command, and every line up to it.
     async fn imap_answer(&mut self) -> Result<(Status, Vec<String>), CheckError> {
-        let mut lines = vec![];
+        let mut lines: Vec<String> = vec![];
+        let mut end = None;
         while lines.len() < MOST_LINES {
-            let line = self.line().await?;
-            let status = line
-                .strip_prefix("a ")
-                .map(|rest| rest.split(' ').next().unwrap_or("").to_uppercase());
-            lines.push(line);
-            let status = match status.as_deref() {
-                None => continue,
-                Some("OK") => Status::Ok,
-                Some("NO") => Status::No,
-                Some("BAD") => Status::Bad,
-                Some(_) => return Err(CheckError::Unexpected),
+            let line = match end {
+                None => self.line().await?,
+                // Some servers still say why. Others say nothing more, and can keep the connection open.
+                Some(end) => match timeout_at(end, self.line()).await {
+                    Ok(Ok(line)) => line,
+                    _ => return Err(CheckError::Busy),
+                },
             };
+            let mut words = line.split(' ');
+            let (tag, word) = (words.next().unwrap_or(""), words.next().unwrap_or("").to_uppercase());
+            let status = match (tag, word.as_str()) {
+                ("a", "OK") => Status::Ok,
+                ("a", "NO") => Status::No,
+                ("a", "BAD") => Status::Bad,
+                ("a", _) => return Err(CheckError::Unexpected),
+                _ if tag.starts_with('+') => Status::GoOn,
+                _ => {
+                    if leaves(&line) {
+                        end.get_or_insert(Instant::now() + LONGEST_BYE);
+                    }
+                    lines.push(line);
+                    continue;
+                }
+            };
+            lines.push(line);
             return Ok((status, lines));
         }
         Err(CheckError::Unexpected)
@@ -324,8 +364,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
 
     /// What an SMTP server offers. The name says nothing about this computer.
     async fn hello(&mut self) -> Result<Vec<String>, CheckError> {
-        let (code, lines) = self.smtp("EHLO [127.0.0.1]").await?;
-        (code == 250).then_some(lines).ok_or(CheckError::Unexpected)
+        match self.smtp("EHLO [127.0.0.1]").await? {
+            (250, lines) => Ok(lines),
+            (400..=499, _) => Err(CheckError::Busy),
+            _ => Err(CheckError::Unexpected),
+        }
     }
 }
 
@@ -533,14 +576,27 @@ mod tests {
                 Kind::Smtp,
                 (
                     "220 ready\r\n",
-                    &[("EHLO", "250 STARTTLS\r\n"), ("STARTTLS", "454 no\r\n")][..],
+                    &[("EHLO", "250 STARTTLS\r\n"), ("STARTTLS", "502 no\r\n")][..],
                 ),
                 CheckError::NoEncryption,
+            ),
+            (
+                Kind::Smtp,
+                (
+                    "220 ready\r\n",
+                    &[("EHLO", "250 STARTTLS\r\n"), ("STARTTLS", "454 later\r\n")][..],
+                ),
+                CheckError::Busy,
             ),
             (
                 Kind::Imap,
                 ("* OK\r\n", &[("a STARTTLS", "a BAD no\r\n")][..]),
                 CheckError::NoEncryption,
+            ),
+            (
+                Kind::Imap,
+                ("* OK\r\n", &[("a STARTTLS", "a NO [UNAVAILABLE] later\r\n")][..]),
+                CheckError::Busy,
             ),
             (
                 Kind::Imap,
@@ -582,6 +638,16 @@ mod tests {
             ("a NO [AUTHENTICATIONFAILED] no\r\n", CheckError::Refused),
             ("a NO [UNAVAILABLE] later\r\n", CheckError::Busy),
             ("a BAD what\r\n", CheckError::Unexpected),
+            ("+ more\r\n", CheckError::Unexpected),
+            // It says so, and keeps the connection open.
+            ("* BYE full\r\n", CheckError::Busy),
+            ("* BYE full\r\n* 1 EXISTS\r\n", CheckError::Busy),
+            // It leaves because of the password.
+            (
+                "* BYE too many tries\r\na NO [AUTHENTICATIONFAILED] wrong\r\n",
+                CheckError::Refused,
+            ),
+            ("* BYE later\r\na NO [UNAVAILABLE] later\r\n", CheckError::Busy),
             ("a WHAT\r\n", CheckError::Unexpected),
         ] {
             assert_eq!(
@@ -590,6 +656,35 @@ mod tests {
                 "{answer}"
             );
         }
+        // Before the password.
+        for (answer, expected) in [
+            ("a NO [UNAVAILABLE] later\r\n", CheckError::Busy),
+            ("* 1 EXISTS\r\na NO [LIMIT] later\r\n", CheckError::Busy),
+            ("* BYE full\r\n", CheckError::Busy),
+            ("* BYE full\r\na NO full\r\n", CheckError::Busy),
+            ("a NO not this way\r\n", CheckError::NoPasswords),
+            ("a BAD what\r\n", CheckError::NoPasswords),
+            ("a OK in\r\n", CheckError::NoPasswords),
+        ] {
+            let answers: &'static [_] = Box::leak(Box::new([
+                ("a CAPABILITY", "* CAPABILITY AUTH=PLAIN\r\na OK\r\n"),
+                ("a AUTH", answer),
+            ]));
+            let (result, lines) = sign_in(Kind::Imap, None, ("* OK\r\n", answers), NAME, "x").await;
+            assert_eq!((result, lines.len()), (Err(expected), 2), "{answer}");
+        }
+        // The older way gives the same reasons.
+        let older: Script = (
+            "* OK\r\n",
+            &[
+                ("a CAPABILITY", "* CAPABILITY IMAP4rev1\r\na OK\r\n"),
+                ("a LOGIN", "* BYE too many tries\r\na NO wrong\r\n"),
+            ],
+        );
+        assert_eq!(
+            sign_in(Kind::Imap, None, older, NAME, "x").await.0,
+            Err(CheckError::Refused)
+        );
         let off: Script = (
             "* OK\r\n",
             &[("a CAPABILITY", "* CAPABILITY IMAP4rev1 LOGINDISABLED\r\na OK\r\n")],
@@ -613,6 +708,16 @@ mod tests {
             ),
             (&[("EHLO", "250 AUTH XOAUTH2\r\n")][..], CheckError::NoPasswords),
             (&[("EHLO", "what\r\n")][..], CheckError::Unexpected),
+            (&[("EHLO", "421 later\r\n")][..], CheckError::Busy),
+            (&[("EHLO", "451 later\r\n")][..], CheckError::Busy),
+            (
+                &[("EHLO", "250 AUTH PLAIN\r\n"), ("AUTH", "504 not this way\r\n")][..],
+                CheckError::NoPasswords,
+            ),
+            (
+                &[("EHLO", "250 AUTH PLAIN\r\n"), ("AUTH", "530 not here\r\n")][..],
+                CheckError::NoPasswords,
+            ),
         ] {
             assert_eq!(
                 sign_in(Kind::Smtp, None, ("220 a\r\n", answers), NAME, "x").await.0,
@@ -631,6 +736,81 @@ mod tests {
             let result = one(&server, Kind::Imap, name, password, &certificate("localhost").1).await;
             assert_eq!(result, Err(CheckError::Characters));
         }
+    }
+
+    #[tokio::test]
+    async fn a_line_before_the_turn_of_the_password_does_not_matter() {
+        let script: Script = (
+            "* OK\r\n",
+            &[
+                ("a CAPABILITY", "* CAPABILITY AUTH=PLAIN\r\na OK\r\n"),
+                ("a AUTH", "* OK still here\r\n* 1 EXISTS\r\n+ \r\n"),
+                ("AGFu", "a OK in\r\n"),
+            ],
+        );
+        assert_eq!(sign_in(Kind::Imap, None, script, NAME, "x").await.0, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn the_older_way_sends_only_plain_letters() {
+        let script: Script = (
+            "* OK\r\n",
+            &[
+                ("a CAPABILITY", "* CAPABILITY IMAP4rev1\r\na OK\r\n"),
+                ("a LOGIN", "a OK\r\n"),
+            ],
+        );
+        for (name, password) in [(NAME, "b\u{fc}cher"), ("b\u{fc}cher@example.com", "x")] {
+            let (result, lines) = sign_in(Kind::Imap, None, script, name, password).await;
+            assert_eq!(result, Err(CheckError::Characters));
+            assert_eq!(lines, ["secure a CAPABILITY"]);
+        }
+        // The newer way sends any letter.
+        assert_eq!(sign_in(Kind::Imap, None, IMAP, NAME, "b\u{fc}cher").await.0, Ok(()));
+    }
+
+    /// A server that says one thing without encryption, and then nothing more.
+    async fn one_answer(answer: Vec<u8>) -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.write_all(&answer).await;
+            // Until the other side leaves.
+            while stream.read(&mut [0; 4096]).await.is_ok_and(|length| length > 0) {}
+        });
+        Server {
+            host: "localhost".into(),
+            port,
+            security: Security::Tls,
+            login: Login::Address,
+        }
+    }
+
+    #[tokio::test]
+    async fn old_encryption_is_not_called_none() {
+        // A server that has only TLS 1.0 chooses that, or says that the version or every way to encrypt is wrong.
+        let hello = [&[0x16, 3, 1, 0, 42, 2, 0, 0, 38, 3, 1][..], &[7; 32], &[0, 0, 0x2f, 0]].concat();
+        let alert = |what| vec![0x15, 3, 1, 0, 2, 2, what];
+        for (answer, expected) in [
+            (hello, CheckError::OldEncryption),
+            (alert(70), CheckError::OldEncryption),
+            (alert(40), CheckError::OldEncryption),
+            (b"* OK ready\r\n".to_vec(), CheckError::NoEncryption),
+            (b"220 ready\r\n".to_vec(), CheckError::NoEncryption),
+        ] {
+            let server = one_answer(answer.clone()).await;
+            let result = one(&server, Kind::Imap, NAME, "x", &certificate("localhost").1).await;
+            assert_eq!(result, Err(expected), "{answer:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_is_given_up() {
+        let server = one_answer(vec![]).await;
+        let start = tokio::time::Instant::now();
+        let result = one(&server, Kind::Imap, NAME, "x", &certificate("localhost").1).await;
+        assert_eq!((result, start.elapsed().as_secs()), (Err(CheckError::TooSlow), 30));
     }
 
     #[tokio::test]

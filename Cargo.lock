@@ -1722,6 +1722,7 @@ dependencies = [
  "cssparser",
  "html5ever",
  "mail-parser",
+ "psl",
  "url",
 ]
 

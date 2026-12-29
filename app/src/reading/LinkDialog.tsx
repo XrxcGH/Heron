@@ -21,10 +21,14 @@ function decode(text: string): string {
   }
 }
 
+/** The second of two quick clicks could land on the button before anyone has read the question. */
+const READ_TIME = 500;
+
 /** Asks before a link opens that is not what it says, and offers to copy a mail address until Heron can write mail. */
 export function LinkDialog({ question: { address, names, unknown }, onOpen, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
+  const shown = useRef(0);
   const [copied, setCopied] = useState<'yes' | 'no' | null>(null);
   const mail = !unknown && address.startsWith('mailto:');
   const site = goesTo(address);
@@ -33,6 +37,7 @@ export function LinkDialog({ question: { address, names, unknown }, onOpen, onCl
     const element = dialog.current!;
     const before = document.activeElement as HTMLElement | null;
     element.showModal();
+    shown.current = performance.now();
     cancel.current!.focus();
     return () => {
       element.close();
@@ -73,7 +78,8 @@ export function LinkDialog({ question: { address, names, unknown }, onOpen, onCl
           <button
             type="button"
             className="btn"
-            onClick={() => {
+            onClick={(event) => {
+              if (event.detail > 1 || performance.now() - shown.current < READ_TIME) return;
               onOpen(address);
               onClose();
             }}
