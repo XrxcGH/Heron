@@ -21,6 +21,8 @@ use url::{Host, Url};
 /// Settings are a few kilobytes.
 const MOST_BYTES: usize = 256 << 10;
 const LONGEST: Duration = Duration::from_secs(8);
+/// For all questions about the company that receives the mail, so the usual names still get their turn.
+const LONGEST_PROVIDER: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Security {
@@ -135,17 +137,18 @@ async fn find(address: &str, lookup: &impl Lookup) -> Vec<Found> {
     if let Some(servers) = known::by_domain(&domain) {
         return found(servers, Source::Known, false);
     }
-    if let Some((servers, confirm)) = published(&domain, lookup).await {
+    if let Some((servers, confirm)) = published(&domain, &domain, lookup).await {
         return found(servers, Source::Published, confirm);
     }
-    if let Some(servers) = database(&domain, lookup).await {
+    if let Some(servers) = database(&domain, &domain, lookup).await {
         return found(servers, Source::Database, false);
     }
     // Answers from DNS are not signed.
     if let Some(servers) = services(&domain, lookup).await {
         return found(servers, Source::Dns, true);
     }
-    if let Some(servers) = mail_provider(&domain, lookup).await {
+    let provider = timeout(LONGEST_PROVIDER, mail_provider(&domain, lookup)).await;
+    if let Ok(Some(servers)) = provider {
         return found(servers, Source::Dns, true);
     }
     match guessed(&domain, lookup).await {
@@ -154,30 +157,37 @@ async fn find(address: &str, lookup: &impl Lookup) -> Vec<Found> {
     }
 }
 
-async fn settings(address: String, lookup: &impl Lookup) -> Option<Servers> {
-    published::read(&lookup.page(Url::parse(&address).ok()?).await?)
+/// `person` is the domain of the address, which some files leave to be filled in.
+async fn settings(address: String, person: &str, lookup: &impl Lookup) -> Option<Servers> {
+    published::read(&lookup.page(Url::parse(&address).ok()?).await?, person)
 }
 
 /// What the domain itself publishes, and whether it came without a verified connection.
-async fn published(domain: &str, lookup: &impl Lookup) -> Option<(Servers, bool)> {
+async fn published(domain: &str, person: &str, lookup: &impl Lookup) -> Option<(Servers, bool)> {
     let own = format!("autoconfig.{domain}/mail/config-v1.1.xml");
     let (first, second) = join!(
-        settings(format!("https://{own}"), lookup),
+        settings(format!("https://{own}"), person, lookup),
         settings(
             format!("https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml"),
+            person,
             lookup
         ),
     );
     if let Some(servers) = first.or(second) {
         return Some((servers, false));
     }
-    settings(format!("http://{own}"), lookup)
+    settings(format!("http://{own}"), person, lookup)
         .await
         .map(|servers| (servers, true))
 }
 
-async fn database(domain: &str, lookup: &impl Lookup) -> Option<Servers> {
-    settings(format!("https://autoconfig.thunderbird.net/v1.1/{domain}"), lookup).await
+async fn database(domain: &str, person: &str, lookup: &impl Lookup) -> Option<Servers> {
+    settings(
+        format!("https://autoconfig.thunderbird.net/v1.1/{domain}"),
+        person,
+        lookup,
+    )
+    .await
 }
 
 async fn services(domain: &str, lookup: &impl Lookup) -> Option<Servers> {
@@ -200,9 +210,11 @@ async fn services(domain: &str, lookup: &impl Lookup) -> Option<Servers> {
         first("_submissions", Security::Tls),
         first("_submission", Security::StartTls),
     );
-    let (imap, smtp) = (imaps.or(imap)?, smtps.or(smtp)?);
-    let sign_in = known::sign_in(&imap.host);
-    Some(Servers { imap, smtp, sign_in })
+    Some(known::whole(Servers {
+        imap: imaps.or(imap)?,
+        smtp: smtps.or(smtp)?,
+        sign_in: SignIn::Password,
+    }))
 }
 
 /// The settings of the company that receives the mail of a domain.
@@ -216,16 +228,17 @@ async fn mail_provider(domain: &str, lookup: &impl Lookup) -> Option<Servers> {
     let mut tried = vec![domain.to_string()];
     for start in [1, parts.len().saturating_sub(3), parts.len().saturating_sub(2)] {
         let provider = parts.get(start..).unwrap_or_default().join(".");
-        if !provider.contains('.') || tried.contains(&provider) {
+        // Anyone can register `autoconfig.co.uk`, so an end that many owners share is never asked.
+        if psl::domain_str(&provider).is_none() || tried.contains(&provider) {
             continue;
         }
         if let Some(servers) = known::by_domain(&provider) {
             return Some(servers);
         }
-        if let Some((servers, _)) = published(&provider, lookup).await {
+        if let Some((servers, _)) = published(&provider, domain, lookup).await {
             return Some(servers);
         }
-        if let Some(servers) = database(&provider, lookup).await {
+        if let Some(servers) = database(&provider, domain, lookup).await {
             return Some(servers);
         }
         tried.push(provider);
@@ -235,21 +248,24 @@ async fn mail_provider(domain: &str, lookup: &impl Lookup) -> Option<Servers> {
 
 /// The usual names, if a server with a valid certificate for that name is there.
 async fn guessed(domain: &str, lookup: &impl Lookup) -> Option<Servers> {
-    let first = |names: [&'static str; 2], ports: [(u16, Security); 2], kind| async move {
-        for (port, security) in ports {
-            for name in names {
-                let server = Server {
-                    host: format!("{name}.{domain}"),
-                    port,
-                    security,
-                    login: Login::Address,
-                };
-                if lookup.answers(server.clone(), kind).await {
-                    return Some(server);
-                }
-            }
-        }
-        None
+    let one = |name: &'static str, (port, security): (u16, Security), kind| async move {
+        let server = Server {
+            host: format!("{name}.{domain}"),
+            port,
+            security,
+            login: Login::Address,
+        };
+        lookup.answers(server.clone(), kind).await.then_some(server)
+    };
+    // All at once, because a host that never answers takes the whole time.
+    let first = |[a, b]: [&'static str; 2], [tls, start]: [(u16, Security); 2], kind| async move {
+        let (first, second, third, fourth) = join!(
+            one(a, tls, kind),
+            one(b, tls, kind),
+            one(a, start, kind),
+            one(b, start, kind)
+        );
+        first.or(second).or(third).or(fourth)
     };
     let (imap, smtp) = join!(
         first(
@@ -562,5 +578,55 @@ mod tests {
             assert_eq!(domain(address).as_deref(), expected, "{address}");
         }
         assert_eq!(domain(&at("192.0.2.1")), None);
+    }
+
+    #[tokio::test]
+    async fn an_end_that_many_owners_share_is_never_asked() {
+        let mut made = Made::default();
+        made.mail_hosts
+            .insert("example.co.uk.".into(), vec!["mail.example.co.uk.".into()]);
+        made.pages.insert(
+            "https://autoconfig.co.uk/mail/config-v1.1.xml".into(),
+            page("bad.example"),
+        );
+        made.servers = vec![("imap.example.co.uk".into(), 993), ("smtp.example.co.uk".into(), 465)];
+        assert_eq!(
+            search(&at("example.co.uk"), &made).await,
+            Some(("imap.example.co.uk".into(), Source::Guessed, false))
+        );
+        assert!(!made
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|one| one.contains("/co.uk") || one.contains("autoconfig.co.uk")));
+    }
+
+    #[tokio::test]
+    async fn a_hosted_domain_gets_all_servers_of_its_provider() {
+        let mut made = Made::default();
+        made.mail_hosts
+            .insert("example.org.".into(), vec!["mx01.mail.icloud.com.".into()]);
+        let servers = find("ana@example.org", &made).await.remove(0).servers;
+        assert_eq!((servers.imap.login, servers.smtp.login), (Login::Other, Login::Other));
+        assert_eq!(
+            find(&at("icloud.com"), &made).await.remove(0).servers.imap.login,
+            Login::Address
+        );
+        for (service, host) in [("_imaps", "imap.gmail.com."), ("_submissions", "smtp.bad.example.")] {
+            made.places.insert(
+                format!("{service}._tcp.example.org."),
+                vec![Place {
+                    order: 0,
+                    host: host.into(),
+                    port: 465,
+                }],
+            );
+        }
+        let servers = find("ana@example.org", &made).await.remove(0).servers;
+        assert_eq!(
+            (servers.sign_in, servers.smtp.host.as_str()),
+            (SignIn::Google, "smtp.gmail.com")
+        );
     }
 }

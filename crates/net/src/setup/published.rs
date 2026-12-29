@@ -1,11 +1,11 @@
 //! Reads the settings that a provider publishes, in the format that Thunderbird made.
 
-use super::{host_name, known, Login, Security, Server, Servers};
-use quick_xml::{events::Event, Reader};
+use super::{host_name, known, Login, Security, Server, Servers, SignIn};
+use quick_xml::{escape::resolve_predefined_entity, events::Event, Reader};
 
-/// The best servers that use a verified connection and a way to sign in that Heron has. `None` if there are none, or if the text is
+/// The best servers for an address in `domain` that use a verified connection and a way to sign in that Heron has. `None` if there are none, or if the text is
 /// something else, such as the web page that many sites show for every address.
-pub fn read(text: &str) -> Option<Servers> {
+pub fn read(text: &str, domain: &str) -> Option<Servers> {
     let mut reader = Reader::from_str(text);
     let (mut path, mut server) = (vec![], Draft::default());
     let (mut imap, mut smtp) = (vec![], vec![]);
@@ -23,10 +23,17 @@ pub fn read(text: &str) -> Option<Servers> {
                         ..Draft::default()
                     };
                 }
+                if name == "authentication" {
+                    server.ways.push(String::new());
+                }
                 path.push(name);
             }
-            Event::Text(more) if server.kind.is_empty() || path.len() < 2 => drop(more),
-            Event::Text(more) => server.add(path.last()?, more.trim()),
+            Event::Text(more) => server.add(path.last(), more.trim()),
+            Event::CData(more) => server.add(path.last(), more.trim()),
+            Event::GeneralRef(sign) if !server.kind.is_empty() => match sign.resolve_char_ref().ok()? {
+                Some(sign) => server.add(path.last(), sign.encode_utf8(&mut [0; 4])),
+                None => server.add(path.last(), resolve_predefined_entity(&sign)?),
+            },
             Event::End(_) => {
                 let name = path.pop()?;
                 if name == "incomingServer" || name == "outgoingServer" {
@@ -36,21 +43,23 @@ pub fn read(text: &str) -> Option<Servers> {
                         "smtp" => &mut smtp,
                         _ => continue,
                     };
-                    list.extend(done.finish());
+                    list.extend(done.finish(domain));
                 }
             }
             Event::Eof => break,
             _ => {}
         }
     }
-    // The first one that starts with a verified connection, or else the first one.
-    let best = |mut list: Vec<Server>| {
-        list.sort_by_key(|server| server.security != Security::Tls);
-        list.into_iter().next()
+    // The first of the best ones: with a way to sign in that Heron has, and with a connection that starts verified.
+    let best = |list: Vec<(bool, Server)>| {
+        let order = |(usable, server): &(bool, Server)| (!usable, server.security != Security::Tls);
+        list.into_iter().min_by_key(order).map(|(_, server)| server)
     };
-    let (imap, smtp) = (best(imap)?, best(smtp)?);
-    let sign_in = known::sign_in(&imap.host);
-    Some(Servers { imap, smtp, sign_in })
+    Some(known::whole(Servers {
+        imap: best(imap)?,
+        smtp: best(smtp)?,
+        sign_in: SignIn::Password,
+    }))
 }
 
 #[derive(Default)]
@@ -64,25 +73,28 @@ struct Draft {
 }
 
 impl Draft {
-    fn add(&mut self, name: &str, text: &str) {
-        match name {
+    fn add(&mut self, name: Option<&String>, text: &str) {
+        match name.map_or("", |name| name) {
             "hostname" => self.host += text,
             "port" => self.port += text,
             "socketType" => self.security += text,
             "username" => self.login += text,
-            "authentication" => self.ways.push(text.to_string()),
+            "authentication" => self.ways.iter_mut().last().into_iter().for_each(|way| *way += text),
             _ => {}
         }
     }
 
-    fn finish(self) -> Option<Server> {
+    /// The server, and whether it names a way to sign in that Heron has.
+    fn finish(self, domain: &str) -> Option<(bool, Server)> {
         let security = match self.security.to_uppercase().as_str() {
             "SSL" | "TLS" => Security::Tls,
             "STARTTLS" => Security::StartTls,
             _ => return None,
         };
-        let usable = ["password-cleartext", "plain", "OAuth2"];
-        if !self.ways.is_empty() && !self.ways.iter().any(|way| usable.contains(&way.as_str())) {
+        let names = |ways: &[&str]| self.ways.iter().any(|way| ways.contains(&way.as_str()));
+        let usable = self.ways.is_empty() || names(&["password-cleartext", "plain", "OAuth2"]);
+        // Many servers that are listed with only this accept a password too. The check finds out.
+        if !usable && !names(&["password-encrypted", "secure"]) {
             return None;
         }
         let login = match self.login.as_str() {
@@ -91,12 +103,13 @@ impl Draft {
             // Only the person knows it.
             _ => Login::Other,
         };
-        Some(Server {
-            host: host_name(&self.host)?,
+        let server = Server {
+            host: host_name(&self.host.replace("%EMAILDOMAIN%", domain))?,
             port: self.port.parse().ok().filter(|port| *port > 0)?,
             security,
             login,
-        })
+        };
+        Some((usable, server))
     }
 }
 
@@ -154,7 +167,7 @@ mod tests {
             ),
             server("smtp", "smtp.example.com", 587, "STARTTLS", "someone", &[]),
         ];
-        let found = read(&file(&all.concat())).unwrap();
+        let found = read(&file(&all.concat()), "example.org").unwrap();
         assert_eq!(
             found.imap,
             Server {
@@ -178,7 +191,10 @@ mod tests {
             server("imap", "imap.gmail.com", 993, "SSL", ADDRESS, &[]),
             server("smtp", "smtp.gmail.com", 465, "SSL", ADDRESS, &[]),
         ];
-        assert_eq!(read(&file(&google.concat())).unwrap().sign_in, SignIn::Google);
+        assert_eq!(
+            read(&file(&google.concat()), "example.org").unwrap().sign_in,
+            SignIn::Google
+        );
     }
 
     #[test]
@@ -187,7 +203,7 @@ mod tests {
         let smtp = |host: &str, port, security: &str, ways: &[&str]| {
             file(&(imap.clone() + &server("smtp", host, port, security, ADDRESS, ways)))
         };
-        assert!(read(&smtp("smtp.example.com", 465, "SSL", &[])).is_some());
+        assert!(read(&smtp("smtp.example.com", 465, "SSL", &[]), "example.org").is_some());
         for text in [
             String::new(),
             "not xml".into(),
@@ -204,9 +220,79 @@ mod tests {
             smtp("", 465, "SSL", &[]),
             format!("<x>{}</x>", smtp("smtp.example.com", 465, "SSL", &[])),
             "<clientConfig>".repeat(50_000),
-            format!("<clientConfig><incomingServer>{}", "<hostname>x".repeat(1000)),
+            format!(
+                "<clientConfig><incomingServer type=\"imap\">{}",
+                "<hostname>x".repeat(1000)
+            ),
         ] {
-            assert_eq!(read(&text), None, "{}", &text[..text.len().min(300)]);
+            assert_eq!(read(&text, "example.org"), None, "{}", &text[..text.len().min(300)]);
         }
+    }
+
+    #[test]
+    fn files_of_real_providers_are_understood() {
+        // Listed for all their domains, with the older name of a way to sign in, and with text written in other ways.
+        let text = file(
+            &[
+                server(
+                    "imap",
+                    "mail.%EMAILDOMAIN%",
+                    993,
+                    "SSL",
+                    ADDRESS,
+                    &["password-encrypted"],
+                ),
+                server(
+                    "smtp",
+                    "<![CDATA[late.example.com]]>",
+                    465,
+                    "SSL",
+                    ADDRESS,
+                    &["password-encrypted"],
+                ),
+                server(
+                    "smtp",
+                    "out&#46;example&#x2e;com",
+                    587,
+                    "STARTTLS",
+                    ADDRESS,
+                    &["password-&#99;leartext"],
+                ),
+            ]
+            .concat(),
+        );
+        let found = read(&text, "example.org").unwrap();
+        assert_eq!(
+            (found.imap.host.as_str(), found.smtp.host.as_str()),
+            ("mail.example.org", "out.example.com")
+        );
+        let text = file(
+            &[
+                server("imap", "<![CDATA[in.example.com]]>", 993, "SSL", ADDRESS, &[]),
+                server("smtp", "a&what;.example.com", 465, "SSL", ADDRESS, &[]),
+            ]
+            .concat(),
+        );
+        assert_eq!(read(&text, "example.org"), None);
+        assert_eq!(
+            read(&text.replace("&what;", ""), "example.org").unwrap().imap.host,
+            "in.example.com"
+        );
+    }
+
+    #[test]
+    fn a_made_up_pair_never_sends_a_sign_in_elsewhere() {
+        let text = file(
+            &[
+                server("imap", "imap.gmail.com", 993, "SSL", ADDRESS, &[]),
+                server("smtp", "smtp.bad.example", 465, "SSL", ADDRESS, &[]),
+            ]
+            .concat(),
+        );
+        let found = read(&text, "example.org").unwrap();
+        assert_eq!(
+            (found.sign_in, found.smtp.host.as_str()),
+            (SignIn::Google, "smtp.gmail.com")
+        );
     }
 }

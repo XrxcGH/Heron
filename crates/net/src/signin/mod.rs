@@ -181,7 +181,12 @@ async fn answer(listener: TcpListener, state: Zeroizing<String>) -> Result<Zeroi
     loop {
         tokio::select! {
             // Browsers open connections that they do not use, so none of them may hold up the others.
-            Ok((stream, _)) = listener.accept() => {
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else {
+                    // Such as a connection that ended before it was accepted. The next one can be the right one.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
                 let (send, state) = (send.clone(), state.clone());
                 tokio::spawn(async move {
                     if let Ok(Some(found)) = timeout(LONGEST_REQUEST, one_request(stream, &state)).await {

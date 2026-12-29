@@ -91,7 +91,8 @@ async fn read(mut answer: Response, most: usize) -> Option<String> {
             return None;
         }
     }
-    String::from_utf8(bytes).ok()
+    // One wrong letter in a name must not cost the rest.
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]
