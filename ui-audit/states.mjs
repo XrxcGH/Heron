@@ -79,6 +79,14 @@ export async function eachState(page, reload, visit) {
   }, HARD);
   await state('hard text');
 
+  // Words about half as long again, as in many other languages.
+  await open();
+  await page.evaluate(() => {
+    const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) if (/\p{L}{3}/u.test(n.data) && !n.parentElement.closest('script, style, svg')) n.data = n.data.replace(/\p{L}{3,}(?=\P{L}*$)/u, (word) => `${word} ${'mnoe '.repeat(Math.ceil((n.data.length * 0.4) / 5)).trim()}`);
+  });
+  await state('longer words');
+
   // What people who need more room between letters and lines set for themselves (WCAG 1.4.12).
   await open();
   const spacing = await page.addStyleTag({ content: '* { line-height: 1.5 !important; letter-spacing: 0.12em !important; word-spacing: 0.16em !important }' });

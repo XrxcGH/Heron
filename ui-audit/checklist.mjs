@@ -42,6 +42,8 @@ export const CHECKLIST = {
     ['F8', 'All of this holds with wider letter, word, and line spacing (WCAG 1.4.12).', script('text-cut', 'text-overlap', 'control-cut')],
     ['F9', 'Going from a wide window to a narrow one and back restores every pane.', script('panes-come-back')],
     ['F10', 'In a short window, only the body of a dialog scrolls. Its title and buttons stay in view.', person],
+    ['F12', 'All of this holds with words half as long again, as in many other languages.', script('text-cut', 'text-overlap', 'control-cut')],
+    ['F13', 'Nothing lies over a part of a control, where a click would miss it.', script('control-covered')],
     ['F11', 'A bar that runs out of room drops detail in a planned order, and never hides a warning.', person],
   ],
   'Text and type': [
@@ -51,6 +53,7 @@ export const CHECKLIST = {
     ['T4', 'Lines of reading text stay under about 75 characters.', person],
     ['T5', 'Numbers in a column use digits of equal width.', person],
     ['T6', 'Fonts ship with the app, and so do their licenses.', script('no-outside-requests')],
+    ['T7', 'Text under 20 px has a whole size in every density and text size, because it is sharper.', script('whole-text-size')],
   ],
   'Color and contrast': [
     ['C1', 'Text has a contrast of at least 4.5 to 1, or 3 to 1 when large. This includes placeholders and chosen colors.', script('contrast-text')],

@@ -233,6 +233,7 @@
       const bad = /\b(undefined|NaN|null|Invalid Date|lorem ipsum|TODO|FIXME)\b|\[object |\{\{|\$\{/.exec(t.text);
       if (bad && !t.el.closest('[role=option], [role=article], article')) add('placeholder-text', t.el, `Shows "${bad[0]}", which looks like a mistake in the code.`, t.text);
       if (t.isWord && t.size < limits.smallestText - 0.01) add('text-size', t.el, `Text is ${round(t.size)} px. The smallest allowed is ${limits.smallestText} px.`, t.text);
+      if (t.isWord && t.size < limits.wholeBelow && Math.abs(t.size - Math.round(t.size)) > 0.01) add('whole-text-size', t.el, `Text is ${t.size.toFixed(2)} px. Whole sizes are sharper.`, t.text);
     }
 
     // Padding, centering, and alignment ----------------------------------------------------------------------------------
@@ -391,6 +392,19 @@
       if (r.width >= limits.target - 0.1 && r.height >= limits.target - 0.1) continue;
       const inSentence = el.tagName === 'A' && cs(el).display === 'inline' && [...el.parentElement.childNodes].some((n) => n.nodeType === 3 && /\p{L}/u.test(n.data));
       if (!inSentence) add('target-size', el, `${round(r.width)} by ${round(r.height)} px to click. The smallest allowed is ${limits.target} by ${limits.target}.`, el.innerText || el.getAttribute('aria-label') || '');
+    }
+    // A click has to work on the whole face of a control: in the middle, and near each corner of the part that shows.
+    // The open list of a search or choice box covers what is under it on purpose, and so does a menu or dialog.
+    const lists = [...document.querySelectorAll('[role=combobox][aria-expanded=true][aria-controls]')].map((box) => document.getElementById(box.getAttribute('aria-controls'))?.parentElement).filter((list) => list && !list.querySelector('main'));
+    for (const el of targets) {
+      const r = inter(rect(el), window_(el));
+      if (r.right - r.left < 12 || r.bottom - r.top < 12 || cs(el).display === 'inline' || cs(el).pointerEvents === 'none') continue;
+      const spots = [[(r.left + r.right) / 2, (r.top + r.bottom) / 2], ...[r.left + 5, r.right - 5].flatMap((x) => [r.top + 5, r.bottom - 5].map((y) => [x, y]))];
+      const label = el.closest('label') ?? el.labels?.[0];
+      const over = spots.map(([x, y]) => document.elementFromPoint(x, y)).find((hit) => hit && !el.contains(hit) && !hit.contains(el) && !label?.contains(hit));
+      // The edge between two panes can be caught a few pixels inside each one.
+      if (over?.closest('[role=separator]')) continue;
+      if (over && !over.closest(POPUP) && !lists.some((list) => list.contains(over))) add('control-covered', el, `Part of this is under "${where(over)}", so a click there misses.`, el.innerText || el.getAttribute('aria-label') || '');
     }
     const disabled = (el) => el.closest(':disabled, [aria-disabled=true]');
     const readable = (el, color, size, weight, text) => {

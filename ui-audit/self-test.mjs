@@ -42,6 +42,8 @@ const CASES = {
   'text-overlap': ['<div style="position:relative;height:30px"><span style="position:absolute;left:0">First words</span><span style="position:absolute;left:20px">Second words</span></div>', '<div style="position:relative;height:30px"><span style="position:absolute;left:0">First words</span><span style="position:absolute;left:20px;background:#fff;z-index:1">Second words on top</span></div>'],
   'placeholder-text': ['<p>Hello undefined</p>', '<p>Hello there</p>'],
   'text-size': ['<p style="font-size:9px">Tiny</p>', '<p style="font-size:11px">Small</p>'],
+  'whole-text-size': ['<p style="font-size:13.5px">Blurry</p>', '<p style="font-size:13px">Sharp</p>'],
+  'control-covered': ['<button>Save this</button><div style="position:absolute;left:0;top:0;width:30px;height:32px;background:#fff"></div>', '<button>Save this</button>'],
   'padding-sides': ['<button style="padding:0 12px 0 4px">Save</button>', '<button>Save</button>'],
   'padding-ends': ['<button style="height:auto;padding:4px 12px 10px">Save</button>', '<button style="height:auto;padding:6px 12px">Save</button>'],
   'center-sideways': [`<button style="width:40px;padding:0;display:flex;align-items:center">${icon('margin-left:3px')}</button>`, `<button style="width:40px;padding:0;display:flex;align-items:center;justify-content:center">${icon()}</button>`],
@@ -65,6 +67,13 @@ for (const [rule, [bad, good]] of Object.entries(CASES)) {
     assert.deepEqual(await rulesFor(good), [], 'a clean example was refused');
   });
 }
+
+test('the open list of a search box may cover what is under it, and a closed one may not', async () => {
+  const search = (open) =>
+    `<div style="position:relative"><input role="combobox" aria-label="Find" aria-expanded="${open}" aria-controls="list" style="height:32px;border:1px solid #666"><div style="position:absolute;top:32px;left:0;width:300px;height:60px;background:#fff"><div id="list" role="listbox" aria-label="Results"><div role="option" style="height:32px">Row</div></div></div></div><button>Save this</button>`;
+  assert.ok(!(await rulesFor(search(true))).includes('control-covered'));
+  assert.ok((await rulesFor(search(false))).includes('control-covered'));
+});
 
 test('an allowed exception needs a reason', async () => {
   assert.deepEqual(await rulesFor('<button data-ui-ok="padding-sides: room for a check mark" style="padding:0 12px 0 4px">Save</button>'), []);

@@ -91,7 +91,7 @@ async function audit(combo) {
         await page.evaluate(() => document.getElementById('ui-audit-marks')?.remove());
         for (const f of findings.slice(-mine.length)) f.shot = file;
       }
-      if (name === 'hard text') return;
+      if (name === 'hard text' || name === 'longer words') return;
       for (const item of await visibleWords(page)) words.set(`${item.kind}|${item.text}`, { ...item, state: name });
       if (['start', 'message open', 'settings', 'search: found'].includes(name) || name.startsWith('dialog')) {
         await page.evaluate(axe.source);
