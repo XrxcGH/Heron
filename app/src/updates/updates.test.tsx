@@ -78,6 +78,18 @@ it('answers a person who asked', async () => {
   await barSays('Heron could not look for updates.');
 });
 
+it('believes news over an older answer', async () => {
+  let answer = (_: unknown) => {};
+  app.choose.mockImplementationOnce(() => new Promise((done) => (answer = done as typeof answer)));
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('radiogroup', { name: 'Updates' }).getByRole('radio', { name: 'Never check' }).click();
+  await vi.waitFor(() => expect(app.choose.mock.lastCall).toEqual(['never']));
+  say({ is: 'unknown' });
+  answer({ is: 'downloading', version: '1.3.0' });
+  await settle();
+  await expect.element(page.getByRole('main').getByText('Not checked yet.')).toBeVisible();
+});
+
 it('says that a build cannot update itself', async () => {
   say({ is: 'unable' });
   await ask();

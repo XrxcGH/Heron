@@ -65,12 +65,17 @@ pub enum Progress {
     },
 }
 
-/// A newer version.
+/// A newer version that is not here yet.
 struct Found {
     update: Update,
-    /// Once it is here and its signature is right.
-    installer: Option<Vec<u8>>,
     /// Whether the person asked for this version, so that it installs with every choice.
+    asked: bool,
+}
+
+/// One that is here, with a signature that is right.
+struct Ready {
+    update: Update,
+    installer: Vec<u8>,
     asked: bool,
 }
 
@@ -81,11 +86,14 @@ pub struct Updates {
     changed: Notify,
     progress: Mutex<Progress>,
     found: Mutex<Option<Found>>,
+    /// Stays until a newer one is here too.
+    ready: Mutex<Option<Ready>>,
     /// When Heron last looked or downloaded, and whether that worked.
     last: Mutex<Option<(SystemTime, bool)>>,
     /// One check or download at a time.
     turn: tokio::sync::Mutex<()>,
     started: AtomicBool,
+    quits: AtomicBool,
 }
 
 /// Where updates come from. Tests use their own.
@@ -155,7 +163,7 @@ impl Updates {
         // The one that runs already gives the answer.
         let Ok(_turn) = self.turn.try_lock() else { return };
         // One that was found stays until there is an answer.
-        let had = self.found.lock().unwrap().is_some();
+        let had = self.found.lock().unwrap().is_some() || self.ready.lock().unwrap().is_some();
         if !had {
             self.say(app, Progress::Checking);
         }
@@ -164,13 +172,10 @@ impl Updates {
         match result {
             Ok(Some(update)) => {
                 let version = update.version.clone();
-                let same = matches!(&*self.found.lock().unwrap(), Some(found) if found.update.version == version);
-                if !same {
-                    *self.found.lock().unwrap() = Some(Found {
-                        update,
-                        installer: None,
-                        asked: false,
-                    });
+                let ready = matches!(&*self.ready.lock().unwrap(), Some(ready) if ready.update.version == version);
+                let found = matches!(&*self.found.lock().unwrap(), Some(found) if found.update.version == version);
+                if !ready && !found {
+                    *self.found.lock().unwrap() = Some(Found { update, asked: false });
                     self.say(app, Progress::Offered { version });
                 }
                 self.fetch(app).await;
@@ -178,6 +183,7 @@ impl Updates {
             // Also when the owner took one back.
             Ok(None) => {
                 self.found.lock().unwrap().take();
+                self.ready.lock().unwrap().take();
                 self.say(app, Progress::Newest);
             }
             Err(_) if had => {}
@@ -194,15 +200,15 @@ impl Updates {
         if let Some(found) = &mut *self.found.lock().unwrap() {
             found.asked = true;
         }
-        let Ok(_turn) = self.turn.try_lock() else { return };
+        let _turn = self.turn.lock().await;
         self.fetch(app).await;
     }
 
-    /// Downloads the version that was found and checks its signature, if the person wants it and it is not here yet.
+    /// Downloads the version that was found and checks its signature, if the person wants it.
     async fn fetch<R: Runtime>(&self, app: &AppHandle<R>) {
         let (update, asked) = match &*self.found.lock().unwrap() {
-            Some(found) if found.installer.is_none() => (found.update.clone(), found.asked),
-            _ => return,
+            Some(found) => (found.update.clone(), found.asked),
+            None => return,
         };
         if !self.wants(asked) {
             return;
@@ -223,9 +229,12 @@ impl Updates {
         .await;
         match result {
             Some(Ok(installer)) => {
-                if let Some(found) = &mut *self.found.lock().unwrap() {
-                    found.installer = Some(installer);
-                }
+                self.found.lock().unwrap().take();
+                *self.ready.lock().unwrap() = Some(Ready {
+                    update: update.clone(),
+                    installer,
+                    asked,
+                });
                 self.say(app, Progress::Ready { version });
             }
             Some(Err(_)) => {
@@ -234,7 +243,6 @@ impl Updates {
             }
             None => self.say(app, Progress::Offered { version }),
         }
-        self.settle(app);
     }
 
     /// Ends when the person no longer wants a version.
@@ -248,34 +256,50 @@ impl Updates {
         }
     }
 
-    /// Follows a new choice. A version that nobody asked for does not stay downloaded.
+    /// Drops what nobody asked for and the person no longer wants.
     fn settle<R: Runtime>(&self, app: &AppHandle<R>) {
         let choice = *self.choice.lock().unwrap();
+        if choice == Choice::Auto {
+            return;
+        }
+        let dropped = self.ready.lock().unwrap().take_if(|ready| !ready.asked);
         let next = {
             let mut found = self.found.lock().unwrap();
-            match (&mut *found, choice) {
-                (Some(one), Choice::Ask) if !one.asked => {
-                    one.installer = None;
-                    let version = one.update.version.clone();
-                    Progress::Offered { version }
-                }
-                (Some(one), Choice::Never) if !one.asked => {
-                    *found = None;
-                    Progress::Unknown
-                }
-                _ => return,
+            let lost = choice == Choice::Never && found.take_if(|found| !found.asked).is_some();
+            if dropped.is_none() && !lost {
+                return;
             }
+            if let (Choice::Ask, None, Some(ready)) = (choice, &*found, dropped) {
+                *found = Some(Found {
+                    update: ready.update,
+                    asked: false,
+                });
+            }
+            found.as_ref().map(|found| Progress::Offered {
+                version: found.update.version.clone(),
+            })
         };
-        self.say(app, next);
+        if choice == Choice::Never {
+            // So that a change back looks again at once.
+            *self.last.lock().unwrap() = None;
+        }
+        let ready = self.ready.lock().unwrap().as_ref().map(|ready| Progress::Ready {
+            version: ready.update.version.clone(),
+        });
+        self.say(app, next.or(ready).unwrap_or_default());
     }
 
-    fn choose<R: Runtime>(&self, app: &AppHandle<R>, choice: Choice) {
+    fn set_choice(&self, choice: Choice) -> bool {
         let before = mem::replace(&mut *self.choice.lock().unwrap(), choice);
         self.changed.notify_waiters();
-        // A download that runs now does this itself when it ends.
-        if let (true, Ok(_turn)) = (before != choice, self.turn.try_lock()) {
-            self.settle(app);
-        }
+        before != choice
+    }
+
+    /// Follows a new choice, once the check or download that runs now has ended. The choice itself counts at once.
+    async fn follow_choice<R: Runtime>(&self, app: &AppHandle<R>) {
+        let _turn = self.turn.lock().await;
+        self.settle(app);
+        self.fetch(app).await;
     }
 
     /// Looks for a newer version by itself, if the person wants that and it is time.
@@ -286,10 +310,10 @@ impl Updates {
         }
     }
 
-    fn take_ready(&self) -> Option<(Update, Vec<u8>)> {
-        let mut found = self.found.lock().unwrap();
-        let installer = found.as_mut()?.installer.take()?;
-        Some((found.take()?.update, installer))
+    /// The version to install now. A choice that was just made counts already.
+    fn take_ready(&self) -> Option<Ready> {
+        let mut ready = self.ready.lock().unwrap();
+        ready.take_if(|ready| self.wants(ready.asked))
     }
 }
 
@@ -316,17 +340,12 @@ pub fn choose_updates(app: AppHandle, updates: State<Updates>, choice: Choice) -
     let Some(source) = Source::of(&app) else {
         return Progress::Unable;
     };
-    updates.choose(&app, choice);
+    if updates.set_choice(choice) {
+        let app = app.clone();
+        spawn(async move { app.state::<Updates>().follow_choice(&app).await });
+    }
     if !updates.started.swap(true, Ordering::Relaxed) {
         spawn(keep_checking(app.clone(), source));
-    } else if choice == Choice::Auto {
-        // One that was offered before. Does nothing without one.
-        let app = app.clone();
-        spawn(async move {
-            let updates = app.state::<Updates>();
-            let _turn = updates.turn.lock().await;
-            updates.fetch(&app).await;
-        });
     }
     updates.progress.lock().unwrap().clone()
 }
@@ -349,8 +368,8 @@ pub async fn download_update(app: AppHandle, updates: State<'_, Updates>) -> Res
 /// Starts the installer, which starts the new version.
 #[tauri::command(async)]
 pub fn restart_to_update(app: AppHandle, updates: State<Updates>) {
-    if let Some((update, installer)) = updates.take_ready() {
-        let _ = update.restart_after_install(true).install(installer);
+    if let Some(ready) = updates.take_ready() {
+        let _ = ready.update.restart_after_install(true).install(ready.installer);
         // Only when the installer did not start. The updater has hidden the window and the tray icon by then, so this Heron starts again.
         app.restart();
     }
@@ -358,7 +377,12 @@ pub fn restart_to_update(app: AppHandle, updates: State<Updates>) {
 
 /// Stops Heron, and lets an update that is ready install itself. When Windows shuts down, this does not run, so nothing is installed.
 pub fn quit(app: &AppHandle) {
-    let Some((update, installer)) = app.state::<Updates>().take_ready() else {
+    let updates = app.state::<Updates>();
+    // A second click must not stop Heron before the installer runs.
+    if updates.quits.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let Some(ready) = updates.take_ready() else {
         return app.exit(0);
     };
     if let Some(window) = app.get_webview_window("main") {
@@ -367,7 +391,7 @@ pub fn quit(app: &AppHandle) {
     let app = app.clone();
     // Windows can look at the installer for a while before it starts.
     thread::spawn(move || {
-        let _ = update.restart_after_install(false).install(installer);
+        let _ = ready.update.restart_after_install(false).install(ready.installer);
         app.exit(0);
     });
 }
@@ -552,10 +576,18 @@ mod tests {
         assert_eq!(progress(&updates), ready);
         server.release(&keys, "1.4.0", Some("1.4.0"), server.at("/a.exe"));
         block_on(updates.check(app.handle(), &source));
-        let (update, installer) = updates.take_ready().unwrap();
-        assert_eq!((update.version.as_str(), &installer[..]), ("1.4.0", INSTALLER));
+        // Also when its first download breaks off.
+        server.release(&keys, "1.5.0", Some("1.5.0"), server.at("/gone.exe"));
+        block_on(updates.check(app.handle(), &source));
+        assert!(matches!(progress(&updates), Progress::Broken { .. }));
+        let ready = updates.take_ready().unwrap();
+        assert_eq!(
+            (ready.update.version.as_str(), &ready.installer[..]),
+            ("1.4.0", INSTALLER)
+        );
         assert!(updates.take_ready().is_none());
         // After "Tell me first", only on request.
+        server.release(&keys, "1.4.0", Some("1.4.0"), server.at("/a.exe"));
         let updates = with(Choice::Ask);
         block_on(updates.check(app.handle(), &source));
         assert!(updates.take_ready().is_none());
@@ -639,21 +671,42 @@ mod tests {
         for (choice, then) in [(Choice::Never, Progress::Unknown), (Choice::Ask, offered("1.3.0"))] {
             let updates = with(Choice::Auto);
             block_on(updates.check(app.handle(), &source));
-            updates.choose(app.handle(), choice);
-            assert_eq!(progress(&updates), then);
+            assert!(updates.set_choice(choice));
+            // Even before Heron has followed it.
             assert!(updates.take_ready().is_none());
+            block_on(updates.follow_choice(app.handle()));
+            assert_eq!(progress(&updates), then);
+            // Changed back, so Heron gets it again soon.
+            updates.set_choice(Choice::Auto);
+            block_on(updates.follow_choice(app.handle()));
+            block_on(updates.look_again(app.handle(), &source));
+            assert!(updates.take_ready().is_some(), "{choice:?}");
         }
         // One that the person asked for stays, and a later one is only offered.
         let updates = with(Choice::Ask);
         block_on(updates.check(app.handle(), &source));
         block_on(updates.download(app.handle()));
-        updates.choose(app.handle(), Choice::Never);
+        updates.set_choice(Choice::Never);
+        block_on(updates.follow_choice(app.handle()));
         assert!(matches!(progress(&updates), Progress::Ready { .. }));
         server.asked.lock().unwrap().clear();
         server.release(&keys, "1.4.0", Some("1.4.0"), server.at("/a.exe"));
         block_on(updates.check(app.handle(), &source));
         assert_eq!((progress(&updates), server.count("/a.exe")), (offered("1.4.0"), 0));
-        assert!(updates.take_ready().is_none());
+        assert_eq!(updates.take_ready().unwrap().update.version, "1.3.0");
+        // In the middle of a check that takes a moment.
+        let updates = with(Choice::Auto);
+        thread::scope(|scope| {
+            let handle = app.handle().clone();
+            let (updates, source) = (&updates, &source);
+            scope.spawn(move || block_on(updates.check(&handle, source)));
+            while !matches!(progress(updates), Progress::Checking) && updates.last.lock().unwrap().is_none() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            updates.set_choice(Choice::Never);
+            block_on(updates.follow_choice(app.handle()));
+        });
+        assert_eq!(progress(&updates), Progress::Unknown);
         // In the middle of a download that would take a long time.
         server.release(&keys, "1.5.0", Some("1.5.0"), server.at("/slow.exe"));
         for (choice, then) in [(Choice::Never, Progress::Unknown), (Choice::Ask, offered("1.5.0"))] {
@@ -667,7 +720,8 @@ mod tests {
                     assert!(start.elapsed() < SLOW);
                     thread::sleep(Duration::from_millis(5));
                 }
-                updates.choose(app.handle(), choice);
+                updates.set_choice(choice);
+                block_on(updates.follow_choice(app.handle()));
             });
             assert!(start.elapsed() < SLOW);
             assert_eq!(progress(&updates), then);

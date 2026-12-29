@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { updates } from '../native';
 import type { Settings } from '../settings/settings';
 
@@ -25,10 +25,10 @@ const WORDS: Record<Progress['is'], (version: string) => string> = {
   downloading: (version) => `Heron ${version} is downloading.`,
   ready: (version) => `Heron ${version} is ready. Restart or quit Heron to install it.`,
   unchecked: () => 'Heron could not look for updates. Check your connection and try again.',
-  broken: (version) => `Heron ${version} could not be downloaded. Check your connection and try again.`,
+  broken: (version) => `Heron ${version} could not be downloaded. Check your connection, or try again later.`,
 };
 /** How long the status bar shows an answer that needs nothing from the person. Settings keeps showing it. */
-const ANSWER_TIME = 10_000;
+const ANSWER_TIME = 30_000;
 
 export type UpdateState = {
   words: string;
@@ -45,10 +45,24 @@ export type UpdateState = {
 export function useUpdates(choice: Settings['updates']): UpdateState | null {
   const [progress, setProgress] = useState<Progress>({ is: 'unknown' });
   const [asked, setAsked] = useState(false);
-  useEffect(() => updates?.onProgress(setProgress), []);
+  /** How often the app has told where things are. */
+  const told = useRef(0);
+  useEffect(
+    () =>
+      updates?.onProgress((now) => {
+        told.current++;
+        setProgress(now);
+      }),
+    [],
+  );
   // An answer can arrive after newer news.
-  useEffect(() => void updates?.choose(choice).then((now) => setProgress((heard) => (heard.is === 'unknown' ? now : heard))), [choice]);
-  const answered = asked && (progress.is === 'newest' || progress.is === 'unable');
+  useEffect(() => {
+    const before = told.current;
+    void updates?.choose(choice).then((now) => {
+      if (told.current === before) setProgress(now);
+    });
+  }, [choice]);
+  const answered = asked && ['newest', 'unable', 'unchecked'].includes(progress.is);
   useEffect(() => {
     if (!answered) return;
     const timer = setTimeout(() => setAsked(false), ANSWER_TIME);

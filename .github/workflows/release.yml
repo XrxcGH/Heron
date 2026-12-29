@@ -128,7 +128,8 @@ jobs:
       - name: Upload everything to a draft
         run: |
           # A draft of an earlier try would mix with this one.
-          [ -z "$(gh release list --json tagName --jq ".[] | select(.tagName == \"$TAG\")")" ] || { echo "Delete the draft of $TAG first."; exit 1; }
+          same=$(gh release list --json tagName --jq ".[] | select(.tagName == \"$TAG\")")
+          [ -z "$same" ] || { echo "Delete the draft of $TAG first."; exit 1; }
           gh release create "$TAG" files/* --draft --target "$GITHUB_SHA" --title "Heron ${TAG#v}" --generate-notes
       # Copies of Heron look for latest.json as soon as the release is public, so nothing may be missing by then.
       - name: Check what GitHub has, then publish
