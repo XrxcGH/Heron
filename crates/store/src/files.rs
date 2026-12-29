@@ -66,8 +66,20 @@ pub struct OldAttachments {
 /// Old enough, and with a copy on a server. A message that also waits to be sent there, such as a draft, is not in it.
 const REMOVABLE: &str = "account.kind != 'local'
     AND EXISTS (SELECT 1 FROM place WHERE place.message_id = message.id AND server_uid IS NOT NULL)
-    AND NOT EXISTS (SELECT 1 FROM place WHERE place.message_id = message.id AND server_uid IS NULL)
-    AND message.id IN (SELECT part.message_id FROM attachment JOIN part ON part.id = part_id WHERE file IS NOT NULL)";
+    AND NOT EXISTS (SELECT 1 FROM place WHERE place.message_id = message.id AND server_uid IS NULL)";
+
+/// Starts from the attachments, because most messages have none.
+const HAS_FILES: &str =
+    "message.id IN (SELECT part.message_id FROM attachment JOIN part ON part.id = part_id WHERE file IS NOT NULL)";
+
+/// The conversations of messages that have an id, or name it. One of each is enough, because they were joined when they arrived.
+const BY_MESSAGE_ID: &str =
+    "SELECT * FROM (SELECT conversation_id FROM message WHERE account_id = ?1 AND message_id = ?2 LIMIT 1)
+    UNION SELECT * FROM (SELECT conversation_id FROM reference JOIN message ON message.id = reference.message_id
+    WHERE reference.account_id = ?1 AND refers_to = ?2 LIMIT 1)";
+
+const PLACES: &str =
+    "SELECT folder_id, server_uid FROM place WHERE message_id = ?1 AND server_uid IS NOT NULL ORDER BY id";
 
 impl Store {
     /// Stores a message with its attachments and its place, and finds its conversation. Returns its id. A message that is already
@@ -166,7 +178,7 @@ impl Store {
     pub fn old_attachments(&self, time: i64) -> Result<Vec<OldAttachments>, MailError> {
         let mut messages = self.db.prepare(&format!(
             "SELECT message.id FROM message JOIN account ON account.id = message.account_id
-             WHERE message.received < ?1 AND {REMOVABLE} ORDER BY message.received, message.id"
+             WHERE message.received < ?1 AND {REMOVABLE} AND {HAS_FILES} ORDER BY message.received, message.id"
         ))?;
         let ids = messages.query_map([time], |row| row.get(0))?;
         ids.map(|id| {
@@ -200,6 +212,9 @@ impl Store {
             )?
             .query_map([old.message], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
+        if files.is_empty() {
+            return Ok(false);
+        }
         work.execute(
             "UPDATE attachment SET file = NULL, key = NULL WHERE part_id IN (SELECT id FROM part WHERE message_id = ?1)",
             [old.message],
@@ -389,7 +404,10 @@ fn insert(work: &Transaction, message: &Parsed, arrived: Arrived, files: &Files)
     )?;
     let id = work.last_insert_rowid();
     for refers_to in &message.references {
-        work.execute("INSERT INTO reference VALUES (?1, ?2)", params![id, refers_to])?;
+        work.execute(
+            "INSERT INTO reference VALUES (?1, ?2, ?3)",
+            params![arrived.account, id, refers_to],
+        )?;
     }
     for (position, (part, file)) in message.stored.parts.iter().zip(files).enumerate() {
         let body = part.body.as_ref().filter(|_| part.attachment.is_none());
@@ -443,11 +461,9 @@ fn insert_place(db: &Connection, message: i64, arrived: Arrived) -> rusqlite::Re
 }
 
 fn places(db: &Connection, message: i64) -> rusqlite::Result<Vec<(i64, u32)>> {
-    db.prepare_cached(
-        "SELECT folder_id, server_uid FROM place WHERE message_id = ?1 AND server_uid IS NOT NULL ORDER BY id",
-    )?
-    .query_map([message], |row| Ok((row.get(0)?, row.get(1)?)))?
-    .collect()
+    db.prepare_cached(PLACES)?
+        .query_map([message], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
 }
 
 /// The conversations of one account.
@@ -467,12 +483,7 @@ impl Lookup for Account<'_> {
     }
 
     fn by_message_ids(&self, ids: &[&str]) -> rusqlite::Result<Vec<i64>> {
-        let mut find = self.db.prepare_cached(
-            // One of each is enough. All messages that have or name the same id were joined when they arrived.
-            "SELECT * FROM (SELECT conversation_id FROM message WHERE account_id = ?1 AND message_id = ?2 LIMIT 1)
-             UNION SELECT * FROM (SELECT conversation_id FROM reference JOIN message ON message.id = reference.message_id
-             WHERE refers_to = ?2 AND account_id = ?1 LIMIT 1)",
-        )?;
+        let mut find = self.db.prepare_cached(BY_MESSAGE_ID)?;
         let mut found = BTreeSet::new();
         for id in ids {
             for conversation in find.query_map(params![self.id, id], |row| row.get(0))? {
@@ -759,12 +770,142 @@ mod tests {
         assert!(theirs.exists());
     }
 
+    /// In a first sync, the newest message arrives first, so the replies are here before the original.
+    #[test]
+    fn a_message_joins_every_reply_that_was_here_before_it() {
+        let (_dir, mut store) = store();
+        let reply = |id: &str| with_pdf(id, "In-Reply-To: <a@x>\r\n");
+        let one = add(&mut store, 1, &reply("b"), 3);
+        let two = add(&mut store, 1, &reply("c"), 2);
+        assert_eq!(conversation(&store, one), conversation(&store, two));
+        // Three that have nothing in common yet.
+        let apart = ["d", "e", "f"].map(|id| add(&mut store, 1, &with_pdf(id, ""), 4));
+        let newest = add(
+            &mut store,
+            1,
+            &with_pdf("g", "References: <d@x> <e@x> <f@x> <b@x>\r\n"),
+            5,
+        );
+        let kept = conversation(&store, newest);
+        assert_eq!(apart.map(|id| conversation(&store, id)), [kept; 3]);
+        assert_eq!([one, two].map(|id| conversation(&store, id)), [kept; 2]);
+        let original = add(&mut store, 1, &with_pdf("a", ""), 1);
+        assert_eq!(conversation(&store, original), kept);
+        // Both kinds of numbers are never used again.
+        let counted = "SELECT count(*) FROM sqlite_sequence WHERE name IN ('conversation', 'message')";
+        assert_eq!(store.db.query_row(counted, [], |row| row.get::<_, i64>(0)).unwrap(), 2);
+        let last: i64 = store
+            .db
+            .query_row(
+                "SELECT max(seq) FROM sqlite_sequence WHERE name = 'conversation'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let new = add(&mut store, 1, &with_pdf("z", ""), 9);
+        assert!(conversation(&store, new) > last);
+    }
+
+    #[test]
+    fn everything_about_a_message_is_stored() {
+        let (_dir, mut store) = store();
+        let raw = String::from_utf8(with_pdf(
+            "a",
+            "From: Ana <ana@example.com>\r\nDate: Tue, 1 Dec 2026 10:00:00 +0200\r\n",
+        ))
+        .unwrap();
+        let raw = raw.replace(
+            "Content-Type: application/pdf",
+            "Content-ID: <pic@x>\r\nContent-Type: application/pdf",
+        );
+        for (number, state) in [
+            (1, [true, false, false]),
+            (2, [false, true, false]),
+            (3, [false, false, true]),
+        ] {
+            let mut about = arrived(1, 77);
+            about.place = Place {
+                folder: 1,
+                server_uid: Some(number),
+                seen: state[0],
+                flagged: state[1],
+                answered: state[2],
+            };
+            let id = store.add_message(&parse(raw.as_bytes()), about).unwrap();
+            let found = store.db.query_row(
+                "SELECT json_array(message.message_id, message.received, place.received, sent, sender_name, sender_address, subject, preview, size, seen, flagged, answered)
+                 FROM message JOIN place ON place.message_id = message.id WHERE message.id = ?1",
+                [id], |row| row.get::<_, String>(0)).unwrap();
+            let [seen, flagged, answered] = state.map(u8::from);
+            assert_eq!(found, format!("[\"a@x\",77,77,1796112000,\"Ana\",\"ana@example.com\",\"Report\",\"See below\",{},{seen},{flagged},{answered}]", raw.len()));
+            let part: String = store.db.query_row(
+                "SELECT json_array(name, type, content_id, size, body IS NULL) FROM attachment JOIN part ON part_id = part.id WHERE part.message_id = ?1",
+                [id], |row| row.get(0)).unwrap();
+            assert_eq!(part, "[\"zanzibar.pdf\",\"application/pdf\",\"pic@x\",13,1]");
+        }
+    }
+
+    /// Without its index, each of these reads far more than it needs.
+    #[test]
+    fn every_lookup_uses_its_index() {
+        let (_dir, store) = store();
+        let removable = format!("SELECT message.id FROM message JOIN account ON account.id = message.account_id WHERE message.id = 1 AND {REMOVABLE}");
+        for (sql, expected) in [
+            (
+                BY_MESSAGE_ID,
+                &[
+                    "message_by_message_id (account_id=? AND message_id=?)",
+                    "reference_by_target (account_id=? AND refers_to=?)",
+                ][..],
+            ),
+            (PLACES, &["place_of_message (message_id=?)"]),
+            (
+                "SELECT message_id FROM place WHERE folder_id = 1 ORDER BY received DESC",
+                &["place_newest (folder_id=?)"],
+            ),
+            (
+                &removable,
+                &["message USING INTEGER PRIMARY KEY (rowid=?)", "(message_id=?)"],
+            ),
+        ] {
+            let mut plan = store
+                .db
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    sql.replace("?1", "1").replace("?2", "'a'")
+                ))
+                .unwrap();
+            let steps: Vec<String> = plan
+                .query_map([], |row| row.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            for part in expected {
+                assert!(
+                    steps.iter().any(|step| step.contains(part)),
+                    "{part} is not in {steps:#?}"
+                );
+            }
+            assert!(
+                !steps.iter().any(|step| step.starts_with("SCAN")
+                    && ["message", "place", "part", "attachment", "reference"]
+                        .iter()
+                        .any(|table| step.contains(&format!("SCAN {table}")))),
+                "{steps:#?}"
+            );
+            assert!(
+                !steps.iter().any(|step| step.contains("TEMP B-TREE FOR ORDER BY")) || !sql.ends_with("DESC"),
+                "{steps:#?}"
+            );
+        }
+    }
+
     /// Each of these once read every message of the account, which takes seconds with 100,000 of them.
     #[test]
     fn nothing_reads_every_message() {
         let (_dir, store) = store();
         let old =
-            format!("SELECT message.id FROM message JOIN account ON account.id = message.account_id WHERE {REMOVABLE}");
+            format!("SELECT message.id FROM message JOIN account ON account.id = message.account_id WHERE {REMOVABLE} AND {HAS_FILES}");
         for sql in ["DELETE FROM conversation WHERE id = 1", &old] {
             let mut plan = store.db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let steps = plan.query_map([], |row| row.get::<_, String>(3)).unwrap();

@@ -1,7 +1,10 @@
 //! Takes a message apart, and puts its original bytes together again.
 
 use mail_parser::{preview_html, Charset, Header, HeaderName, Message, MessageParser, MessagePart};
-use std::{collections::HashMap, fmt, panic};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt, panic,
+};
 
 /// What follows the last of these is kept, and not taken apart. Each attachment is a file, so a message could otherwise fill the disk.
 const MOST_PARTS: usize = 500;
@@ -11,7 +14,7 @@ const MOST_REFERENCES: usize = 100;
 const LONGEST_ID: usize = 998;
 const LONGEST_SUBJECT: usize = 1000;
 const LONGEST_NAME: usize = 255;
-/// How much of the end of a long file name is kept.
+/// How much of the end of a long file name or address is kept.
 const NAME_END: usize = 50;
 const LONGEST_PREVIEW: usize = 200;
 
@@ -185,14 +188,16 @@ fn decode(bytes: &[u8], charset: Option<Charset>) -> String {
 /// The charset that HTML names in itself, near its start.
 fn charset_in(html: &[u8]) -> Option<Charset> {
     let start = String::from_utf8_lossy(&html[..html.len().min(4096)]).to_lowercase();
-    let after = start[start.find("<meta")?..]
-        .split_once("charset=")?
-        .1
-        .trim_start_matches(['"', '\'', ' ']);
+    let mut tags = start
+        .split("<meta")
+        .skip(1)
+        .map(|tag| tag.split('>').next().unwrap_or(tag));
+    let after = tags.find_map(|tag| Some(tag.split_once("charset=")?.1.trim_start_matches(['"', '\'', ' '])))?;
     let end = after
         .find(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c))
         .unwrap_or(after.len());
-    Charset::from_label(&after.as_bytes()[..end])
+    // The tag was just read as ASCII, so a charset in which it would not be, such as UTF-16, cannot be right.
+    Charset::from_label(&after.as_bytes()[..end]).filter(|charset| charset.decode(b"<meta") == "<meta")
 }
 
 /// The headers again, if they hold bytes that are not UTF-8. The standard forbids those, and old programs send them.
@@ -220,8 +225,23 @@ fn read(raw: &[u8]) -> Option<Parsed> {
     let message_id = headers.all(HeaderName::MessageId).next();
     let message_id = message_id.and_then(|header| header.value().as_text_list()?.iter().find_map(usable_id));
     let mut references: Vec<String> = vec![];
-    let named = headers.all(HeaderName::References).flat_map(|header| ids(&header));
-    for id in named.chain(headers.all(HeaderName::InReplyTo).flat_map(|header| ids(&header))) {
+    let people = [
+        HeaderName::From,
+        HeaderName::Sender,
+        HeaderName::ReplyTo,
+        HeaderName::To,
+        HeaderName::Cc,
+    ];
+    let people = people.into_iter().flat_map(|name| headers.all(name));
+    let people: HashSet<String> = people
+        .filter_map(|header| header.value().as_address())
+        .flat_map(|list| list.mailboxes())
+        .filter_map(|person| Some(person.address()?.trim().to_lowercase()))
+        .collect();
+    let named = headers
+        .all(HeaderName::References)
+        .chain(headers.all(HeaderName::InReplyTo));
+    for id in named.flat_map(|header| ids(&header, &people)) {
         if !references.contains(&id) && Some(&id) != message_id.as_ref() {
             references.push(id);
             if references.len() > MOST_REFERENCES {
@@ -236,7 +256,9 @@ fn read(raw: &[u8]) -> Option<Parsed> {
         message_id,
         references,
         sent: headers
-            .date()
+            .all(HeaderName::Date)
+            .next()
+            .and_then(|header| header.value().as_datetime())
             .filter(|date| date.is_valid())
             .map(|date| date.to_timestamp()),
         sender_name,
@@ -265,37 +287,142 @@ fn sender<'a>(headers: &(impl Iterator<Item = Header<'a>> + Clone)) -> (String, 
 
 /// Hidden characters stay visible in an address. Without them it could look the same as a real one.
 fn plain_address(address: &str) -> String {
-    let odd = |c: char| hidden(c) || blank(c) || c.is_control();
-    address
-        .trim()
-        .chars()
-        .map(|c| if odd(c) { '\u{fffd}' } else { c })
-        .take(LONGEST_NAME)
-        .collect()
+    let odd = |c: char| hidden(c) || joiner(c) || blank(c) || c.is_control();
+    shortened(
+        address
+            .trim()
+            .chars()
+            .map(|c| if odd(c) { '\u{fffd}' } else { c })
+            .collect(),
+    )
 }
 
-/// The ids in a References or In-Reply-To header. Old programs write a sentence around the id, and an address before it.
-fn ids(header: &Header) -> Vec<String> {
-    let value = header.value();
-    let mut found: Vec<String> = value
-        .as_text_list()
-        .iter()
-        .flat_map(|list| list.iter())
-        .filter_map(usable_id)
-        .collect();
-    let mut inside = false;
-    let sentence = header.raw_value().iter().any(|byte| {
-        match byte {
-            b'<' => inside = true,
-            b'>' => inside = false,
-            byte => return !inside && !byte.is_ascii_whitespace() && *byte != b',',
+/// The ids in a References or In-Reply-To header. Old programs write a sentence around the id, with the address of a person in it.
+/// If that counted, unrelated replies to the same person would be joined.
+fn ids(header: &Header, people: &HashSet<String>) -> Vec<String> {
+    let value = String::from_utf8_lossy(header.raw_value());
+    let (mut found, mut words, mut sentence) = (vec![], vec![], false);
+    let mut unclosed = [false; 2];
+    let mut rest = &value[..];
+    while let Some(c) = rest.chars().next() {
+        let (kind, end) = match c {
+            // Their end is looked for in vain only once, because a header can hold a million of them.
+            '(' => (0, (!unclosed[0]).then(|| comment_end(rest)).flatten()),
+            '"' => (
+                1,
+                (!unclosed[1]).then(|| rest[1..].find('"')).flatten().map(|end| end + 2),
+            ),
+            '<' => {
+                // Without its end, it goes up to the next one.
+                let end = rest[1..].find(['<', '>']).map_or(rest.len(), |end| end + 1);
+                let (id, after) = rest.split_at(end);
+                if !names_a_person(&words) {
+                    found.extend(usable_id(&id[1..]));
+                }
+                words.clear();
+                rest = after.strip_prefix('>').unwrap_or(after);
+                continue;
+            }
+            c if c.is_whitespace() || ",;".contains(c) => {
+                rest = &rest[c.len_utf8()..];
+                continue;
+            }
+            _ => {
+                let end = rest.find(|c: char| c.is_whitespace() || ",;<(\"".contains(c));
+                let (word, after) = rest.split_at(end.unwrap_or(rest.len()));
+                words.push(word);
+                sentence = true;
+                rest = after;
+                continue;
+            }
+        };
+        match end {
+            Some(end) => {
+                if kind == 1 {
+                    words.push(&rest[..end]);
+                    sentence = true;
+                }
+                rest = &rest[end..];
+            }
+            None => {
+                unclosed[kind] = true;
+                rest = &rest[1..];
+            }
         }
-        false
-    });
-    if sentence && found.len() > 1 {
+    }
+    if found.is_empty() && !value.contains('<') {
+        // Some programs leave the brackets out. Then every word has to be an id.
+        found = words
+            .iter()
+            .map(|word| usable_id(word))
+            .collect::<Option<_>>()
+            .unwrap_or_default();
+        sentence = false;
+    }
+    found.retain(|id| !people.contains(&id.to_lowercase()));
+    // In a sentence, the id is at the end. A list of references is never a sentence.
+    if sentence && found.len() > 1 && header.name() == HeaderName::InReplyTo {
         found.drain(..found.len() - 1);
     }
     found
+}
+
+/// Where a comment ends. Comments can hold others.
+fn comment_end(text: &str) -> Option<usize> {
+    let (mut depth, mut escaped) = (0, false);
+    for (at, c) in text.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '(' => depth += 1,
+            ')' if depth == 1 => return Some(at + 1),
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether what follows these words is an address, as in `message from Ana <ana@example.com>`, and not an id, as in
+/// `Your message of "Tue, 1 Dec" <m1@example.com>`.
+fn names_a_person(words: &[&str]) -> bool {
+    #[rustfmt::skip]
+    const DAYS_AND_MONTHS: [&str; 37] = [
+        "mon", "tue", "wed", "thu", "fri", "sat", "sun", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+        "january", "february", "march", "april", "june", "july", "august", "september", "october", "november", "december",
+    ];
+    const BEFORE_AN_ID: [&str; 12] = [
+        "message",
+        "message-id",
+        "id",
+        "mail",
+        "email",
+        "e-mail",
+        "letter",
+        "article",
+        "post",
+        "re",
+        "wrote",
+        "writes",
+    ];
+    // What is left of a damaged id is not a name.
+    let words: Vec<String> = words
+        .iter()
+        .filter(|word| !word.contains(['@', '>']))
+        .map(|word| word.trim_end_matches([':', '.']).to_lowercase())
+        .collect();
+    let Some(last) = words.last() else {
+        return false;
+    };
+    let dated = words.iter().rposition(|word| word == "of").is_some_and(|of| {
+        let after = words[of + 1..].join(" ");
+        let year = |word: &str| word.len() == 4 && (word.starts_with("19") || word.starts_with("20"));
+        after
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| DAYS_AND_MONTHS.contains(&word) || year(word))
+    });
+    !dated && !BEFORE_AN_ID.contains(&last.as_str())
 }
 
 /// Cuts where the parser found the parts. Each piece starts where the last one ends, so no byte is lost or repeated.
@@ -333,14 +460,25 @@ fn cut(raw: &[u8], message: &Message, charset: Option<Charset>) -> Option<Stored
             headers,
             body: Some(bytes(body, end)?),
             after: bytes(end, next)?,
-            attachment: attachment(part, charset),
+            attachment: attachment(part, is_the_text(place, &parts), charset),
         });
     }
     Some(stored)
 }
 
+/// Whether the place of a part says that it is the text of the message, whatever its name is.
+fn is_the_text(place: usize, parts: &[MessagePart]) -> bool {
+    let Some(parent) = parts[place].parent() else {
+        return false;
+    };
+    let kind = parent.content_type().and_then(|kind| kind.subtype()).unwrap_or("");
+    // The first part of a related one is the text, and the others are its pictures.
+    kind.eq_ignore_ascii_case("alternative")
+        || (kind.eq_ignore_ascii_case("related") && parts[place - 1].id() == parent.id())
+}
+
 /// All text of a message stays in the database, also when its type is unusual or damaged. Attachments can be removed later.
-fn attachment(part: &MessagePart, charset: Option<Charset>) -> Option<Attachment> {
+fn attachment(part: &MessagePart, is_the_text: bool, charset: Option<Charset>) -> Option<Attachment> {
     let again = readable(part.raw_headers(), charset);
     let named = again.as_ref().map_or(*part, |headers| headers.root().root_part());
     let name = named.attachment_name().unwrap_or("");
@@ -367,7 +505,8 @@ fn attachment(part: &MessagePart, charset: Option<Charset>) -> Option<Attachment
     };
     let shown = part.is_text() && !asked && (part.in_text_body() || part.in_html_body());
     let only_text = part.parent().is_none() && (part.is_text() || readable);
-    if part.is_multipart() || shown || (!asked && (only_text || (readable && name.trim().is_empty()))) {
+    if part.is_multipart() || shown || (!asked && (only_text || (readable && (is_the_text || name.trim().is_empty()))))
+    {
         return None;
     }
     Some(Attachment {
@@ -386,9 +525,12 @@ fn attachment(part: &MessagePart, charset: Option<Charset>) -> Option<Attachment
     })
 }
 
-/// A long name is shortened in the middle, so that what kind of file it is stays visible.
 fn file_name(name: &str) -> String {
-    let name: Vec<char> = tidy(Some(name), usize::MAX).chars().collect();
+    shortened(tidy(Some(name), usize::MAX).chars().collect())
+}
+
+/// Shortened in the middle, so that the kind of a file and the site of an address stay visible.
+fn shortened(name: Vec<char>) -> String {
     if name.len() <= LONGEST_NAME {
         return name.into_iter().collect();
     }
@@ -445,6 +587,11 @@ fn usable_id(id: &str) -> Option<String> {
 /// Characters that nobody sees. Some change the order in which text is shown, so that a program looks like a picture.
 fn hidden(c: char) -> bool {
     matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// Characters that nobody sees, and that names in some languages need.
+fn joiner(c: char) -> bool {
+    matches!(c, '\u{200c}' | '\u{200d}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{fff0}'..='\u{fffb}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0080}'..='\u{e0fff}')
 }
 
 /// Letters that look like empty space.
@@ -564,6 +711,22 @@ mod tests {
                 "In-Reply-To: <a@x> <b@x>\r\nReferences: <c@x>\r\nReferences: <d@x>",
                 vec!["c@x", "d@x", "a@x", "b@x"],
             ),
+            // The person can be in a comment, after a name, or in another header.
+            (
+                "In-Reply-To: <lunch@x> (message from Zoe <zoe@example.com> on Tue)",
+                vec!["lunch@x"],
+            ),
+            ("In-Reply-To: <lunch@x> from Zoe <zoe@example.com>", vec!["lunch@x"]),
+            ("In-Reply-To: Zoe Park <zoe@example.com>", vec![]),
+            ("In-Reply-To: \"Park, Zoe\" <zoe@example.com>", vec![]),
+            ("In-Reply-To: message from Zoe of 3 Tools <zoe@example.com>", vec![]),
+            ("In-Reply-To: <zoe@example.com> wrote <m1@x>", vec!["m1@x"]),
+            ("To: Zoe <Zoe@example.com>\r\nIn-Reply-To: <zoe@example.com>", vec![]),
+            ("Reply-To: zoe@example.com\r\nReferences: zoe@example.com", vec![]),
+            ("References: <a@x>; <b@x>", vec!["a@x", "b@x"]),
+            ("References: <a@x> (one (two) <c@x>) <b@x", vec!["a@x", "b@x"]),
+            ("References: <a@x> ( \" <b@x>", vec!["a@x", "b@x"]),
+            ("References: a@x b@x", vec!["a@x", "b@x"]),
             ("In-Reply-To: a@x", vec!["a@x"]),
             ("In-Reply-To: <20261201.120000.77>", vec!["20261201.120000.77"]),
             (
@@ -634,6 +797,16 @@ mod tests {
             assert_eq!(about(&two("\r\nHi", file)), (2, 1, "Hi".into()), "{file}");
         }
         assert_eq!(about("Content-Type: application/pdf\r\n\r\nx"), (0, 1, "".into()));
+        // Its place says that this is the text, whatever its name is.
+        let named = "Content-Type: text/html; name=mail.html\r\nContent-Disposition: inline; filename=mail.html\r\n\r\n<p>Hi</p>";
+        for (inside, files) in [("alternative", 0), ("related", 1), ("mixed", 1)] {
+            assert_eq!(about(&two(named, named).replace("mixed", inside)).1, files, "{inside}");
+        }
+        let asked = named.replace("inline", "attachment");
+        assert_eq!(
+            about(&two("\r\nHi", &asked).replace("mixed", "alternative")),
+            (2, 1, "Hi".into())
+        );
         let digest =
             same(b"Content-Type: multipart/digest; boundary=b\r\n\r\n--b\r\n\r\nSubject: Inside\r\n\r\nx\r\n--b--");
         assert_eq!(attached(&digest), [("", "message/rfc822", 20)]);
@@ -652,6 +825,9 @@ mod tests {
             ),
             ("<ceo@exam\u{200b}ple.com>", "", "ceo@exam\u{fffd}ple.com"),
             ("ceo@example.com\u{ad}", "", "ceo@example.com\u{fffd}"),
+            ("<ceo@exam\u{200d}ple.com>", "", "ceo@exam\u{fffd}ple.com"),
+            ("<ceo@example\u{fe0f}.com>", "", "ceo@example\u{fffd}.com"),
+            ("<ceo@example\u{e0100}.com>", "", "ceo@example\u{fffd}.com"),
             ("Nobody", "Nobody", ""),
             ("", "", ""),
             ("\r\nSender: Li <li@example.com>", "Li", "li@example.com"),
@@ -663,6 +839,14 @@ mod tests {
                 "{from}"
             );
         }
+        let long = format!("From: {}@example.com.evil.example.net\r\n\r\nx", "a".repeat(243));
+        assert!(same(long.as_bytes())
+            .sender_address
+            .ends_with("@example.com.evil.example.net"));
+        assert_eq!(
+            same(b"Date: Tue, 1 Dec 2026 10:00:00 +0200\r\nDate: Tue, 1 Dec 2020 10:00:00 +0200\r\n\r\n").sent,
+            Some(1_796_112_000)
+        );
     }
 
     #[test]
@@ -681,6 +865,16 @@ mod tests {
         assert_eq!((message.subject.as_str(), message.preview.as_str()), ("中文", "中文"));
         let message = same(b"Content-Type: text/html\r\n\r\n<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=gb2312\"></head>\xd6\xd0\xce\xc4");
         assert_eq!(message.preview, "中文");
+        for start in [
+            "<meta charset=utf-16>",
+            "<META CONTENT='text/html; charset=unicode'>",
+            "<meta name=a>Write charset=gb2312 there. ",
+        ] {
+            let message = same(format!("Content-Type: text/html\r\n\r\n{start}Café").as_bytes());
+            assert!(message.preview.ends_with("Café"), "{start}: {}", message.preview);
+        }
+        let second = same(b"Content-Type: text/html\r\n\r\n<meta name=a><meta charset=gb2312>\xd6\xd0\xce\xc4");
+        assert_eq!(second.preview, "中文");
         assert_eq!(
             attached(&same(b"Content-Type: application/pdf; name=\"caf\xe9.pdf\"\r\n\r\nx"))[0].0,
             "café.pdf"
@@ -741,6 +935,9 @@ mod tests {
             references.clone(),
             "\r\n".repeat(100_000),
             "<".repeat(300_000),
+            format!("References: {}\r\n\r\n", "(".repeat(300_000)),
+            format!("References: {}\r\n\r\n", "\\\"( <a".repeat(100_000)),
+            format!("In-Reply-To: {}<a@x>\r\n\r\n", "of ".repeat(300_000)),
         ] {
             same(raw.as_bytes());
         }

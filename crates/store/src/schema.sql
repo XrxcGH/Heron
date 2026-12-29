@@ -37,8 +37,9 @@ CREATE TABLE folder (
   UNIQUE (id, account_id)
 ) STRICT;
 
+-- With AUTOINCREMENT, a number is never used again, so nothing that remembers a deleted row finds another one.
 CREATE TABLE conversation (
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   uid TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
   account_id INTEGER NOT NULL REFERENCES account ON DELETE CASCADE,
   -- Gmail's own conversation id.
@@ -49,7 +50,7 @@ CREATE TABLE conversation (
 ) STRICT;
 
 CREATE TABLE message (
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   uid TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
   account_id INTEGER NOT NULL REFERENCES account ON DELETE CASCADE,
   conversation_id INTEGER NOT NULL,
@@ -76,11 +77,13 @@ CREATE INDEX message_by_message_id ON message (account_id, message_id);
 
 -- The In-Reply-To and References headers, to find the conversation of a message that arrives later.
 CREATE TABLE reference (
-  message_id INTEGER NOT NULL REFERENCES message ON DELETE CASCADE,
+  account_id INTEGER NOT NULL,
+  message_id INTEGER NOT NULL,
   refers_to TEXT NOT NULL,
-  PRIMARY KEY (message_id, refers_to)
+  PRIMARY KEY (message_id, refers_to),
+  FOREIGN KEY (message_id, account_id) REFERENCES message (id, account_id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX reference_by_target ON reference (refers_to);
+CREATE INDEX reference_by_target ON reference (account_id, refers_to);
 
 -- The folders a message is in, which can be several.
 CREATE TABLE place (

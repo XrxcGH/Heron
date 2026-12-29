@@ -9,7 +9,8 @@ publish = false
 
 [dependencies]
 # With the older Chinese, Japanese, and Korean encodings.
-mail-parser = { version = "1.1", features = ["full_encoding"] }
+# Exact, because small releases have changed what is read. Read its changes before an update.
+mail-parser = { version = "=1.1.2", features = ["full_encoding"] }
 
 [lints]
 workspace = true
