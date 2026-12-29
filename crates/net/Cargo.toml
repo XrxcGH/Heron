@@ -8,18 +8,25 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+aws-lc-rs = "1"
+base64 = "0.22"
+hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
+quick-xml = "0.43"
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "net", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 url = "2"
 webpki-root-certs = "1"
+zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

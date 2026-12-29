@@ -1,10 +1,11 @@
 //! Downloads the pictures that a message shows. The sender chose the addresses, so each one is treated as an attack.
 
+use crate::web;
 use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
     header::ACCEPT,
     redirect::Policy,
-    Certificate, Client,
+    Client,
 };
 use std::{
     error::Error,
@@ -59,10 +60,10 @@ pub enum Refused {
 }
 
 #[derive(Clone, Copy)]
-struct Limits {
-    public: fn(IpAddr) -> bool,
-    bytes: usize,
-    time: Duration,
+pub(crate) struct Limits {
+    pub public: fn(IpAddr) -> bool,
+    pub bytes: usize,
+    pub time: Duration,
 }
 
 /// The downloads of one message.
@@ -106,49 +107,12 @@ impl Pictures {
     }
 
     fn with(limits: Limits, names: Arc<dyn Names>) -> Result<Pictures, Refused> {
-        let own = || webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter();
-        let computer = rustls_native_certs::load_native_certs().certs;
-        // One that cannot be read must not cost the person all pictures.
-        let client = Pictures::client(limits, names.clone(), own().chain(&computer))
-            .or_else(|_| Pictures::client(limits, names, own()))
-            .map_err(|_| Refused::Failed)?;
+        let client = client(limits, names, false).map_err(|_| Refused::Failed)?;
         Ok(Pictures {
             client,
             limits,
             turn: Semaphore::new(AT_ONCE),
         })
-    }
-
-    fn client(
-        limits: Limits,
-        names: Arc<dyn Names>,
-        roots: impl Iterator<Item = impl AsRef<[u8]>>,
-    ) -> reqwest::Result<Client> {
-        let roots: Vec<_> = roots
-            .map(|root| Certificate::from_der(root.as_ref()))
-            .collect::<Result<_, _>>()?;
-        Client::builder()
-            // Windows would ask any address that a certificate names, also in a private network, while it checks the certificate.
-            .tls_certs_only(roots)
-            // A proxy would look up the name itself, and Heron could not check where it leads.
-            .no_proxy()
-            .referer(false)
-            // Some servers refuse a request without one. It says nothing about the reader.
-            .user_agent("Mozilla/5.0")
-            .dns_resolver(Arc::new(Checked {
-                public: limits.public,
-                names,
-            }))
-            .redirect(Policy::custom(move |next| {
-                if next.previous().len() > REDIRECTS {
-                    return next.error(Refused::Redirects);
-                }
-                match check(next.url(), limits.public) {
-                    Ok(()) => next.follow(),
-                    Err(refused) => next.error(refused),
-                }
-            }))
-            .build()
     }
 
     pub async fn fetch(&self, address: &Url, batch: &Batch) -> Result<Picture, Refused> {
@@ -197,6 +161,31 @@ impl Pictures {
     }
 }
 
+/// A client that reaches only public addresses, and says nothing about the reader.
+pub(crate) fn client(limits: Limits, names: Arc<dyn Names>, only_https: bool) -> reqwest::Result<Client> {
+    web::client()
+        .https_only(only_https)
+        // A proxy would look up the name itself, and Heron could not check where it leads.
+        .no_proxy()
+        .referer(false)
+        // Some servers refuse a request without one. It says nothing about the reader.
+        .user_agent("Mozilla/5.0")
+        .dns_resolver(Arc::new(Checked {
+            public: limits.public,
+            names,
+        }))
+        .redirect(Policy::custom(move |next| {
+            if next.previous().len() > REDIRECTS {
+                return next.error(Refused::Redirects);
+            }
+            match check(next.url(), limits.public) {
+                Ok(()) => next.follow(),
+                Err(refused) => next.error(refused),
+            }
+        }))
+        .build()
+}
+
 /// The reason that Heron's own checks gave, from inside the error of the library.
 fn why(error: reqwest::Error) -> Refused {
     let mut inside: Option<&(dyn Error + 'static)> = Some(&error);
@@ -210,7 +199,7 @@ fn why(error: reqwest::Error) -> Refused {
 }
 
 /// Checks an address before it is used. A name is checked when it is looked up, and an address in numbers never is.
-fn check(address: &Url, public: fn(IpAddr) -> bool) -> Result<(), Refused> {
+pub(crate) fn check(address: &Url, public: fn(IpAddr) -> bool) -> Result<(), Refused> {
     if !matches!(address.scheme(), "http" | "https") {
         return Err(Refused::Address);
     }
@@ -222,11 +211,11 @@ fn check(address: &Url, public: fn(IpAddr) -> bool) -> Result<(), Refused> {
     public(ip).then_some(()).ok_or(Refused::Private)
 }
 
-trait Names: Send + Sync + 'static {
+pub(crate) trait Names: Send + Sync + 'static {
     fn look_up(&self, name: String) -> Resolving;
 }
 
-struct System;
+pub(crate) struct System;
 
 impl Names for System {
     fn look_up(&self, name: String) -> Resolving {
@@ -261,7 +250,7 @@ impl Resolve for Checked {
 }
 
 /// Whether an address belongs to the public internet, and not to this computer, its network, or a special use.
-fn public(ip: IpAddr) -> bool {
+pub(crate) fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => public_v4(ip),
         IpAddr::V6(ip) => public_v6(ip),
