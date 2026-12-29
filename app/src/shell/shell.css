@@ -371,9 +371,15 @@
   color: var(--muted);
   font-size: var(--t-hint);
 }
-.statusbar span:last-child {
+.statusbar > span:last-child {
   flex: none;
   margin-left: auto;
+}
+/* Inside the button, because the window ends right below it. */
+.statusbar .btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  box-shadow: none;
 }
 
 dialog {

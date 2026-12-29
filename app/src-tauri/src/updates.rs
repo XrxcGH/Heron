@@ -1,17 +1,20 @@
 //! Keeps Heron up to date from its releases on GitHub. The window asks for each step, and cannot choose where an update comes from.
 
-use heron_net::updates::{is_from_github, is_release, update_client};
+use heron_net::updates::{is_from_github, is_release, list, update_client};
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
+    env, fs,
     future::{poll_fn, Future},
     mem,
+    path::Path,
     pin::pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Mutex,
     },
     task::Poll,
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, SystemTime},
 };
 use tauri::{async_runtime::spawn, AppHandle, Emitter, Manager, Runtime, State};
@@ -27,6 +30,11 @@ const HOUR: Duration = Duration::from_secs(60 * 60);
 const TICK: Duration = Duration::from_secs(60);
 const CHECK_TIME: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIME: Duration = Duration::from_secs(30 * 60);
+/// The most bytes of an installer, which stays in memory until it runs. A real one has a small part of this.
+#[cfg(not(test))]
+const MOST: u64 = 300 * 1024 * 1024;
+#[cfg(test)]
+const MOST: u64 = 1024 * 1024;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -59,8 +67,12 @@ pub enum Progress {
     },
     /// Heron could not look for a newer version.
     Unchecked,
-    /// The download broke off, or the signature is wrong.
+    /// The download broke off.
     Broken {
+        version: String,
+    },
+    /// The signature is wrong, or the installer is far too large.
+    Refused {
         version: String,
     },
 }
@@ -79,6 +91,13 @@ struct Ready {
     asked: bool,
 }
 
+impl Ready {
+    /// Starts the installer, which ends Heron. This comes back only when it did not start.
+    fn install(self, restart: bool) {
+        let _ = self.update.restart_after_install(restart).install(self.installer);
+    }
+}
+
 #[derive(Default)]
 pub struct Updates {
     choice: Mutex<Choice>,
@@ -88,11 +107,16 @@ pub struct Updates {
     found: Mutex<Option<Found>>,
     /// Stays until a newer one is here too.
     ready: Mutex<Option<Ready>>,
-    /// When Heron last looked or downloaded, and whether that worked.
-    last: Mutex<Option<(SystemTime, bool)>>,
+    /// When Heron last looked or downloaded, and how long it waits after that.
+    last: Mutex<Option<(SystemTime, Duration)>>,
+    /// Whether the last look worked.
+    looked: AtomicBool,
+    /// How often Heron has looked.
+    looks: AtomicUsize,
     /// One check or download at a time.
     turn: tokio::sync::Mutex<()>,
     started: AtomicBool,
+    /// Whether Heron is stopping already.
     quits: AtomicBool,
 }
 
@@ -132,11 +156,13 @@ impl Source {
         let updater = app
             .updater_builder()
             .pubkey(&self.key)
-            .endpoints(vec![self.list.clone()])?
-            .timeout(CHECK_TIME)
             .configure_client(move |client| update_client(client, allowed))
             .build()?;
-        let Some(mut update) = updater.check().await? else {
+        // The updater would read a list of any size.
+        let list = list(&self.list, allowed, CHECK_TIME)
+            .await
+            .ok_or(Error::ReleaseNotFound)?;
+        let Some(mut update) = updater.restore_update(list)? else {
             return Ok(None);
         };
         if !(self.release)(&update.download_url) {
@@ -158,27 +184,32 @@ impl Updates {
         asked || *self.choice.lock().unwrap() == Choice::Auto
     }
 
-    /// Looks for a newer version, and downloads it if the person wants that.
-    async fn check<R: Runtime>(&self, app: &AppHandle<R>, source: &Source) {
-        // The one that runs already gives the answer.
-        let Ok(_turn) = self.turn.try_lock() else { return };
+    /// Looks for a newer version, and downloads it if the person wants that. Says whether Heron could look.
+    async fn check<R: Runtime>(&self, app: &AppHandle<R>, source: &Source) -> bool {
+        let looks = self.looks.load(Ordering::Relaxed);
+        let _turn = self.turn.lock().await;
+        // A look that ended in the meantime gives the answer. A download does not.
+        if self.looks.load(Ordering::Relaxed) != looks {
+            return self.looked.load(Ordering::Relaxed);
+        }
         // One that was found stays until there is an answer.
         let had = self.found.lock().unwrap().is_some() || self.ready.lock().unwrap().is_some();
         if !had {
             self.say(app, Progress::Checking);
         }
         let result = source.look(app).await;
-        self.note(result.is_ok());
+        let looked = result.is_ok();
+        self.looked.store(looked, Ordering::Relaxed);
+        self.looks.fetch_add(1, Ordering::Relaxed);
+        self.note(if looked { DAY } else { HOUR });
         match result {
             Ok(Some(update)) => {
                 let version = update.version.clone();
-                let ready = matches!(&*self.ready.lock().unwrap(), Some(ready) if ready.update.version == version);
-                let found = matches!(&*self.found.lock().unwrap(), Some(found) if found.update.version == version);
-                if !ready && !found {
-                    *self.found.lock().unwrap() = Some(Found { update, asked: false });
-                    self.say(app, Progress::Offered { version });
+                if self.is_new(update) {
+                    self.fetch(app).await;
+                } else {
+                    self.say(app, Progress::Ready { version });
                 }
-                self.fetch(app).await;
             }
             // Also when the owner took one back.
             Ok(None) => {
@@ -189,10 +220,26 @@ impl Updates {
             Err(_) if had => {}
             Err(_) => self.say(app, Progress::Unchecked),
         }
+        looked
     }
 
-    fn note(&self, worked: bool) {
-        *self.last.lock().unwrap() = Some((SystemTime::now(), worked));
+    /// Whether the listed version is not here yet. The list always counts, so one that the owner took back or corrected is dropped.
+    fn is_new(&self, update: Update) -> bool {
+        let (mut ready, mut found) = (self.ready.lock().unwrap(), self.found.lock().unwrap());
+        let same = |other: &Update| other.version == update.version;
+        if matches!(&*ready, Some(ready) if same(&ready.update) && ready.update.signature == update.signature) {
+            *found = None;
+            return false;
+        }
+        let asked = matches!(&*ready, Some(ready) if ready.asked && same(&ready.update))
+            || matches!(&*found, Some(found) if found.asked && same(&found.update));
+        ready.take_if(|ready| Version::parse(&ready.update.version).ok() >= Version::parse(&update.version).ok());
+        *found = Some(Found { update, asked });
+        true
+    }
+
+    fn note(&self, wait: Duration) {
+        *self.last.lock().unwrap() = Some((SystemTime::now(), wait));
     }
 
     /// The person asked for the version that was found.
@@ -210,21 +257,34 @@ impl Updates {
             Some(found) => (found.update.clone(), found.asked),
             None => return,
         };
-        if !self.wants(asked) {
-            return;
-        }
         let version = update.version.clone();
+        if !self.wants(asked) {
+            return self.say(app, Progress::Offered { version });
+        }
         self.say(
             app,
             Progress::Downloading {
                 version: version.clone(),
             },
         );
-        let mut download = pin!(update.download(|_, _| {}, || {}));
+        let (mut size, large) = (0, AtomicBool::new(false));
+        let count = |more: usize, stated: Option<u64>| {
+            size += more as u64;
+            if size.max(stated.unwrap_or(0)) > MOST {
+                large.store(true, Ordering::Relaxed);
+            }
+        };
+        let mut download = pin!(update.download(count, || {}));
         let mut unwanted = pin!(self.unwanted(asked));
-        let result = poll_fn(|cx| match download.as_mut().poll(cx) {
-            Poll::Ready(result) => Poll::Ready(Some(result)),
-            Poll::Pending => unwanted.as_mut().poll(cx).map(|()| None),
+        let result = poll_fn(|cx| {
+            let result = download.as_mut().poll(cx);
+            if large.load(Ordering::Relaxed) {
+                return Poll::Ready(Some(Err(Error::InvalidUpdaterFormat)));
+            }
+            match result {
+                Poll::Ready(result) => Poll::Ready(Some(result)),
+                Poll::Pending => unwanted.as_mut().poll(cx).map(|()| None),
+            }
         })
         .await;
         match result {
@@ -237,9 +297,14 @@ impl Updates {
                 });
                 self.say(app, Progress::Ready { version });
             }
-            Some(Err(_)) => {
-                self.note(false);
+            Some(Err(Error::Reqwest(_) | Error::Network(_))) => {
+                self.note(HOUR);
                 self.say(app, Progress::Broken { version });
+            }
+            // Another try soon would bring the same.
+            Some(Err(_)) => {
+                self.note(DAY);
+                self.say(app, Progress::Refused { version });
             }
             None => self.say(app, Progress::Offered { version }),
         }
@@ -315,19 +380,81 @@ impl Updates {
         let mut ready = self.ready.lock().unwrap();
         ready.take_if(|ready| self.wants(ready.asked))
     }
+
+    /// Starts to stop Heron, and gives the version to install first. `None` when Heron is stopping already, because a second click must not
+    /// end it before the installer runs.
+    fn stop(&self) -> Option<Option<Ready>> {
+        let first = !self.quits.swap(true, Ordering::Relaxed);
+        first.then(|| self.take_ready())
+    }
+
+    /// The same, but Heron keeps running when there is nothing to install.
+    fn stop_to_update(&self) -> Option<Ready> {
+        let ready = self.stop()?;
+        if ready.is_none() {
+            self.quits.store(false, Ordering::Relaxed);
+        }
+        ready
+    }
+
+    /// Installs the version that is ready. `install` comes back only when the installer did not start, and `again` starts this Heron again.
+    fn restart(&self, install: impl FnOnce(Ready, bool), again: impl FnOnce()) {
+        if let Some(ready) = self.stop_to_update() {
+            install(ready, true);
+            again();
+        }
+    }
+
+    /// Stops Heron with `exit`, and installs the version that is ready first. Gives the thread that does this.
+    fn quit(
+        &self,
+        hide: impl FnOnce(),
+        install: impl FnOnce(Ready, bool) + Send + 'static,
+        exit: impl FnOnce() + Send + 'static,
+    ) -> Option<JoinHandle<()>> {
+        let Some(ready) = self.stop()? else {
+            exit();
+            return None;
+        };
+        hide();
+        // Windows can look at the installer for a while before it starts.
+        Some(thread::spawn(move || {
+            install(ready, false);
+            exit();
+        }))
+    }
 }
 
 /// Whether it is time to look again. A clock that was set back counts too.
-fn is_due(last: Option<(SystemTime, bool)>, now: SystemTime) -> bool {
-    let Some((last, worked)) = last else {
+fn is_due(last: Option<(SystemTime, Duration)>, now: SystemTime) -> bool {
+    let Some((last, wait)) = last else {
         return true;
     };
-    let wait = if worked { DAY } else { HOUR };
     now.duration_since(last).map_or(true, |passed| passed >= wait)
 }
 
-async fn keep_checking(app: AppHandle, source: Source) {
+/// Deletes the installers that earlier updates left, each in a folder of its own that the updater named. One that still runs stays.
+fn delete_old_installers(temp: &Path, app: &str) {
+    for folder in fs::read_dir(temp).into_iter().flatten().flatten() {
+        let name = folder.file_name();
+        let Some((version, end)) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(app)?.strip_prefix('-')?.rsplit_once("-updater-"))
+        else {
+            continue;
+        };
+        let made_up = end.len() == 6 && end.chars().all(|c| c.is_ascii_alphanumeric());
+        if made_up && Version::parse(version).is_ok() && folder.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = fs::remove_file(folder.path().join(format!("{app}-{version}-installer.exe")));
+            // Works only when nothing else is in it.
+            let _ = fs::remove_dir(folder.path());
+        }
+    }
+}
+
+async fn keep_checking<R: Runtime>(app: AppHandle<R>, source: Source) {
     sleep(AFTER_START).await;
+    delete_old_installers(&env::temp_dir(), &app.package_info().name);
     loop {
         app.state::<Updates>().look_again(&app, &source).await;
         sleep(TICK).await;
@@ -350,13 +477,13 @@ pub fn choose_updates(app: AppHandle, updates: State<Updates>, choice: Choice) -
     updates.progress.lock().unwrap().clone()
 }
 
-/// The person asked, so this works with every choice.
+/// The person asked, so this works with every choice. Says whether Heron could look, because an offer stays when it could not.
 #[tauri::command]
-pub async fn check_for_updates(app: AppHandle, updates: State<'_, Updates>) -> Result<(), ()> {
-    if let Some(source) = Source::of(&app) {
-        updates.check(&app, &source).await;
-    }
-    Ok(())
+pub async fn check_for_updates(app: AppHandle, updates: State<'_, Updates>) -> Result<bool, ()> {
+    Ok(match Source::of(&app) {
+        Some(source) => updates.check(&app, &source).await,
+        None => true,
+    })
 }
 
 #[tauri::command]
@@ -368,32 +495,20 @@ pub async fn download_update(app: AppHandle, updates: State<'_, Updates>) -> Res
 /// Starts the installer, which starts the new version.
 #[tauri::command(async)]
 pub fn restart_to_update(app: AppHandle, updates: State<Updates>) {
-    if let Some(ready) = updates.take_ready() {
-        let _ = ready.update.restart_after_install(true).install(ready.installer);
-        // Only when the installer did not start. The updater has hidden the window and the tray icon by then, so this Heron starts again.
-        app.restart();
-    }
+    // The updater has hidden the window and the tray icon by the time that an installer fails.
+    updates.restart(Ready::install, || app.restart());
 }
 
 /// Stops Heron, and lets an update that is ready install itself. When Windows shuts down, this does not run, so nothing is installed.
 pub fn quit(app: &AppHandle) {
-    let updates = app.state::<Updates>();
-    // A second click must not stop Heron before the installer runs.
-    if updates.quits.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    let Some(ready) = updates.take_ready() else {
-        return app.exit(0);
+    let hide = || {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.hide();
+        }
     };
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.hide();
-    }
-    let app = app.clone();
-    // Windows can look at the installer for a while before it starts.
-    thread::spawn(move || {
-        let _ = ready.update.restart_after_install(false).install(ready.installer);
-        app.exit(0);
-    });
+    let handle = app.clone();
+    app.state::<Updates>()
+        .quit(hide, Ready::install, move || handle.exit(0));
 }
 
 #[cfg(test)]
@@ -405,14 +520,16 @@ mod tests {
     use std::{
         io::{Read, Write},
         net::TcpListener,
+        path::PathBuf,
         sync::Arc,
         time::Instant,
     };
     use tauri::{
         async_runtime::block_on,
         test::{mock_builder, mock_context, noop_assets, MockRuntime},
-        App,
+        App, Listener,
     };
+    use tokio::{runtime, time::Instant as TestInstant};
 
     type Pages = Arc<Mutex<Vec<(&'static str, Vec<u8>)>>>;
 
@@ -443,7 +560,14 @@ mod tests {
                         thread::spawn(move || (thread::sleep(SLOW), stream));
                         continue;
                     }
+                    if path == "/endless.exe" {
+                        // It never says how long it is.
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                        while stream.write_all(&[0; 1 << 16]).is_ok() {}
+                        continue;
+                    }
                     let head = match &answer {
+                        Some(_) if path == "/error.json" => "500 Internal Server Error".into(),
                         Some((_, body)) => match body.strip_prefix(b"to:") {
                             Some(to) => format!("302 Found\r\nLocation: {}", String::from_utf8_lossy(to)),
                             None => "200 OK".into(),
@@ -451,10 +575,15 @@ mod tests {
                         None => "404 Not Found".into(),
                     };
                     let body = answer.map(|(_, body)| body).unwrap_or_default();
+                    // This one says far too much, and then breaks off.
+                    let length = if path == "/huge.exe" {
+                        MOST as usize + 1
+                    } else {
+                        body.len()
+                    };
                     let _ = write!(
                         stream,
-                        "HTTP/1.1 {head}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
-                        body.len()
+                        "HTTP/1.1 {head}\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n"
                     );
                     let _ = stream.write_all(&body);
                 }
@@ -492,11 +621,16 @@ mod tests {
     const SLOW: Duration = Duration::from_secs(20);
 
     fn app() -> App<MockRuntime> {
+        app_named("Heron")
+    }
+
+    fn app_named(name: &str) -> App<MockRuntime> {
         let mut context = mock_context(noop_assets());
         let real: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let updater = real["plugins"]["updater"].clone();
         context.config_mut().plugins.0.insert("updater".into(), updater);
         context.package_info_mut().version = "1.2.0".parse().unwrap();
+        context.package_info_mut().name = name.into();
         mock_builder()
             .plugin(tauri_plugin_updater::Builder::new().build())
             .build(context)
@@ -608,38 +742,357 @@ mod tests {
         let broken = Progress::Broken {
             version: "1.3.0".into(),
         };
-        let fails = |downloads: usize| {
+        let refused = Progress::Refused {
+            version: "1.3.0".into(),
+        };
+        // A wrong one is not asked for again within the hour.
+        let fails = |expected: &Progress, downloads: usize, wait: Duration| {
             let updates = with(Choice::Auto);
             server.asked.lock().unwrap().clear();
             block_on(updates.check(app.handle(), &source));
-            let expected = if downloads == 0 {
-                Progress::Unchecked
-            } else {
-                broken.clone()
-            };
-            assert_eq!(progress(&updates), expected);
+            assert_eq!(progress(&updates), *expected);
+            assert_eq!(updates.last.lock().unwrap().unwrap().1, wait);
             assert!(updates.take_ready().is_none());
             assert_eq!(server.asked.lock().unwrap().len(), 1 + downloads);
         };
         // Another key, a changed file, an old installer under a new number, and one that does not say its number.
         server.release(&other, "1.3.0", Some("1.3.0"), server.at("/a.exe"));
-        fails(1);
+        fails(&refused, 1, DAY);
         server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/changed.exe"));
-        fails(1);
+        fails(&refused, 1, DAY);
         server.release(&keys, "1.3.0", Some("1.1.0"), server.at("/a.exe"));
-        fails(1);
+        fails(&refused, 1, DAY);
         server.release(&keys, "1.3.0", None, server.at("/a.exe"));
-        fails(1);
+        fails(&refused, 1, DAY);
+        // Far too large, by what the server says and by what it sends.
+        server.give("/huge.exe", INSTALLER);
+        for path in ["/huge.exe", "/endless.exe"] {
+            server.release(&keys, "1.3.0", Some("1.3.0"), server.at(path));
+            fails(&refused, 1, DAY);
+        }
         // Outside the releases, and passed on to another host.
         server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/other.exe"));
-        fails(0);
+        fails(&Progress::Unchecked, 0, HOUR);
         server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/moved.exe"));
-        fails(1);
+        fails(&broken, 1, HOUR);
+        // Passed on without an end.
+        server.give("/round.exe", format!("to:{}", server.at("/round.exe")));
+        server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/round.exe"));
+        fails(&broken, 6, HOUR);
         // Passed on to an allowed one.
         server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/moves.exe"));
         let updates = with(Choice::Auto);
         block_on(updates.check(app.handle(), &source));
         assert!(updates.take_ready().is_some());
+        // The next place does not learn where the request came from.
+        let asked = server.asked.lock().unwrap();
+        assert!(asked.iter().all(|request| !request.contains("referer:")), "{asked:?}");
+    }
+
+    #[test]
+    fn a_list_that_is_far_too_long_or_an_error_is_refused() {
+        let (server, keys, app) = (Server::new(), KeyPair::generate_unencrypted_keypair().unwrap(), app());
+        let mut source = source(&server, &keys);
+        server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/a.exe"));
+        let list = server.pages.lock().unwrap()[0].1.clone();
+        for (spaces, then) in [
+            (
+                0,
+                Progress::Offered {
+                    version: "1.3.0".into(),
+                },
+            ),
+            (64 * 1024, Progress::Unchecked),
+        ] {
+            server.give("/latest.json", [list.clone(), vec![b' '; spaces]].concat());
+            let updates = with(Choice::Ask);
+            block_on(updates.check(app.handle(), &source));
+            assert_eq!(progress(&updates), then);
+        }
+        server.give("/error.json", list);
+        source.list = server.at("/error.json").parse().unwrap();
+        assert!(block_on(source.look(app.handle())).is_err());
+    }
+
+    #[test]
+    fn a_silent_server_is_given_up_on() {
+        let (server, keys, app) = (Server::new(), KeyPair::generate_unencrypted_keypair().unwrap(), app());
+        let mut source = source(&server, &keys);
+        server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/slow.exe"));
+        let update = block_on(source.look(app.handle())).unwrap().unwrap();
+        assert_eq!(update.timeout, Some(DOWNLOAD_TIME));
+        source.list = server.at("/slow.exe").parse().unwrap();
+        // This clock jumps ahead whenever everything waits.
+        let mut clock = runtime::Builder::new_current_thread();
+        clock.enable_all().start_paused(true).build().unwrap().block_on(async {
+            let start = TestInstant::now();
+            assert!(list(&source.list, source.allowed, TICK / 6).await.is_none());
+            assert!(start.elapsed() < CHECK_TIME);
+            assert!(source.look(app.handle()).await.is_err());
+            assert!(update.download(|_, _| {}, || {}).await.is_err());
+            assert!(start.elapsed() < 3 * CHECK_TIME, "{:?}", start.elapsed());
+        });
+    }
+
+    #[test]
+    fn a_version_that_was_taken_back_is_never_installed() {
+        let (server, keys, app) = (Server::new(), KeyPair::generate_unencrypted_keypair().unwrap(), app());
+        let source = source(&server, &keys);
+        server.give("/a.exe", INSTALLER);
+        let offered = Progress::Offered {
+            version: "1.3.0".into(),
+        };
+        let broken = Progress::Broken {
+            version: "1.3.0".into(),
+        };
+        for (choice, path, then) in [(Choice::Auto, "/gone.exe", broken), (Choice::Ask, "/a.exe", offered)] {
+            // Ten is more than three.
+            server.release(&keys, "1.10.0", Some("1.10.0"), server.at("/a.exe"));
+            let updates = with(choice);
+            block_on(updates.check(app.handle(), &source));
+            block_on(updates.download(app.handle()));
+            assert!(matches!(progress(&updates), Progress::Ready { .. }));
+            // The list is back at one that is still newer than this Heron.
+            server.release(&keys, "1.3.0", Some("1.3.0"), server.at(path));
+            block_on(updates.check(app.handle(), &source));
+            assert_eq!(progress(&updates), then);
+            assert!(updates.take_ready().is_none(), "{choice:?}");
+        }
+        // One that was only offered goes too, and the older one that is here is ready again.
+        let updates = with(Choice::Ask);
+        server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/a.exe"));
+        block_on(updates.check(app.handle(), &source));
+        block_on(updates.download(app.handle()));
+        let list = server.pages.lock().unwrap().last().unwrap().1.clone();
+        server.release(&keys, "1.4.0", Some("1.4.0"), server.at("/a.exe"));
+        block_on(updates.check(app.handle(), &source));
+        assert!(matches!(progress(&updates), Progress::Offered { .. }));
+        server.give("/latest.json", list);
+        block_on(updates.check(app.handle(), &source));
+        assert!(matches!(progress(&updates), Progress::Ready { .. }));
+        assert!(updates.found.lock().unwrap().is_none());
+        assert_eq!(updates.take_ready().unwrap().update.version, "1.3.0");
+    }
+
+    #[test]
+    fn a_corrected_entry_counts_at_once() {
+        let (server, keys, app) = (Server::new(), KeyPair::generate_unencrypted_keypair().unwrap(), app());
+        let source = source(&server, &keys);
+        server.give("/a.exe", INSTALLER);
+        // One that the person asked for still installs without another question.
+        for choice in [Choice::Auto, Choice::Ask] {
+            let updates = with(choice);
+            server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/gone.exe"));
+            block_on(updates.check(app.handle(), &source));
+            block_on(updates.download(app.handle()));
+            assert!(matches!(progress(&updates), Progress::Broken { .. }));
+            server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/a.exe"));
+            block_on(updates.check(app.handle(), &source));
+            assert!(matches!(progress(&updates), Progress::Ready { .. }), "{choice:?}");
+            // Also when the wrong one is here already.
+            server.release(&keys, "1.3.0", Some("1.3.0+2"), server.at("/a.exe"));
+            block_on(updates.check(app.handle(), &source));
+            assert!(matches!(progress(&updates), Progress::Refused { .. }), "{choice:?}");
+            assert!(updates.take_ready().is_none());
+        }
+    }
+
+    #[test]
+    fn a_failed_look_says_so_although_an_offer_stays() {
+        let (server, keys, app) = (Server::new(), KeyPair::generate_unencrypted_keypair().unwrap(), app());
+        let source = source(&server, &keys);
+        server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/a.exe"));
+        let updates = with(Choice::Ask);
+        assert!(block_on(updates.check(app.handle(), &source)));
+        // The person asks while Heron looks by itself, and both get the one answer.
+        let list = server.pages.lock().unwrap()[0].1.clone();
+        server.asked.lock().unwrap().clear();
+        server.give("/latest.json", "nothing");
+        let (first, second) = block_on(async {
+            tokio::join!(
+                updates.check(app.handle(), &source),
+                updates.check(app.handle(), &source)
+            )
+        });
+        assert!(!first && !second);
+        assert_eq!(server.count("/latest.json"), 1);
+        assert!(matches!(progress(&updates), Progress::Offered { .. }));
+        // A download that runs is no answer, so Heron looks after it.
+        server.give("/a.exe", INSTALLER);
+        server.give("/latest.json", list);
+        let ((), looked) =
+            block_on(async { tokio::join!(updates.download(app.handle()), updates.check(app.handle(), &source)) });
+        assert!(looked);
+        assert_eq!((server.count("/latest.json"), server.count("/a.exe")), (2, 1));
+        assert!(matches!(progress(&updates), Progress::Ready { .. }));
+    }
+
+    #[test]
+    fn an_automatic_update_is_not_offered_first() {
+        let (server, keys, app) = (Server::new(), KeyPair::generate_unencrypted_keypair().unwrap(), app());
+        let source = source(&server, &keys);
+        server.give("/a.exe", INSTALLER);
+        server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/a.exe"));
+        let said = Arc::<Mutex<Vec<String>>>::default();
+        let log = said.clone();
+        app.listen_any("update", move |event| {
+            let progress: Value = serde_json::from_str(event.payload()).unwrap();
+            log.lock().unwrap().push(progress["is"].as_str().unwrap().into());
+        });
+        block_on(with(Choice::Auto).check(app.handle(), &source));
+        assert_eq!(*said.lock().unwrap(), ["checking", "downloading", "ready"]);
+    }
+
+    #[test]
+    fn heron_stops_only_once() {
+        let (server, keys, app) = (Server::new(), KeyPair::generate_unencrypted_keypair().unwrap(), app());
+        let source = source(&server, &keys);
+        server.give("/a.exe", INSTALLER);
+        server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/a.exe"));
+        let ready = || {
+            let updates = with(Choice::Auto);
+            block_on(updates.check(app.handle(), &source));
+            updates
+        };
+        // A second click on Quit, also after Restart to update, does not end Heron before the installer runs.
+        let updates = ready();
+        assert!(updates.stop().unwrap().is_some());
+        assert!(updates.stop().is_none() && updates.stop_to_update().is_none());
+        let updates = ready();
+        let taken = updates.stop_to_update().unwrap();
+        assert!(updates.stop().is_none());
+        // An installer that does not start comes back, so that Heron can start again or end.
+        for restart in [true, false] {
+            Ready {
+                update: taken.update.clone(),
+                installer: b"changed".to_vec(),
+                asked: false,
+            }
+            .install(restart);
+        }
+        // The new version starts only after Restart to update. When the installer comes back, Heron starts again or ends.
+        let said = Arc::<Mutex<Vec<String>>>::default();
+        let installs = || {
+            let said = said.clone();
+            move |ready: Ready, restart| said.lock().unwrap().push(format!("{} {restart}", ready.update.version))
+        };
+        let says = |words: &'static str| {
+            let said = said.clone();
+            move || said.lock().unwrap().push(words.into())
+        };
+        let all = || mem::take(&mut *said.lock().unwrap());
+        let updates = ready();
+        updates.restart(
+            |ready, restart| {
+                // Quit in the meantime does nothing.
+                assert!(updates.quit(says("hide"), installs(), says("exit")).is_none());
+                installs()(ready, restart);
+            },
+            says("again"),
+        );
+        assert_eq!(all(), ["1.3.0 true", "again"]);
+        let quit = ready().quit(says("hide"), installs(), says("exit"));
+        quit.unwrap().join().unwrap();
+        assert_eq!(all(), ["hide", "1.3.0 false", "exit"]);
+        let updates = with(Choice::Auto);
+        updates.restart(installs(), says("again"));
+        assert!(all().is_empty());
+        assert!(updates.quit(says("hide"), installs(), says("exit")).is_none());
+        assert_eq!(all(), ["exit"]);
+        // With nothing to install, Restart to update does nothing, and Quit ends Heron.
+        let updates = with(Choice::Auto);
+        assert!(updates.stop_to_update().is_none());
+        assert!(updates.stop().unwrap().is_none());
+    }
+
+    /// A folder that a test made, which goes when the test ends.
+    struct Folder(PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn heron_cleans_up_and_looks_soon_after_it_starts() {
+        let (server, keys) = (Server::new(), KeyPair::generate_unencrypted_keypair().unwrap());
+        let source = source(&server, &keys);
+        // A name that nobody has, because this looks in the real temporary folder.
+        let name = format!("heron-test-{}-{}", std::process::id(), server.port);
+        let app = app_named(&name);
+        app.manage(with(Choice::Auto));
+        let old = Folder(env::temp_dir().join(format!("{name}-1.3.0-updater-a1B2c3")));
+        fs::create_dir(&old.0).unwrap();
+        fs::write(old.0.join(format!("{name}-1.3.0-installer.exe")), "x").unwrap();
+        let mut clock = runtime::Builder::new_current_thread();
+        clock.enable_all().start_paused(true).build().unwrap().block_on(async {
+            let _ = tokio::time::timeout(5 * TICK, keep_checking(app.handle().clone(), source)).await;
+        });
+        assert!(!old.0.exists());
+        assert!(app.state::<Updates>().last.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn only_the_installers_of_heron_are_deleted() {
+        let port = Server::new().port;
+        let temp = Folder(env::temp_dir().join(format!("heron-test-{}-{port}", std::process::id())));
+        let make = |folder: &str, file: &str| {
+            fs::create_dir_all(temp.0.join(folder)).unwrap();
+            fs::write(temp.0.join(folder).join(file), "x").unwrap();
+        };
+        let old = [
+            ("Heron-1.3.0-updater-a1B2c3", "Heron-1.3.0-installer.exe"),
+            (
+                "Heron-0.1.0-alpha.2-updater-a1B2c3",
+                "Heron-0.1.0-alpha.2-installer.exe",
+            ),
+        ];
+        let others = [
+            ("Heron-1.3.0-updater-a1B2c", "Heron-1.3.0-installer.exe"),
+            ("Heron-1.3.0-updater-a1B2.3", "Heron-1.3.0-installer.exe"),
+            ("Heron-new-updater-a1B2c3", "Heron-new-installer.exe"),
+            ("Heron-1.3.0-a1B2c3", "Heron-1.3.0-installer.exe"),
+            ("Heronry-1.3.0-updater-a1B2c3", "Heronry-1.3.0-installer.exe"),
+            ("Other-1.3.0-updater-a1B2c3", "Other-1.3.0-installer.exe"),
+            ("Heron-1.4.0-updater-a1B2c3", "notes.txt"),
+        ];
+        for (folder, file) in old.iter().chain(&others) {
+            make(folder, file);
+        }
+        let empty = temp.0.join("Other-1.4.0-updater-a1B2c3");
+        fs::create_dir(&empty).unwrap();
+        delete_old_installers(&temp.0, "Heron");
+        assert!(empty.exists());
+        for (folder, _) in old {
+            assert!(!temp.0.join(folder).exists(), "{folder}");
+        }
+        for (folder, file) in others {
+            assert!(temp.0.join(folder).join(file).exists(), "{folder}");
+        }
+    }
+
+    /// Whether Heron can read a public key. A signature by another key must fail because of the key, and not before.
+    fn can_read(key: &str) -> bool {
+        let (server, keys, app) = (Server::new(), KeyPair::generate_unencrypted_keypair().unwrap(), app());
+        let mut source = source(&server, &keys);
+        source.key = key.into();
+        server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/a.exe"));
+        let update = block_on(source.look(app.handle())).unwrap().unwrap();
+        format!("{:?}", update.verify(INSTALLER)).contains("UnexpectedKeyId")
+    }
+
+    #[test]
+    fn heron_can_read_its_own_key() {
+        let keys = KeyPair::generate_unencrypted_keypair().unwrap();
+        let key = BASE64_STANDARD.encode(keys.pk.to_box().unwrap().to_string());
+        assert!(can_read(&key));
+        for wrong in [format!("{key}\n"), format!(" {key}"), key[1..].into(), String::new()] {
+            assert!(!can_read(&wrong), "{wrong:?}");
+        }
+        let real: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let real = real["plugins"]["updater"]["pubkey"].as_str().unwrap();
+        assert!(real.is_empty() || can_read(real));
     }
 
     #[test]
@@ -682,7 +1135,23 @@ mod tests {
             block_on(updates.look_again(app.handle(), &source));
             assert!(updates.take_ready().is_some(), "{choice:?}");
         }
+        // Changed there and back before Heron followed, so nothing is lost.
+        let updates = with(Choice::Auto);
+        block_on(updates.check(app.handle(), &source));
+        let downloads = server.count("/a.exe");
+        block_on(updates.follow_choice(app.handle()));
+        assert!(updates.take_ready().is_some() && server.count("/a.exe") == downloads);
+        // One that the person asked for is downloaded with every choice, also when the first try broke off.
+        let updates = with(Choice::Ask);
+        server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/late.exe"));
+        block_on(updates.check(app.handle(), &source));
+        block_on(updates.download(app.handle()));
+        server.give("/late.exe", INSTALLER);
+        updates.set_choice(Choice::Never);
+        block_on(updates.follow_choice(app.handle()));
+        assert!(updates.take_ready().is_some());
         // One that the person asked for stays, and a later one is only offered.
+        server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/a.exe"));
         let updates = with(Choice::Ask);
         block_on(updates.check(app.handle(), &source));
         block_on(updates.download(app.handle()));
@@ -694,6 +1163,15 @@ mod tests {
         block_on(updates.check(app.handle(), &source));
         assert_eq!((progress(&updates), server.count("/a.exe")), (offered("1.4.0"), 0));
         assert_eq!(updates.take_ready().unwrap().update.version, "1.3.0");
+        // Also when the one that the person asked for never arrived.
+        server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/gone.exe"));
+        let updates = with(Choice::Ask);
+        block_on(updates.check(app.handle(), &source));
+        block_on(updates.download(app.handle()));
+        assert!(matches!(progress(&updates), Progress::Broken { .. }));
+        server.release(&keys, "1.4.0", Some("1.4.0"), server.at("/a.exe"));
+        block_on(updates.check(app.handle(), &source));
+        assert_eq!((progress(&updates), server.count("/a.exe")), (offered("1.4.0"), 0));
         // In the middle of a check that takes a moment.
         let updates = with(Choice::Auto);
         thread::scope(|scope| {
@@ -736,16 +1214,20 @@ mod tests {
         let updates = with(Choice::Ask);
         block_on(updates.check(app.handle(), &source));
         let offered = progress(&updates);
-        let worked = || updates.last.lock().unwrap().unwrap().1;
+        let wait = || updates.last.lock().unwrap().unwrap().1;
         server.give("/latest.json", "nothing");
         block_on(updates.check(app.handle(), &source));
-        assert_eq!((progress(&updates), worked()), (offered, false));
+        assert_eq!((progress(&updates), wait()), (offered, HOUR));
         // A download that fails is tried again soon, not a day later.
         server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/a.exe"));
         block_on(updates.check(app.handle(), &source));
-        assert!(worked());
+        assert_eq!(wait(), DAY);
         block_on(updates.download(app.handle()));
-        assert!(matches!(progress(&updates), Progress::Broken { .. }) && !worked());
+        assert!(matches!(progress(&updates), Progress::Broken { .. }) && wait() == HOUR);
+        // A wrong one is not, also after a wait that was short.
+        server.give("/a.exe", &b"MZ changed"[..]);
+        block_on(updates.download(app.handle()));
+        assert!(matches!(progress(&updates), Progress::Refused { .. }) && wait() == DAY);
         server.give("/a.exe", INSTALLER);
         block_on(updates.check(app.handle(), &source));
         assert!(matches!(progress(&updates), Progress::Ready { .. }));
@@ -754,6 +1236,14 @@ mod tests {
         block_on(updates.check(app.handle(), &source));
         assert_eq!(progress(&updates), Progress::Newest);
         assert!(updates.take_ready().is_none());
+        // Also one that was only offered.
+        let updates = with(Choice::Ask);
+        server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/a.exe"));
+        block_on(updates.check(app.handle(), &source));
+        server.release(&keys, "1.2.0", Some("1.2.0"), server.at("/a.exe"));
+        block_on(updates.check(app.handle(), &source));
+        block_on(updates.download(app.handle()));
+        assert_eq!(progress(&updates), Progress::Newest);
     }
 
     #[test]
@@ -761,11 +1251,11 @@ mod tests {
         let now = SystemTime::now();
         let ago = |time| Some(now - time);
         assert!(is_due(None, now));
-        assert!(!is_due(ago(DAY - TICK).map(|at| (at, true)), now));
-        assert!(is_due(ago(DAY).map(|at| (at, true)), now));
-        assert!(!is_due(ago(HOUR - TICK).map(|at| (at, false)), now));
-        assert!(is_due(ago(HOUR).map(|at| (at, false)), now));
-        assert!(is_due(Some((now + HOUR, true)), now));
+        for wait in [DAY, HOUR] {
+            assert!(!is_due(ago(wait - TICK).map(|at| (at, wait)), now));
+            assert!(is_due(ago(wait).map(|at| (at, wait)), now));
+        }
+        assert!(is_due(Some((now + HOUR, DAY)), now));
     }
 
     #[test]

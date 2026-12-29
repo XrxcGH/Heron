@@ -1,7 +1,8 @@
 //! What the updater may reach. It has its own requests, and these rules go into them.
 
 use crate::web;
-use reqwest::{redirect::Policy, ClientBuilder};
+use reqwest::{header::ACCEPT, redirect::Policy, Client, ClientBuilder};
+use serde_json::Value;
 use std::{io, time::Duration};
 use url::Url;
 
@@ -12,6 +13,8 @@ const FILES: &[&str] = &["release-assets.githubusercontent.com", "objects.github
 const REDIRECTS: usize = 5;
 /// A download that brings nothing for this long has broken off.
 const SILENCE: Duration = Duration::from_secs(30);
+/// The most bytes of a list. A real one has about one thousand.
+const LIST: usize = 64 * 1024;
 
 /// Whether an address is one that a release can start from.
 pub fn is_release(address: &Url) -> bool {
@@ -41,6 +44,15 @@ pub fn update_client(start: ClientBuilder, allowed: fn(&Url) -> bool) -> ClientB
             }
             next.follow()
         }))
+}
+
+/// The list that names the newest version. `None` when it does not arrive in time, is far too long, or cannot be read.
+pub async fn list(address: &Url, allowed: fn(&Url) -> bool, time: Duration) -> Option<Value> {
+    let client = update_client(Client::builder(), allowed).timeout(time).build().ok()?;
+    let request = client.get(address.clone()).header(ACCEPT, "application/json");
+    let answer = request.send().await.ok()?;
+    answer.status().is_success().then_some(())?;
+    serde_json::from_str(&web::read(answer, LIST).await?).ok()
 }
 
 #[cfg(test)]
@@ -80,6 +92,9 @@ mod tests {
         let mut named = Url::parse("https://github.com/XrxcGH/Heron/releases/a.exe").unwrap();
         assert!(is_release(&named));
         named.set_username("ana").unwrap();
+        assert!(!is_release(&named));
+        named.set_username("").unwrap();
+        named.set_password(Some("secret")).unwrap();
         assert!(!is_release(&named));
     }
 }

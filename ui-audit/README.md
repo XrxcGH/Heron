@@ -8,7 +8,7 @@ Measures the real window against the UI checklist. It needs no person and no AI 
 | `npm run audit:ui -- --full` | The same in 32 looks, with extreme colors. Every release needs it |
 | `npm run check:source` | Finds raw colors and spacing, and checks spelling, grammar, and style |
 | `npm run test:audit` | Plants a fault for each page rule and proves that it is caught |
-| `npm run check:release` | Fails unless every rule a script cannot check is recorded for this version |
+| `npm run check:release` | Fails unless every rule a script cannot check is recorded for this version, with both approvals |
 
 The report and its marked screenshots are in `ui-audit/report/`, which git ignores.
 
@@ -27,4 +27,5 @@ Fix the app. If the app is right, for example a menu item that keeps room for a 
 
 1. Run `node ui-audit/release-gate.mjs --start` to write an empty record for the version.
 2. Go through every rule marked "Person" or "App test", and write `pass` beside it. A rule for a part that does not exist yet can say `not built: ` and what is missing.
-3. Commit the record. If the app changes after that, the record is out of date and the checks start again.
+3. Whoever prepared the release and a reviewer who did not work on it each write `approved ` and the value of `app` under `approvals`.
+4. Commit the record. If the app changes after that, the record is out of date, and the checks and approvals start again.

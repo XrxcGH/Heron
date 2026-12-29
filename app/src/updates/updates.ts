@@ -5,12 +5,13 @@ import type { Settings } from '../settings/settings';
 /** Where an update is. The app sends this. */
 export type Progress =
   | { is: 'unknown' | 'unable' | 'checking' | 'newest' | 'unchecked' }
-  | { is: 'offered' | 'downloading' | 'ready' | 'broken'; version: string };
+  | { is: 'offered' | 'downloading' | 'ready' | 'broken' | 'refused'; version: string };
 
 export type Updates = {
   /** Tells the app what the person chose. Answers with where things are now. */
   choose(choice: Settings['updates']): Promise<Progress>;
-  check(): void;
+  /** Answers with whether Heron could look. */
+  check(): Promise<boolean>;
   download(): void;
   restart(): void;
   onProgress(changed: (progress: Progress) => void): () => void;
@@ -26,6 +27,7 @@ const WORDS: Record<Progress['is'], (version: string) => string> = {
   ready: (version) => `Heron ${version} is ready. Restart or quit Heron to install it.`,
   unchecked: () => 'Heron could not look for updates. Check your connection and try again.',
   broken: (version) => `Heron ${version} could not be downloaded. Check your connection, or try again later.`,
+  refused: (version) => `Heron ${version} did not pass its safety check, so it was not installed.`,
 };
 /** How long the status bar shows an answer that needs nothing from the person. Settings keeps showing it. */
 const ANSWER_TIME = 30_000;
@@ -45,6 +47,8 @@ export type UpdateState = {
 export function useUpdates(choice: Settings['updates']): UpdateState | null {
   const [progress, setProgress] = useState<Progress>({ is: 'unknown' });
   const [asked, setAsked] = useState(false);
+  /** Whether the last look that the person asked for failed while a version was known. That version stays. */
+  const [failed, setFailed] = useState(false);
   /** How often the app has told where things are. */
   const told = useRef(0);
   useEffect(
@@ -52,6 +56,7 @@ export function useUpdates(choice: Settings['updates']): UpdateState | null {
       updates?.onProgress((now) => {
         told.current++;
         setProgress(now);
+        setFailed(false);
       }),
     [],
   );
@@ -62,10 +67,13 @@ export function useUpdates(choice: Settings['updates']): UpdateState | null {
       if (told.current === before) setProgress(now);
     });
   }, [choice]);
-  const answered = asked && ['newest', 'unable', 'unchecked'].includes(progress.is);
+  const answered = asked && (failed || ['newest', 'unable', 'unchecked'].includes(progress.is));
   useEffect(() => {
     if (!answered) return;
-    const timer = setTimeout(() => setAsked(false), ANSWER_TIME);
+    const timer = setTimeout(() => {
+      setAsked(false);
+      setFailed(false);
+    }, ANSWER_TIME);
     return () => clearTimeout(timer);
   }, [answered]);
   if (!updates) return null;
@@ -73,7 +81,8 @@ export function useUpdates(choice: Settings['updates']): UpdateState | null {
 
   const check = () => {
     setAsked(true);
-    app.check();
+    setFailed(false);
+    void app.check().then((looked) => setFailed(looked === false));
   };
   // Shows how it goes too, and not only that there is something to do.
   const download = () => {
@@ -83,10 +92,12 @@ export function useUpdates(choice: Settings['updates']): UpdateState | null {
   const actions: Partial<Record<Progress['is'], UpdateState['action']>> = {
     offered: { label: 'Download', run: download },
     broken: { label: 'Try again', run: download },
+    refused: { label: 'Try again', run: download },
     ready: { label: 'Restart to update', run: app.restart },
   };
+  const version = 'version' in progress ? progress.version : '';
   return {
-    words: WORDS[progress.is]('version' in progress ? progress.version : ''),
+    words: `${failed && version ? 'Heron could not look for a newer version. ' : ''}${WORDS[progress.is](version)}`,
     action: actions[progress.is] ?? null,
     busy: progress.is === 'checking' || progress.is === 'downloading',
     shows: progress.is === 'offered' || progress.is === 'ready' || (asked && progress.is !== 'unknown'),

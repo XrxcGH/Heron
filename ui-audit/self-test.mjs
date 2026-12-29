@@ -138,12 +138,26 @@ test('comments and interface text are found in code', () => {
 
 test('the release gate wants every rule checked for this very app', () => {
   const items = [{ id: 'X1', by: 'person', text: 'x' }, { id: 'X2', by: 'test', text: 'y', when: 'sending' }, { id: 'X3', by: 'script', text: 'z' }];
-  assert.deepEqual(gateProblems({ app: 'a', rules: { X1: 'pass', X2: 'not built: sending' } }, 'a', items), []);
-  assert.equal(gateProblems({ app: 'b', rules: { X1: 'pass', X2: 'pass' } }, 'a', items).length, 1);
-  assert.equal(gateProblems({ app: 'a', rules: { X1: 'not built: later', X2: '' } }, 'a', items).length, 2);
+  const approvals = { developer: 'approved a', auditor: 'approved a' };
+  assert.deepEqual(gateProblems({ app: 'a', approvals, rules: { X1: 'pass', X2: 'not built: sending' } }, 'a', items), []);
+  assert.equal(gateProblems({ app: 'b', approvals, rules: { X1: 'pass', X2: 'pass' } }, 'a', items).length, 1);
+  assert.equal(gateProblems({ app: 'a', approvals, rules: { X1: 'not built: later', X2: '' } }, 'a', items).length, 2);
+});
+
+test('the release gate wants both approvals of this very app', () => {
+  const both = { developer: 'approved a', auditor: 'approved a' };
+  const count = (approvals, app = 'a') => gateProblems({ app, approvals, rules: {} }, app, []).length;
+  assert.equal(count(both), 0);
+  assert.equal(count(undefined), 2);
+  assert.equal(count({ developer: 'no', auditor: 'no' }), 2);
+  for (const who of ['developer', 'auditor']) for (const wrong of ['', 'no', 'approved', 'approved b']) assert.equal(count({ ...both, [who]: wrong }), 1, `${who}: ${wrong}`);
+  // The app changed after they approved it.
+  assert.equal(count(both, 'b'), 2);
 });
 
 test('a change to any file the app is built from makes a release record out of date', () => {
+  // It decides how lines end in the files that ship.
+  assert.ok(SOURCES.includes('.gitattributes'));
   const repo = mkdtempSync(join(tmpdir(), 'gate-'));
   const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=none', ...args], { stdio: 'pipe' });
   const save = (name, text) => {

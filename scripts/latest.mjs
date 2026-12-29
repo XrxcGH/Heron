@@ -8,24 +8,37 @@ const RELEASES = 'https://github.com/XrxcGH/Heron/releases/download';
 /** What comes before the 32 bytes of the key in the form that Node reads. */
 const KEY_START = Buffer.from('302a300506032b6570032100', 'hex');
 
-const text = (base64) => Buffer.from(base64, 'base64').toString('utf8');
+/** Heron refuses a key or signature with a space, a line end, or a wrong letter. Node skips those, so nothing may be lost here. */
+function bytes(base64 = '') {
+  const decoded = Buffer.from(base64, 'base64');
+  return decoded.toString('base64') === base64 ? decoded : Buffer.alloc(0);
+}
+/** Heron refuses a text that is not UTF-8 too, and Node changes the wrong bytes. */
+function lines(base64) {
+  const text = bytes(base64).toString('utf8');
+  return Buffer.from(text).equals(bytes(base64)) ? text.split('\n') : [];
+}
 
 /** What is wrong with a signature. An empty list means that Heron accepts it for this version. */
 export function signatureProblems({ installer, signature, key, version }) {
   // A key is two letters, an id of 8 bytes, and the key. A signature starts the same way.
-  const keyBytes = Buffer.from(text(key).split('\n')[1] ?? '', 'base64');
-  const [, first = '', comment = '', second = ''] = text(signature).split('\n');
-  const signed = Buffer.from(first, 'base64');
-  if (keyBytes.length !== 42) return ['The app has no public key.'];
+  const keyBytes = bytes(lines(key)[1]);
+  const [, first, comment = '', second] = lines(signature);
+  const signed = bytes(first);
+  if (!key) return ['The app has no public key.'];
+  if (keyBytes.length !== 42 || keyBytes.toString('latin1', 0, 2) !== 'Ed') return ['The public key in the app cannot be read.'];
   if (signed.length !== 74 || signed.toString('latin1', 0, 2) !== 'ED') return ['The signature cannot be read.'];
   if (!signed.subarray(2, 10).equals(keyBytes.subarray(2, 10))) return ['The installer is signed with another key than the one in the app.'];
   const publicKey = createPublicKey({ key: Buffer.concat([KEY_START, keyBytes.subarray(10)]), format: 'der', type: 'spki' });
   const own = signed.subarray(10);
-  const trusted = comment.replace(/^trusted comment: /, '');
+  const start = 'trusted comment: ';
+  if (!comment.startsWith(start)) return ['The signature cannot be read.'];
+  const trusted = comment.slice(start.length);
   const problems = [];
   if (!verify(null, createHash('blake2b512').update(installer).digest(), publicKey, own)) problems.push('The signature is not for this installer.');
-  if (!verify(null, Buffer.concat([own, Buffer.from(trusted)]), publicKey, Buffer.from(second, 'base64'))) problems.push('The comment of the signature was changed.');
-  if (!trusted.split('\t').includes(`version:${version}`)) problems.push(`The signature is not for version ${version}.`);
+  if (!verify(null, Buffer.concat([own, Buffer.from(trusted)]), publicKey, bytes(second))) problems.push('The comment of the signature was changed.');
+  // Heron takes the first version that the comment names.
+  if (trusted.split('\t').find((field) => field.startsWith('version:')) !== `version:${version}`) problems.push(`The signature is not for version ${version}.`);
   return problems;
 }
 

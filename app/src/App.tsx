@@ -562,8 +562,10 @@ export function App() {
         )}
       </div>
       <footer className="statusbar">
-        <span role="status">
-          {updates?.shows ? updates.words : 'Sample mail. Heron is not connected to any account.'}
+        <span>
+          {/* Only updates are read aloud, and not the ordinary text that comes back after them. */}
+          <span role="status">{updates?.shows && updates.words}</span>
+          {!updates?.shows && 'Sample mail. Heron is not connected to any account.'}
         </span>
         {updates?.shows && (updates.action || updates.busy) && (
           <button type="button" className="btn ghost" aria-disabled={updates.busy || undefined} onClick={updates.action?.run}>

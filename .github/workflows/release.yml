@@ -35,6 +35,12 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+      # This job has no environment. If it can see the key, the key is a secret of the whole repository.
+      - name: The key is only in the release environment
+        env:
+          SEEN: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' || secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD != '' }}
+        run: |
+          [ "$SEEN" = false ] || { echo "Keep the key and its password only in the release environment."; exit 1; }
       - run: npm run check:release
       - name: This version is new
         id: version
@@ -47,8 +53,9 @@ jobs:
       # GitHub makes a missing environment by itself, and then every branch could read the key.
       - name: The key is protected
         run: |
-          branches=$(gh api "repos/$GH_REPO/environments/release/deployment-branch-policies" --jq '[.branch_policies[].name] | join(" ")')
-          [ "$branches" = main ] || { echo "The release environment must allow only main."; exit 1; }
+          environment=$(gh api "repos/$GH_REPO/environments/release")
+          rules=$(gh api "repos/$GH_REPO/environments/release/deployment-branch-policies")
+          node scripts/protected.mjs "$environment" "$rules"
       - name: Find the runs of this commit
         id: runs
         run: |
@@ -136,4 +143,7 @@ jobs:
         run: |
           gh release download "$TAG" --dir uploaded
           diff --recursive files uploaded
+          # This job can run again long after the check, when a newer version is out.
+          tags=$(gh api --paginate "repos/$GH_REPO/tags" --jq '.[].name')
+          node scripts/newer.mjs "${TAG#v}" $tags
           gh release edit "$TAG" --draft=false --latest

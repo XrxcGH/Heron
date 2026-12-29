@@ -140,6 +140,15 @@
 .updates-now p {
   margin: 0;
 }
+/* Below the text, so long words must not push the choice to the right. */
+@media (max-width: 760px) {
+  .updates {
+    justify-items: start;
+  }
+  .updates-now {
+    justify-content: start;
+  }
+}
 .own-color,
 .checks label {
   display: inline-flex;

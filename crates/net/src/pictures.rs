@@ -688,6 +688,13 @@ mod tests {
         });
         let result = get(&pictures(&["127.0.0.1"]), format!("https://shop.example:{port}/a.gif")).await;
         assert_eq!((result, came.load(Ordering::SeqCst)), (Err(Refused::Failed), 1));
+        // The updater has a client of its own.
+        let start = Client::builder()
+            .no_proxy()
+            .resolve("shop.example", ([127, 0, 0, 1], port).into());
+        let client = crate::updates::update_client(start, |_| true).build().unwrap();
+        let result = client.get(format!("https://shop.example:{port}/a.exe")).send().await;
+        assert_eq!((result.is_err(), came.load(Ordering::SeqCst)), (true, 2));
         assert_eq!(asked.lock().unwrap()[..], [""; 0]);
     }
 

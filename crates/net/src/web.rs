@@ -97,7 +97,7 @@ pub(crate) async fn post(address: &Url, form: &str, bytes: usize) -> Option<(u16
     Some((answer.status().as_u16(), read(answer, bytes).await?))
 }
 
-async fn read(mut answer: Response, most: usize) -> Option<String> {
+pub(crate) async fn read(mut answer: Response, most: usize) -> Option<String> {
     let mut bytes = vec![];
     while let Some(more) = answer.chunk().await.ok()? {
         bytes.extend_from_slice(&more);
