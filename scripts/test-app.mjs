@@ -26,7 +26,7 @@ const outside = createServer((socket) => {
   reached.push('a connection');
   socket.on('data', (data) => reached.push(data.toString().split('\r\n')[0]));
   socket.on('error', () => {});
-  socket.end('HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\n\r\nhi');
+  socket.end('HTTP/1.1 200 Fine\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\n\r\nhi');
 });
 const port = await listen(outside);
 const spare = createServer();
@@ -117,7 +117,7 @@ try {
   const windows = () => browser.contexts().flatMap((c) => c.pages()).length;
   const before = windows();
   await page.evaluate(() => (document.getElementById('hostile').style.zIndex = '1'));
-  for (const [how, use] of [['click', (l) => l.click()], ['middle click', (l) => l.click({ button: 'middle' })], ['keyboard', (l) => l.press('Enter')], ['Ctrl and click', (l) => l.click({ modifiers: ['Control'] })]]) {
+  for (const [how, use] of [['click', (l) => l.click()], ['middle button', (l) => l.click({ button: 'middle' })], ['keyboard', (l) => l.press('Enter')], ['Ctrl and click', (l) => l.click({ modifiers: ['Control'] })]]) {
     await use(frame.locator('a').first());
     const dialog = page.getByRole('dialog');
     await dialog.waitFor().catch(() => assert.fail(`${how} on a misleading link asked nothing`));

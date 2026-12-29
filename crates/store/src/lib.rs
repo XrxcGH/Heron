@@ -687,7 +687,7 @@ mod tests {
                      INSERT INTO conversation (id, account_id) VALUES ({id}, {id});
                      INSERT INTO message (id, account_id, conversation_id, received, sender_name, sender_address, subject, preview, size, headers)
                        VALUES ({id}, {id}, {id}, 0, 'Ana', 'ana@example.com', 'Lunch', '', 1, x'');
-                     INSERT INTO reference VALUES ({id}, 'a@example.com');
+                     INSERT INTO reference VALUES ({id}, {id}, 'a@example.com');
                      INSERT INTO place (account_id, folder_id, server_uid, message_id, received, seen, flagged, answered) VALUES ({id}, {id}, 5, {id}, 0, 0, 0, 0);
                      INSERT INTO label (id, account_id, name) VALUES ({id}, {id}, 'Trip');
                      INSERT INTO message_label VALUES ({id}, {id}, {id}, 0);
