@@ -52,12 +52,17 @@ pub(super) enum Kind {
     Smtp,
 }
 
-/// Signs in with a name and a password. The error says which of the two servers it is about.
-pub async fn check(servers: &Servers, name: &str, password: &Zeroizing<String>) -> Result<(), (Side, CheckError)> {
+/// Signs in with a password, and with the name that each server expects. The error says which of the two servers it is about.
+pub async fn check(
+    servers: &Servers,
+    reading: &str,
+    sending: &str,
+    password: &Zeroizing<String>,
+) -> Result<(), (Side, CheckError)> {
     let tls = TlsConnector::from(web::tls());
     let (reading, sending) = tokio::join!(
-        one(&servers.imap, Kind::Imap, name, password, &tls),
-        one(&servers.smtp, Kind::Smtp, name, password, &tls),
+        one(&servers.imap, Kind::Imap, reading, password, &tls),
+        one(&servers.smtp, Kind::Smtp, sending, password, &tls),
     );
     reading.map_err(|error| (Side::Reading, error))?;
     sending.map_err(|error| (Side::Sending, error))
