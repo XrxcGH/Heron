@@ -30,6 +30,9 @@ const MOST_BYTES: usize = 16 << 10;
 pub enum SignInError {
     #[error("this is not a client file for a desktop app")]
     ClientFile,
+    /// Google shows the secret only once, so a file that is downloaded later does not have it.
+    #[error("the client file does not hold the client secret")]
+    NoSecret,
     #[error("the sign-in was declined")]
     Declined,
     #[error("the permission to read and send mail was not given")]
@@ -39,8 +42,10 @@ pub enum SignInError {
     /// The person has to sign in again.
     #[error("Google withdrew the sign-in")]
     Withdrawn,
-    #[error("Google does not know this client file")]
+    #[error("Google does not accept this client file")]
     UnknownClient,
+    #[error("the administrator of the account does not allow Heron")]
+    NotAllowed,
     #[error("Google cannot be reached")]
     Unreachable,
     #[error("this computer does not allow the answer of Google to arrive")]
@@ -53,6 +58,7 @@ pub enum SignInError {
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct ClientFile {
     client_id: String,
+    #[serde(default)]
     client_secret: Zeroizing<String>,
 }
 
@@ -62,11 +68,16 @@ impl ClientFile {
         struct File {
             installed: ClientFile,
         }
+        // Some editors put a mark at the start.
+        let text = text.trim_start_matches('\u{feff}');
         let file: File = serde_json::from_str(text).map_err(|_| SignInError::ClientFile)?;
-        let whole = file.installed.client_id.ends_with(".apps.googleusercontent.com");
-        (whole && !file.installed.client_secret.is_empty())
-            .then_some(file.installed)
-            .ok_or(SignInError::ClientFile)
+        if !file.installed.client_id.ends_with(".apps.googleusercontent.com") {
+            return Err(SignInError::ClientFile);
+        }
+        if file.installed.client_secret.is_empty() {
+            return Err(SignInError::NoSecret);
+        }
+        Ok(file.installed)
     }
 }
 
@@ -176,7 +187,7 @@ fn random() -> Result<Zeroizing<String>, SignInError> {
 }
 
 /// Waits for the one request that has the right state. After it, the address is gone.
-async fn answer(listener: TcpListener, state: Zeroizing<String>) -> Result<Zeroizing<String>, SignInError> {
+async fn answer(listener: TcpListener, state: Zeroizing<String>) -> Answer {
     let (send, mut receive) = mpsc::channel(1);
     loop {
         tokio::select! {
@@ -188,28 +199,17 @@ async fn answer(listener: TcpListener, state: Zeroizing<String>) -> Result<Zeroi
                     continue;
                 };
                 let (send, state) = (send.clone(), state.clone());
-                tokio::spawn(async move {
-                    if let Ok(Some(found)) = timeout(LONGEST_REQUEST, one_request(stream, &state)).await {
-                        let _ = send.send(found).await;
-                    }
-                });
+                tokio::spawn(timeout(LONGEST_REQUEST, one_request(stream, state, send)));
             }
             Some(found) = receive.recv() => return found,
         }
     }
 }
 
-async fn one_request(mut stream: TcpStream, state: &str) -> Option<Result<Zeroizing<String>, SignInError>> {
-    let mut head = Zeroizing::new(vec![]);
-    let mut more = Zeroizing::new([0; 2048]);
-    while !head.windows(4).any(|end| end == b"\r\n\r\n") {
-        let length = stream.read(&mut *more).await.ok()?;
-        if length == 0 || head.len() > MOST_BYTES {
-            return None;
-        }
-        head.extend_from_slice(&more[..length]);
-    }
-    let found = read_request(&head, state);
+type Answer = Result<Zeroizing<String>, SignInError>;
+
+async fn one_request(mut stream: TcpStream, state: Zeroizing<String>, send: mpsc::Sender<Answer>) -> Option<()> {
+    let found = read_request(&request_line(&mut stream).await?, &state);
     let (status, text) = match &found {
         Some(Ok(_)) => (
             "200 OK",
@@ -221,29 +221,52 @@ async fn one_request(mut stream: TcpStream, state: &str) -> Option<Result<Zeroiz
         ),
         None => ("404 Not Found", "There is nothing here."),
     };
-    let page = format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Heron</title><style>body{{font:18px/1.5 'Segoe UI',sans-serif;margin:15vh auto;max-width:30em;padding:0 1em;color-scheme:light dark}}</style><p>{text}</p></html>");
+    let page = format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Heron</title><style>:root{{color-scheme:light dark}}body{{font:18px/1.5 'Segoe UI',sans-serif;margin:15vh auto;max-width:30em;padding:0 1em}}</style><p>{text}</p></html>");
     let answer = format!("HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nConnection: close\r\n\r\n{page}", page.len());
     let _ = stream.write_all(answer.as_bytes()).await;
     let _ = stream.shutdown().await;
-    found
+    if let Some(found) = found {
+        let _ = send.send(found).await;
+    }
+    // A connection that closes with something unread breaks off, and the browser can lose the page.
+    let mut rest = Zeroizing::new([0; 2048]);
+    while stream.read(&mut *rest).await.ok()? > 0 {}
+    Some(())
 }
 
-/// The code in a request, or why there is none. `None` if it is not the answer of Google.
-fn read_request(head: &[u8], state: &str) -> Option<Result<Zeroizing<String>, SignInError>> {
-    let head = std::str::from_utf8(head).ok()?;
-    let target = head.strip_prefix("GET ")?.split(' ').next()?;
-    let url = Url::parse("http://127.0.0.1/").ok()?.join(target).ok()?;
-    if url.path() != "/" {
-        return None;
+/// The first line of a request. The rest does not matter, such as the cookies of other programs on this computer.
+async fn request_line(stream: &mut TcpStream) -> Option<Zeroizing<Vec<u8>>> {
+    let mut line = Zeroizing::new(Vec::with_capacity(MOST_BYTES));
+    let mut more = Zeroizing::new([0; 2048]);
+    loop {
+        let length = stream.read(&mut *more).await.ok()?;
+        let end = more[..length].iter().position(|byte| *byte == b'\n');
+        let part = &more[..end.unwrap_or(length)];
+        if length == 0 || line.len() + part.len() > MOST_BYTES {
+            return None;
+        }
+        line.extend_from_slice(part);
+        if end.is_some() {
+            return Some(line);
+        }
     }
-    let values: HashMap<_, _> = url.query_pairs().collect();
+}
+
+/// The code in the first line of a request, or why there is none. `None` if it is not the answer of Google.
+fn read_request(line: &[u8], state: &str) -> Option<Answer> {
+    let line = std::str::from_utf8(line).ok()?;
+    let query = line.strip_prefix("GET /?")?.split(' ').next()?;
+    let mut values: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
     let given = values.get("state")?;
     aws_lc_rs::constant_time::verify_slices_are_equal(given.as_bytes(), state.as_bytes()).ok()?;
-    Some(match (values.get("code"), values.get("error")) {
-        (Some(code), None) => Ok(Zeroizing::new(code.to_string())),
-        (_, Some(error)) if error == "access_denied" => Err(SignInError::Declined),
-        _ => Err(SignInError::Unexpected),
-    })
+    Some(
+        match (values.remove("code"), values.get("error").map(|error| &**error)) {
+            (Some(code), None) => Ok(Zeroizing::new(code.into_owned())),
+            (_, Some("access_denied")) => Err(SignInError::Declined),
+            (_, Some("admin_policy_enforced")) => Err(SignInError::NotAllowed),
+            _ => Err(SignInError::Unexpected),
+        },
+    )
 }
 
 #[derive(Deserialize)]
@@ -265,11 +288,11 @@ async fn tokens(google: &Google, client: &ClientFile, form: &[(&str, &str)]) -> 
         ("client_secret", &client.client_secret),
     ];
     let body = Zeroizing::new(
-        url::form_urlencoded::Serializer::new(String::new())
+        url::form_urlencoded::Serializer::new(String::with_capacity(MOST_BYTES))
             .extend_pairs(form.iter().chain(&own))
             .finish(),
     );
-    let ask = web::post(&google.token, &body, MOST_BYTES);
+    let ask = web::post(&google.token, body, MOST_BYTES);
     let (status, text) = timeout(LONGEST_ANSWER, ask)
         .await
         .ok()
@@ -283,8 +306,10 @@ async fn tokens(google: &Google, client: &ClientFile, form: &[(&str, &str)]) -> 
         .unwrap_or_default();
     Err(match fault.as_str() {
         "invalid_grant" => SignInError::Withdrawn,
-        "invalid_client" | "unauthorized_client" | "deleted_client" => SignInError::UnknownClient,
-        _ if status >= 500 || status == 429 => SignInError::Unreachable,
+        "invalid_client" | "unauthorized_client" | "deleted_client" | "disabled_client" => SignInError::UnknownClient,
+        "admin_policy_enforced" => SignInError::NotAllowed,
+        "rate_limit_exceeded" => SignInError::Unreachable,
+        _ if status >= 500 || status == 408 || status == 429 => SignInError::Unreachable,
         _ => SignInError::Unexpected,
     })
 }
@@ -465,6 +490,10 @@ mod tests {
             Some(SignInError::Declined)
         );
         assert_eq!(
+            run(&made, answer("error=admin_policy_enforced")).await.0.err(),
+            Some(SignInError::NotAllowed)
+        );
+        assert_eq!(
             run(&made, answer("error=what")).await.0.err(),
             Some(SignInError::Unexpected)
         );
@@ -491,7 +520,19 @@ mod tests {
                 r#"{"error":"invalid_client"}"#,
                 SignInError::UnknownClient,
             ),
+            (
+                "401 Unauthorized",
+                r#"{"error":"disabled_client"}"#,
+                SignInError::UnknownClient,
+            ),
             ("503 Busy", "", SignInError::Unreachable),
+            ("408 Request Timeout", "", SignInError::Unreachable),
+            ("429 Too Many Requests", "", SignInError::Unreachable),
+            (
+                "403 Forbidden",
+                r#"{"error":"rate_limit_exceeded"}"#,
+                SignInError::Unreachable,
+            ),
             // Never followed, because the form holds the secret.
             (
                 "307 Moved\r\nLocation: https://bad.example/",
@@ -521,6 +562,8 @@ mod tests {
         )
         .await;
         assert_eq!(renew(&made, &client, "two").await.err(), Some(SignInError::Withdrawn));
+        let (made, _) = google("400 Bad Request", r#"{"error":"admin_policy_enforced"}"#).await;
+        assert_eq!(renew(&made, &client, "two").await.err(), Some(SignInError::NotAllowed));
         let gone = Google {
             token: Url::parse("http://127.0.0.1:1/").unwrap(),
             ..made
@@ -536,9 +579,162 @@ mod tests {
             "{}",
             &FILE.replace("installed", "web"),
             &FILE.replace(".apps.googleusercontent.com", ""),
-            &FILE.replace("made-up", ""),
+            // Neither right nor whole.
+            &FILE.replace("installed", "web").replace("made-up", ""),
         ] {
             assert_eq!(ClientFile::read(text).err(), Some(SignInError::ClientFile), "{text}");
         }
+        assert!(ClientFile::read(&format!("\u{feff}{FILE}")).is_ok());
+        for text in [
+            FILE.replace("made-up", ""),
+            FILE.replace(r#""client_secret":"made-up","#, ""),
+        ] {
+            assert_eq!(ClientFile::read(&text).err(), Some(SignInError::NoSecret), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn google_is_asked_for_lasting_access_to_mail() {
+        let real = Google::new();
+        assert_eq!(real.ask.as_str(), "https://accounts.google.com/o/oauth2/v2/auth");
+        assert_eq!(real.token.as_str(), "https://oauth2.googleapis.com/token");
+        let (made, _) = google("200 OK", GIVEN).await;
+        let (_, asked) = run(&made, |back, state| async move {
+            drop(visit(&back, &format!("GET /?state={state}&code=x")).await)
+        })
+        .await;
+        for (name, expected) in [
+            ("scope", "https://mail.google.com/"),
+            ("access_type", "offline"),
+            ("prompt", "consent"),
+            ("response_type", "code"),
+            ("client_id", "1-a.apps.googleusercontent.com"),
+            ("login_hint", "ana@example.com"),
+        ] {
+            assert_eq!(asked[name], expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_this_computer_can_bring_the_answer() {
+        let (made, _) = google("200 OK", GIVEN).await;
+        let (send, mut other) = mpsc::channel(1);
+        let (result, _) = run(&made, move |back, state| {
+            let send = send.clone();
+            async move {
+                // Another address of this computer stands for its address in the network.
+                let far = TcpStream::connect(("127.0.0.2", back.port().unwrap())).await;
+                send.send(far.is_ok()).await.unwrap();
+                drop(visit(&back, &format!("GET /?state={state}&code=x")).await)
+            }
+        })
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(other.recv().await, Some(false));
+    }
+
+    #[tokio::test]
+    async fn only_the_first_line_of_a_request_counts() {
+        let (made, _) = google("200 OK", GIVEN).await;
+        for head in [
+            [b"Cookie: a=".to_vec(), vec![b'x'; 200_000]].concat(),
+            b"Cookie: a=\xff\xfe".to_vec(),
+        ] {
+            let (send, mut pages) = mpsc::channel(1);
+            let (result, _) = run(&made, move |back, state| {
+                let (send, head) = (send.clone(), head.clone());
+                async move {
+                    let mut stream = TcpStream::connect(("127.0.0.1", back.port().unwrap())).await.unwrap();
+                    let line = format!("GET /?state={state}&code=x HTTP/1.1\r\n");
+                    stream.write_all(line.as_bytes()).await.unwrap();
+                    // The rest arrives after the answer. A connection that breaks off then takes the page with it.
+                    for rest in [&head[..], b"\r\n\r\n"] {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let _ = stream.write_all(rest).await;
+                    }
+                    let mut page = String::new();
+                    let read = stream.read_to_string(&mut page).await;
+                    send.send((read.is_ok(), page)).await.unwrap();
+                }
+            })
+            .await;
+            assert_eq!(result.err(), None);
+            let (whole, page) = pages.recv().await.unwrap();
+            assert!(whole && page.ends_with("</html>"), "{page}");
+            // On the whole page, so the background follows too.
+            assert!(page.contains(":root{color-scheme:light dark}"), "{page}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_large_is_read() {
+        let hasty = |made: Google| Google {
+            longest: Duration::from_millis(500),
+            ..made
+        };
+        for (length, expected) in [(15_000, None), (17_000, Some(SignInError::TooSlow))] {
+            let (made, _) = google("200 OK", GIVEN).await;
+            let (result, _) = run(&hasty(made), move |back, state| async move {
+                let code = "x".repeat(length);
+                drop(visit(&back, &format!("GET /?state={state}&code={code}")).await)
+            })
+            .await;
+            assert_eq!(result.err(), expected, "{length}");
+        }
+        let client = ClientFile::read(FILE).unwrap();
+        for (length, expected) in [(15_000, None), (17_000, Some(SignInError::Unreachable))] {
+            let token = "x".repeat(length);
+            let answer = format!(r#"{{"access_token":"{token}","expires_in":10}}"#);
+            let (made, _) = google("200 OK", Box::leak(answer.into_boxed_str())).await;
+            assert_eq!(renew(&made, &client, "two").await.err(), expected, "{length}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nobody_waits_forever() {
+        let start = tokio::time::Instant::now();
+        let (result, _) = run(&Google::new(), |_, _| async {}).await;
+        assert_eq!(result.err(), Some(SignInError::TooSlow));
+        assert_eq!(start.elapsed().as_secs(), 10 * 60);
+
+        // A program that opens a connection and says only half a line.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let back = listener.local_addr().unwrap();
+        let waiting = tokio::spawn(answer(listener, random().unwrap()));
+        let start = tokio::time::Instant::now();
+        let mut stream = TcpStream::connect(back).await.unwrap();
+        stream.write_all(b"GET /?").await.unwrap();
+        let _ = stream.read(&mut [0; 10]).await;
+        assert_eq!(start.elapsed().as_secs(), 5);
+        waiting.abort();
+
+        // Google, when it takes the form and says nothing.
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let google = Google {
+            token: Url::parse(&format!("http://{}/", silent.local_addr().unwrap())).unwrap(),
+            ..Google::new()
+        };
+        let start = tokio::time::Instant::now();
+        let result = renew(&google, &ClientFile::read(FILE).unwrap(), "two").await;
+        assert_eq!(result.err(), Some(SignInError::Unreachable));
+        assert_eq!(start.elapsed().as_secs(), 20);
+    }
+
+    #[test]
+    fn a_proxy_never_gets_the_form() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let address = format!("http://{}", proxy.local_addr().unwrap());
+        // The variables count for a whole process, so another one runs the ordinary test.
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("a_withdrawn_sign_in")
+            .envs(["HTTP_PROXY", "http_proxy", "ALL_PROXY"].map(|name| (name, &address)))
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && said.contains("1 passed"), "{said}");
+        assert!(proxy.accept().is_err());
     }
 }
