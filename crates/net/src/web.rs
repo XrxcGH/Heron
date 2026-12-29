@@ -21,8 +21,13 @@ fn roots() -> &'static RootCertStore {
 
 /// Those that can be read, in both forms that the libraries want.
 fn store() -> (Vec<CertificateDer<'static>>, RootCertStore) {
+    usable(with_own(rustls_native_certs::load_native_certs().certs))
+}
+
+/// With those of this computer, which can hold one of a company or a virus scanner.
+fn with_own(computer: Vec<CertificateDer<'static>>) -> impl Iterator<Item = CertificateDer<'static>> {
     let own = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned();
-    usable(own.chain(rustls_native_certs::load_native_certs().certs))
+    own.chain(computer)
 }
 
 /// One that cannot be read must not cost the person the others.
@@ -155,7 +160,14 @@ mod tests {
     #[test]
     fn every_root_certificate_works_alone() {
         let (roots, all) = store();
-        assert!(roots.len() >= webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() * 9 / 10);
+        let mozilla = webpki_root_certs::TLS_SERVER_ROOT_CERTS.len();
+        assert!(roots.len() >= mozilla * 9 / 10);
+        // One that only this computer has.
+        let company = CertificateDer::from(vec![0x30, 0]);
+        let with_company: Vec<_> = with_own(vec![company.clone()]).collect();
+        assert!(with_company.len() == mozilla + 1 && with_company.contains(&company));
+        let computer = rustls_native_certs::load_native_certs().certs;
+        assert_eq!(usable(with_own(computer)).0.len(), roots.len());
         assert!(all.len() == roots.len() && client().build().is_ok());
         let one = roots[0].clone();
         let broken = CertificateDer::from(vec![0x30, 3, 1, 1, 0]);

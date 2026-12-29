@@ -1,4 +1,6 @@
 // Puts the app into each state worth measuring. Everything is found by role and name, never by class.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { SETTINGS_KEY } from './limits.mjs';
 
 const settle = (page) =>
@@ -39,6 +41,11 @@ function standIn(document_) {
 
 /** A message in a frame says how tall it is, and which link is under the pointer. */
 const FRAME = `data:text/html,${encodeURIComponent('<!doctype html><html lang="en"><title>Message</title><body style="margin:0;font:14px/20px Arial"><p>Hello</p><script>parent.postMessage({ height: 300 }, "*"); parent.postMessage({ link: "https://example.net/plan" }, "*")</script>')}`;
+
+const source = (path) => readFileSync(join(import.meta.dirname, '..', 'app', path), 'utf8');
+/** Plain text with a link and an open quote, with the styles that Heron gives every message. `root` has the look of the app. */
+const messageText = (root) =>
+  `data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html><html lang="en" ${root}><title>Message</title><style>${source('src/theme/tokens.css')}${source('src-tauri/src/frame.css')}</style><body><heron-box style="display:block"><div class="heron-text">Hello Ana,\n\nthe plan is at <a href="https://example.net/plan">example.net/plan</a>.\n\n<details class="heron-quoted" open><summary>Quoted text</summary><blockquote type="cite">When is it ready?\n<blockquote type="cite">Soon.</blockquote></blockquote></details></div></heron-box></body></html>`)}`;
 
 /** Runs `visit(name)` in each state. */
 export async function eachState(page, reload, visit) {
@@ -146,14 +153,29 @@ async function frameStates(page, open, state) {
   for (const [name, question] of [
     ['misleading link', MISLEADING],
     ['mail address', { address: 'mailto:ana@example.com', names: null, unknown: false }],
+    ['mail link without an address', { address: 'mailto:?subject=Hello', names: null, unknown: false }],
     ['link that cannot open', { address: 'https://odd.example.net/', names: null, unknown: true }],
   ]) {
     await page.evaluate((q) => window.__ask(q), question);
     await page.getByRole('dialog').waitFor();
     await state(`dialog: ${name}`);
+    if (name === 'mail address') {
+      for (const [after, works, said] of [['copied', true, 'Copied.'], ['not copied', false, 'did not allow copying']]) {
+        await page.evaluate((ok) => {
+          navigator.clipboard.writeText = () => (ok ? Promise.resolve() : Promise.reject(new Error('no')));
+        }, works);
+        await page.getByRole('button', { name: 'Copy address' }).click();
+        await page.getByRole('status').filter({ hasText: said }).waitFor();
+        await state(`dialog: mail address, ${after}`);
+      }
+    }
     await page.keyboard.press('Escape');
     await page.getByRole('dialog').waitFor({ state: 'detached' });
   }
+  // Alone, because the checks cannot look into a frame.
+  const root = await page.evaluate(() => ['data-theme', 'style'].map((name) => `${name}="${(document.documentElement.getAttribute(name) ?? '').replaceAll('"', "'")}"`).join(' '));
+  await page.goto(messageText(root));
+  await state('text of a message');
 }
 
 export async function openSettings(page) {

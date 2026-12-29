@@ -51,7 +51,9 @@ it('opens a link after the question, and only then', async () => {
   const ask = frames.onQuestion.mock.lastCall![0];
   await act(async () => ask({ address: 'https://bad.example.net/login', names: 'bank.example.com', unknown: false }));
   expect(frames.open).not.toHaveBeenCalled();
-  await page.getByRole('button', { name: 'Open bad.example.net' }).click();
+  const button = page.getByRole('button', { name: 'Open bad.example.net' });
+  await new Promise((done) => setTimeout(done, 600));
+  await button.click();
   expect(frames.open).toHaveBeenCalledExactlyOnceWith('https://bad.example.net/login');
   expect(document.querySelector('dialog')).toBe(null);
 });

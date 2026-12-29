@@ -616,7 +616,7 @@ fn usable_id(id: &str) -> Option<String> {
 }
 
 /// Characters that nobody sees. Some change the order in which text is shown, so that a program looks like a picture.
-fn hidden(c: char) -> bool {
+pub(crate) fn hidden(c: char) -> bool {
     matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
 }
 

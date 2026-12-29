@@ -207,11 +207,13 @@ describe('a message in its frame', () => {
 
   it('keeps the shape of tables and pictures', async () => {
     const picture = (width: number, height: number, own = [width, height]) => `<img width="${width}" height="${height}" src="data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${own[0]}" height="${own[1]}"/>`)}">`;
+    const styled = (style: string, ...size: Parameters<typeof picture>) => picture(...size).replace('<img', `<img style="display:block;${style}"`);
+    const more = [styled('width:100%', 1, 20, [1, 1]), styled('width:600px', 1, 10, [1, 1]), styled('min-width:300px', 1, 20, [1, 1]), styled('', 600, 0, [1, 1]), styled('', 0, 20, [1, 1]), styled('line-height:0', 1600, 800, [1600, 800]), styled('width:100%', 400, 200, [400, 200])].join('');
     const sizes = `<script>addEventListener('load', () => parent.postMessage({ sizes: [...document.querySelectorAll('img, td')].map((one) => [Math.round(one.getBoundingClientRect().width), Math.round(one.getBoundingClientRect().height)]) }, '*'))</script>`;
     const heard: { sizes?: number[][] }[] = [];
     const listen = (event: MessageEvent) => heard.push(event.data as { sizes?: number[][] });
     window.addEventListener('message', listen);
-    await draw(made(`${picture(1600, 400)}<table cellpadding="0" cellspacing="0"><tr><td>${picture(600, 60)}</td><td>${'word '.repeat(200)}</td></tr></table>${picture(600, 1, [1, 1])}${picture(1, 30, [1, 1])}${sizes}`));
+    await draw(made(`${picture(1600, 400)}<table cellpadding="0" cellspacing="0"><tr><td>${picture(600, 60)}</td><td>${'word '.repeat(200)}</td></tr></table>${picture(600, 1, [1, 1])}${picture(1, 30, [1, 1])}${picture(600, 1, [600, 300]).replace('<img', '<img style="height:auto"')}${picture(1600, 800, [1600, 400])}${more}${sizes}`));
     const found = await vi.waitFor(() => heard.find((one) => one.sizes)?.sizes ?? Promise.reject(new Error('no sizes yet')));
     window.removeEventListener('message', listen);
     expect(found[0]).toEqual([800, 200]);
@@ -220,6 +222,17 @@ describe('a message in its frame', () => {
     expect(found.slice(4)).toEqual([
       [600, 1],
       [1, 30],
+      // A wrong height that the style of the message sets right, and one that nothing sets right.
+      [600, 300],
+      [800, 400],
+      // Spaces that a style makes wider, and spaces in one direction.
+      [800, 20],
+      [600, 10],
+      [300, 20],
+      [600, 0],
+      [0, 20],
+      [800, 400],
+      [800, 400],
     ]);
   });
 
@@ -332,8 +345,22 @@ describe('the question about a link', () => {
     await userEvent.keyboard('{Enter}');
     expect(close).toHaveBeenCalledOnce();
     expect(open).not.toHaveBeenCalled();
-    await page.getByRole('button', { name: 'Open bad.example.net' }).click();
+    const button = page.getByRole('button', { name: 'Open bad.example.net' });
+    await new Promise((done) => setTimeout(done, 600));
+    await button.click();
     expect(open).toHaveBeenCalledExactlyOnceWith('https://bad.example.net/login');
+  });
+
+  it('does not open with the second click of a double click', async () => {
+    const { open } = await ask('https://bad.example.net/', 'bank.example.com');
+    const button = page.getByRole('button', { name: 'Open bad.example.net' }).element() as HTMLButtonElement;
+    const click = (detail: number) => button.dispatchEvent(new MouseEvent('click', { bubbles: true, detail }));
+    click(1);
+    await new Promise((done) => setTimeout(done, 600));
+    click(2);
+    expect(open).not.toHaveBeenCalled();
+    click(1);
+    expect(open).toHaveBeenCalledOnce();
   });
 
   it('fits in the dialog with a long site', async () => {

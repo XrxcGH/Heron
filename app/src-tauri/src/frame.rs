@@ -68,10 +68,19 @@ pub struct Question {
     unknown: bool,
 }
 
-/// A second click within this time does nothing, so nothing can open a hundred pages.
+/// A second click within this time does nothing, so nothing can open a hundred pages at once. This does not prove that a person clicked.
 const BETWEEN_CLICKS: Duration = Duration::from_millis(300);
 
 type Inside = Box<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+
+/// The messages that show, the oldest first.
+#[derive(Default)]
+struct Showing {
+    last: u64,
+    /// Those up to this number are gone, also if they were not ready yet.
+    gone: u64,
+    messages: VecDeque<Arc<Message>>,
+}
 
 struct Message {
     id: u64,
@@ -84,7 +93,7 @@ struct Message {
 }
 
 pub struct Frames {
-    messages: Mutex<(u64, VecDeque<Arc<Message>>)>,
+    messages: Mutex<Showing>,
     web: heron_net::Pictures,
     clicked: Mutex<Option<Instant>>,
     /// Opens an address in the default browser.
@@ -107,9 +116,9 @@ impl Frames {
 
     fn show(&self, message: &Stored, look: &Look, pictures: bool, inside: Inside) -> Shown {
         let id = {
-            let mut messages = self.messages.lock().unwrap();
-            messages.0 += 1;
-            messages.0
+            let mut showing = self.messages.lock().unwrap();
+            showing.last += 1;
+            showing.last
         };
         let body = body(message);
         let base = format!("{PICTURES}{id}/");
@@ -136,7 +145,11 @@ impl Frames {
             inside,
             downloads: heron_net::Batch::default(),
         };
-        let all = &mut self.messages.lock().unwrap().1;
+        let mut showing = self.messages.lock().unwrap();
+        if id <= showing.gone {
+            return shown;
+        }
+        let all = &mut showing.messages;
         all.push_back(Arc::new(message));
         if all.len() > MOST {
             if let Some(oldest) = all.pop_front() {
@@ -147,7 +160,7 @@ impl Frames {
     }
 
     fn hide(&self, id: u64) {
-        self.messages.lock().unwrap().1.retain(|message| {
+        self.messages.lock().unwrap().messages.retain(|message| {
             if message.id == id {
                 message.downloads.close();
             }
@@ -157,7 +170,9 @@ impl Frames {
 
     /// Lets go of every message, because the page that showed them is gone.
     pub fn clear(&self) {
-        for message in self.messages.lock().unwrap().1.drain(..) {
+        let mut showing = self.messages.lock().unwrap();
+        showing.gone = showing.last;
+        for message in showing.messages.drain(..) {
             message.downloads.close();
         }
     }
@@ -167,7 +182,7 @@ impl Frames {
         self.messages
             .lock()
             .unwrap()
-            .1
+            .messages
             .iter()
             .find(|message| message.id == id)
             .cloned()
@@ -210,9 +225,9 @@ impl Frames {
 
     /// The link that a message holds, if it still shows. Anything else never opens.
     fn link(&self, address: &Url) -> Option<Question> {
-        let messages = self.messages.lock().unwrap();
-        let mut same = messages
-            .1
+        let showing = self.messages.lock().unwrap();
+        let mut same = showing
+            .messages
             .iter()
             .flat_map(|message| &message.links)
             .filter(|link| link.address == *address)
@@ -296,12 +311,16 @@ fn nothing() -> Answer {
 /// `look` is for a message without colors of its own. Any other one is shown on white, which is what its sender saw.
 fn document(message: &Cleaned, look: Option<&Look>) -> String {
     let (theme, own) = look.and_then(own_look).unwrap_or(("light", String::new()));
-    let Cleaned { html, css, body, .. } = message;
+    let Cleaned {
+        html, css, body, dir, ..
+    } = message;
+    // The box scrolls to the side that the message reads to.
+    let dir = dir.map_or(String::new(), |dir| format!(" dir=\"{dir}\""));
     let body = body.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
     // The box holds what floats, and scrolls what is too wide. It has a name of its own, so that a style of the message for its own
     // boxes does not change it.
     format!(
-        "<!doctype html><html data-theme=\"{theme}\" style=\"{own}\"><head><meta charset=\"utf-8\"><style>{TOKENS}{STYLE}</style><style>{css}</style><style>html,body{{display:block!important;height:auto!important;min-height:0!important;max-height:none!important}}</style></head><body style=\"{body}\"><heron-box style=\"display:block;overflow:auto hidden\">{html}</heron-box><script>{SCRIPT}</script></body></html>"
+        "<!doctype html><html data-theme=\"{theme}\" style=\"{own}\"><head><meta charset=\"utf-8\"><style>{TOKENS}{STYLE}</style><style>{css}</style><style>html,body{{display:block!important;height:auto!important;min-height:0!important;max-height:none!important}}</style></head><body style=\"{body}\"><heron-box{dir} style=\"display:block;overflow:auto hidden\">{html}</heron-box><script>{SCRIPT}</script></body></html>"
     )
 }
 
@@ -405,7 +424,35 @@ mod tests {
         for _ in 0..MOST + 5 {
             show(&frames, "x", true);
         }
-        assert_eq!(frames.messages.lock().unwrap().1.len(), MOST);
+        assert_eq!(frames.messages.lock().unwrap().messages.len(), MOST);
+    }
+
+    #[test]
+    fn a_message_that_is_ready_too_late_is_not_kept() {
+        let frames = Arc::new(Frames::new().unwrap());
+        let other = frames.clone();
+        let raw = html(&"<p>x</p>".repeat(100_000));
+        let slow = thread::spawn(move || show(&other, &raw, true).id);
+        while frames.messages.lock().unwrap().last == 0 {
+            thread::yield_now();
+        }
+        frames.clear();
+        let id = slow.join().unwrap();
+        assert!(frames.find(&id.to_string()).is_none());
+        let next = show(&frames, "x", true);
+        assert!(frames.find(&next.id.to_string()).is_some());
+    }
+
+    #[test]
+    fn a_message_scrolls_to_the_side_that_it_reads_to() {
+        let frames = Frames::new().unwrap();
+        for (body, dir) in [("<div dir=rtl>x</div>", " dir=\"rtl\""), ("x", "")] {
+            let shown = show(&frames, &html(body), true);
+            assert!(
+                page(&frames, &shown).contains(&format!("<heron-box{dir} style=")),
+                "{body}"
+            );
+        }
     }
 
     #[test]
