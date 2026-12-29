@@ -21,7 +21,7 @@ export const MORE_TEXT = {
   psl: {
     files: [],
     license: 'Apache-2.0 AND MPL-2.0',
-    note: 'The endings of domains in it come from the Public Suffix List of Mozilla, under the Mozilla Public License 2.0. License: https://mozilla.org/MPL/2.0/. Source: https://publicsuffix.org/list/public_suffix_list.dat',
+    note: 'The endings of domains in it come from the Public Suffix List of Mozilla, under the Mozilla Public License 2.0. License: https://spdx.org/licenses/MPL-2.0.html. Source: https://publicsuffix.org/list/public_suffix_list.dat',
   },
 };
 
