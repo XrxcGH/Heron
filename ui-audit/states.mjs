@@ -156,6 +156,7 @@ async function frameStates(page, open, state) {
     await page.getByRole('dialog').waitFor({ state: 'detached' });
   }
   // An update, in the status bar and in Settings.
+  await open();
   const update = (is) => page.evaluate((progress) => window.__tell('update', progress), { is, version: '10.20.30-beta.40' });
   await update('offered');
   await page.getByRole('button', { name: 'Download', exact: true }).waitFor();

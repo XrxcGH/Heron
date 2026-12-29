@@ -562,7 +562,7 @@ export function App() {
         )}
       </div>
       <footer className="statusbar">
-        <span role="status" className="cut">
+        <span role="status">
           {updates?.shows ? updates.words : 'Sample mail. Heron is not connected to any account.'}
         </span>
         {updates?.shows && (updates.action || updates.busy) && (

@@ -361,8 +361,9 @@
 
 .statusbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-4);
+  gap: 0 var(--space-4);
   min-height: var(--status-h);
   padding: 0 var(--space-3);
   border-top: 1px solid var(--border);
