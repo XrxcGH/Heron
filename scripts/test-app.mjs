@@ -180,9 +180,38 @@ try {
   assert.ok(await inside.evaluate(() => document.documentElement.scrollHeight <= document.documentElement.clientHeight), 'the newsletter scrolls inside its frame');
   await page.screenshot({ path: process.env.PICTURE ?? join(data, 'newsletter.png') });
 
+  step = 'close the window';
+  // As the person does with the button in the title bar.
+  const theWindow = (then) =>
+    execFileSync('powershell', ['-NoProfile', '-Command', `Add-Type -Namespace Test -Name Win -MemberDefinition '
+      public delegate bool Each(IntPtr window, IntPtr none);
+      [DllImport("user32.dll")] public static extern bool EnumWindows(Each each, IntPtr none);
+      [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+      [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int length);
+      [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+      [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr a, IntPtr b);'
+      [void][Test.Win]::EnumWindows({ param($window) $process = 0; $title = New-Object Text.StringBuilder 99
+        [void][Test.Win]::GetWindowThreadProcessId($window, [ref]$process); [void][Test.Win]::GetWindowText($window, $title, 99)
+        if ($process -eq ${heron.pid} -and "$title" -eq 'Heron') { ${then} }; $true }, [IntPtr]::Zero)`], { encoding: 'utf8', timeout: 30_000 }).trim();
+  const shows = () => theWindow('[Console]::WriteLine([Test.Win]::IsWindowVisible($window))') === 'True';
+  assert.ok(shows(), 'the window does not show at first');
+  // The message that the close button sends.
+  theWindow('[void][Test.Win]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)');
+  await until('the window to hide', () => !shows());
+  assert.equal(heron.exitCode, null, 'closing the window stopped Heron');
+  step = 'start Heron again';
+  const second = spawnSync(app, { timeout: 20_000 });
+  assert.equal(second.status, 0, 'a second start did not end by itself');
+  await until('the window to come back', shows);
+
   await wait(500);
   assert.deepEqual(reached, [], 'the message reached the network');
   assert.deepEqual(faults, [], 'the page of the app had an error');
+  step = 'quit from the menu';
+  await page.getByRole('button', { name: 'File' }).click();
+  await page.getByRole('menuitem', { name: 'Quit' }).click().catch(() => {});
+  await until('Heron to stop', () => heron.exitCode !== null);
+  assert.equal(heron.exitCode, 0);
   console.log(`The app kept the message in. Tried from inside: ${Object.keys(attack).join(', ')}.`);
 } catch (error) {
   console.error(`Failed at: ${step}.\n${error.stack}`);
