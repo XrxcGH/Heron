@@ -11,6 +11,10 @@
     "allow-hide-message",
     "allow-open-link",
     "allow-quit",
-    "allow-set-unread"
+    "allow-set-unread",
+    "allow-choose-updates",
+    "allow-check-for-updates",
+    "allow-download-update",
+    "allow-restart-to-update"
   ]
 }

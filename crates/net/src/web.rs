@@ -40,6 +40,10 @@ pub(crate) fn tls() -> Arc<ClientConfig> {
 
 /// The start of every client for the web.
 pub(crate) fn client() -> ClientBuilder {
+    with_roots(Client::builder())
+}
+
+pub(crate) fn with_roots(start: ClientBuilder) -> ClientBuilder {
     static CERTIFICATES: OnceLock<Vec<Certificate>> = OnceLock::new();
     let certificates = CERTIFICATES.get_or_init(|| {
         let roots = store().0;
@@ -48,7 +52,7 @@ pub(crate) fn client() -> ClientBuilder {
             .filter_map(|root| Certificate::from_der(root).ok())
             .collect()
     });
-    Client::builder().tls_certs_only(certificates.iter().cloned())
+    start.tls_certs_only(certificates.iter().cloned())
 }
 
 /// A small text from a public address. An address with `https` never leads to one without.

@@ -1,5 +1,6 @@
 mod frame;
 mod tray;
+mod updates;
 
 use frame::Frames;
 use tauri::{webview::NewWindowResponse, Emitter, Manager, WebviewWindowBuilder};
@@ -15,6 +16,8 @@ pub fn run() {
     tauri::Builder::default()
         // First, so a second start does nothing except open the window of the first.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| tray::show(app)))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Updates::default())
         .manage(Frames::new().expect("Heron could not prepare its picture downloads"))
         .register_uri_scheme_protocol("mail", |app, request| {
             app.app_handle().state::<Frames>().document(request.uri().path())
@@ -31,7 +34,11 @@ pub fn run() {
             frame::hide_message,
             frame::open_link,
             tray::quit,
-            tray::set_unread
+            tray::set_unread,
+            updates::choose_updates,
+            updates::check_for_updates,
+            updates::download_update,
+            updates::restart_to_update
         ])
         .setup(|app| {
             let window = app.config().app.windows[0].clone();

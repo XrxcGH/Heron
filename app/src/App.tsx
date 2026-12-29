@@ -24,6 +24,7 @@ import { folderKey, folderTitle, Navigation } from './nav/Navigation';
 import type { LinkQuestion } from './reading/frames';
 import { LinkDialog } from './reading/LinkDialog';
 import { ReadingPane } from './reading/ReadingPane';
+import { useUpdates } from './updates/updates';
 import { frames, quit, setUnread, setWindowMode } from './native';
 import { ROWS, type RowId } from './settings/rows';
 import { DENSITIES, keepSame, loadSettings, MODES, saveSettings, watchSettings, type Settings } from './settings/settings';
@@ -109,6 +110,7 @@ export function App() {
   const [help, setHelp] = useState<HelpTopic | null>(null);
   const [question, setQuestion] = useState<LinkQuestion | null>(null);
   useEffect(() => frames?.onQuestion(setQuestion), []);
+  const updates = useUpdates(settings.updates);
   const [size, pageRef] = useSize();
   /** The setting that Settings opens at. */
   const [row, setRow] = useState<{ row: RowId } | null>(null);
@@ -524,6 +526,7 @@ export function App() {
             label="Help"
             items={[
               { label: 'Keyboard shortcuts', onSelect: () => setHelp('keys') },
+              ...(updates ? [{ label: 'Check for updates', onSelect: updates.check }] : []),
               { label: 'About Heron', onSelect: () => setHelp('about') },
             ]}
           />
@@ -550,7 +553,7 @@ export function App() {
       </header>
       <div className="column" ref={pageRef}>
         {page === 'settings' ? (
-          <SettingsPage settings={settings} accounts={box.accounts} marks={marks} tabNames={TAB_NAMES} onChange={change} onClose={closeSettings} goTo={row} />
+          <SettingsPage settings={settings} accounts={box.accounts} marks={marks} tabNames={TAB_NAMES} updates={updates} onChange={change} onClose={closeSettings} goTo={row} />
         ) : (
           <main className="panes" aria-label="Mail" style={{ gridTemplate: gridTemplate(drawn, fit.sizes) }}>
             <h1 className="sr-only">Mail</h1>
@@ -559,7 +562,14 @@ export function App() {
         )}
       </div>
       <footer className="statusbar">
-        <span>Sample mail. Heron is not connected to any account.</span>
+        <span role="status" className="cut">
+          {updates?.shows ? updates.words : 'Sample mail. Heron is not connected to any account.'}
+        </span>
+        {updates?.shows && updates.action && (
+          <button type="button" className="btn ghost" onClick={updates.action.run}>
+            {updates.action.label}
+          </button>
+        )}
         <span>{conversations.length.toLocaleString('en-US')} conversations</span>
       </footer>
       {question && frames && <LinkDialog question={question} onOpen={frames.open} onClose={() => setQuestion(null)} />}

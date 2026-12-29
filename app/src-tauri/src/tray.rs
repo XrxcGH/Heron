@@ -1,5 +1,6 @@
 //! Keeps Heron in the tray after its window closes.
 
+use crate::updates;
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
@@ -38,7 +39,7 @@ pub fn add(app: &App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show(app),
-            "quit" => app.exit(0),
+            "quit" => updates::quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -76,7 +77,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
 
 #[tauri::command]
 pub fn quit(app: AppHandle) {
-    app.exit(0);
+    updates::quit(&app);
 }
 
 /// Shows how many conversations in the inboxes are unread.

@@ -54,6 +54,11 @@ export const ROWS: Record<RowId, { title: string; about: string; words: string }
     about: 'Loading a picture can tell the sender that you opened a message. In Spam, Heron always asks first.',
     words: 'images remote tracking privacy load block',
   },
+  updates: {
+    title: 'Updates',
+    about: 'Heron gets updates from its releases on GitHub, and never restarts by itself.',
+    words: 'version upgrade new install automatic',
+  },
   layout: {
     title: 'Layout',
     about: 'Drag a pane by its grip to move it, and a divider to resize it. The View menu shows and hides panes.',
