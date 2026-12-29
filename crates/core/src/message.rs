@@ -1,0 +1,857 @@
+//! Takes a message apart, and puts its original bytes together again.
+
+use mail_parser::{preview_html, Charset, Header, HeaderName, Message, MessageParser, MessagePart};
+use std::{collections::HashMap, fmt, panic};
+
+/// What follows the last of these is kept, and not taken apart. Each attachment is a file, so a message could otherwise fill the disk.
+const MOST_PARTS: usize = 500;
+/// A long conversation names every message before it. The first and the latest ones are enough to find it.
+const MOST_REFERENCES: usize = 100;
+/// The longest line that mail allows. A longer id is an accident or an attack.
+const LONGEST_ID: usize = 998;
+const LONGEST_SUBJECT: usize = 1000;
+const LONGEST_NAME: usize = 255;
+/// How much of the end of a long file name is kept.
+const NAME_END: usize = 50;
+const LONGEST_PREVIEW: usize = 200;
+
+/// What Heron reads from a message when it arrives.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Parsed {
+    /// Without the angle brackets.
+    pub message_id: Option<String>,
+    /// From the References and In-Reply-To headers, each once.
+    pub references: Vec<String>,
+    /// When the sender says it was sent, in seconds since 1970 in UTC.
+    pub sent: Option<i64>,
+    pub sender_name: String,
+    pub sender_address: String,
+    pub subject: String,
+    pub preview: String,
+    pub stored: Stored,
+}
+
+/// A message in pieces. Put one after the other, they are the original bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Stored {
+    pub headers: Vec<u8>,
+    /// In the order of the message. The first one is the message itself, and its headers are above.
+    pub parts: Vec<Part>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Part {
+    /// The part this one is inside, by its place in the list.
+    pub parent: Option<usize>,
+    pub headers: Vec<u8>,
+    /// As it was sent, so still in base64 for example. `None` for an attachment that is no longer kept.
+    pub body: Option<Vec<u8>>,
+    /// What follows, such as the line that ends the part.
+    pub after: Vec<u8>,
+    pub attachment: Option<Attachment>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Attachment {
+    /// As the sender wrote it, for showing. It can be empty, and it is not safe as a file name.
+    pub name: String,
+    pub kind: String,
+    /// What an image in the text of a message is called there, without the angle brackets.
+    pub content_id: Option<String>,
+    /// In bytes, once decoded.
+    pub size: usize,
+}
+
+// These never print the message, because debug output ends up in logs.
+impl fmt::Debug for Parsed {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Parsed({:?})", self.stored)
+    }
+}
+impl fmt::Debug for Stored {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Stored({} bytes of headers, {:?})", self.headers.len(), self.parts)
+    }
+}
+impl fmt::Debug for Part {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let (body, attachment) = (self.body.as_ref().map(Vec::len), self.attachment.is_some());
+        write!(
+            f,
+            "Part({} bytes of headers, {body:?} of body, attachment: {attachment})",
+            self.headers.len()
+        )
+    }
+}
+impl fmt::Debug for Attachment {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Attachment({} bytes)", self.size)
+    }
+}
+
+/// The text of a part.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Text {
+    Plain(String),
+    Html(String),
+}
+
+fn parser() -> MessageParser {
+    // The usual limits would hide the subject of a message with many recipients.
+    MessageParser::new()
+        .max_parts(100_000)
+        .max_header_size(64 << 20)
+        .max_headers(2_000_000)
+        .max_header_values(8_000_000)
+}
+
+/// Reads any bytes as a message, as well as possible. This never fails, because one broken message must not stop the rest.
+pub fn parse(raw: &[u8]) -> Parsed {
+    guarded(raw, read)
+}
+
+/// The parser should never panic. If it does, the message is kept as plain text.
+fn guarded(raw: &[u8], read: fn(&[u8]) -> Option<Parsed>) -> Parsed {
+    panic::catch_unwind(|| read(raw))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Parsed {
+            message_id: None,
+            references: vec![],
+            sent: None,
+            sender_name: String::new(),
+            sender_address: String::new(),
+            subject: String::new(),
+            preview: preview(&String::from_utf8_lossy(&raw[..raw.len().min(4 * LONGEST_PREVIEW)])),
+            stored: in_one_part(raw, 0),
+        })
+}
+
+/// The original bytes, or `None` if an attachment is no longer kept.
+pub fn rebuild(message: &Stored) -> Option<Vec<u8>> {
+    let mut raw = message.headers.clone();
+    for part in &message.parts {
+        raw.extend_from_slice(&part.headers);
+        raw.extend_from_slice(part.body.as_ref()?);
+        raw.extend_from_slice(&part.after);
+    }
+    Some(raw)
+}
+
+/// The body of a part without its transfer encoding, such as base64. For the first part, give the headers of the message.
+pub fn content(headers: &[u8], body: &[u8]) -> Vec<u8> {
+    let raw = [headers, body].concat();
+    match parser().parse_headers(&raw) {
+        Some(message) => message.root().root_part().decoded().into_owned(),
+        None => body.to_vec(),
+    }
+}
+
+/// The text of a part, from its headers and its body as it was sent. For the first part, give the headers of the message.
+pub fn text(headers: &[u8], body: &[u8]) -> Text {
+    let raw = [headers, body].concat();
+    let Some(message) = parser().parse_headers(&raw) else {
+        return Text::Plain(decode(body, None));
+    };
+    let part = message.root().root_part();
+    let kind = part.content_type();
+    let html = kind.is_some_and(|kind| {
+        let name = kind.subtype().unwrap_or(kind.ctype());
+        name.eq_ignore_ascii_case("html") || name.eq_ignore_ascii_case("x-amp-html")
+    });
+    let bytes = part.decoded();
+    let named = kind.and_then(|kind| Charset::from_label(kind.attribute("charset")?.as_bytes()));
+    let text = decode(&bytes, named.or_else(|| html.then(|| charset_in(&bytes)).flatten()));
+    if html {
+        Text::Html(text)
+    } else {
+        Text::Plain(text)
+    }
+}
+
+/// Without a charset, text that is not UTF-8 is most often from an old Windows program.
+fn decode(bytes: &[u8], charset: Option<Charset>) -> String {
+    let western = || Charset::from_label(b"windows-1252");
+    let guess = || {
+        if std::str::from_utf8(bytes).is_ok() {
+            None
+        } else {
+            western()
+        }
+    };
+    charset.or_else(guess).unwrap_or_default().decode(bytes).into_owned()
+}
+
+/// The charset that HTML names in itself, near its start.
+fn charset_in(html: &[u8]) -> Option<Charset> {
+    let start = String::from_utf8_lossy(&html[..html.len().min(4096)]).to_lowercase();
+    let after = start[start.find("<meta")?..]
+        .split_once("charset=")?
+        .1
+        .trim_start_matches(['"', '\'', ' ']);
+    let end = after
+        .find(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c))
+        .unwrap_or(after.len());
+    Charset::from_label(&after.as_bytes()[..end])
+}
+
+/// The headers again, if they hold bytes that are not UTF-8. The standard forbids those, and old programs send them.
+fn readable(headers: &[u8], charset: Option<Charset>) -> Option<Message<'static>> {
+    if std::str::from_utf8(headers).is_ok() {
+        return None;
+    }
+    let charset = charset.filter(|charset| *charset != Charset::default());
+    parser()
+        .parse_headers(&decode(headers, charset))
+        .map(Message::into_owned)
+}
+
+fn charset_of(part: &MessagePart) -> Option<Charset> {
+    Charset::from_label(part.content_type()?.attribute("charset")?.as_bytes())
+}
+
+fn read(raw: &[u8]) -> Option<Parsed> {
+    let message = parser().parse(raw)?;
+    let root = message.root().root_part();
+    let charset = message.root().parts().find_map(|part| charset_of(&part));
+    let again = readable(&raw[..root.offset_body() as usize], charset);
+    let headers = again.as_ref().unwrap_or(&message).root().headers();
+    // With two of a header that must be there once, the first one counts. Most programs do the same.
+    let message_id = headers.all(HeaderName::MessageId).next();
+    let message_id = message_id.and_then(|header| header.value().as_text_list()?.iter().find_map(usable_id));
+    let mut references: Vec<String> = vec![];
+    let named = headers.all(HeaderName::References).flat_map(|header| ids(&header));
+    for id in named.chain(headers.all(HeaderName::InReplyTo).flat_map(|header| ids(&header))) {
+        if !references.contains(&id) && Some(&id) != message_id.as_ref() {
+            references.push(id);
+            if references.len() > MOST_REFERENCES {
+                references.remove(1);
+            }
+        }
+    }
+    let (sender_name, sender_address) = sender(&headers.all(HeaderName::From).chain(headers.all(HeaderName::Sender)));
+    let subject = headers.all(HeaderName::Subject).next();
+    let stored = cut(raw, &message, charset).unwrap_or_else(|| in_one_part(raw, root.offset_body() as usize));
+    Some(Parsed {
+        message_id,
+        references,
+        sent: headers
+            .date()
+            .filter(|date| date.is_valid())
+            .map(|date| date.to_timestamp()),
+        sender_name,
+        sender_address,
+        subject: tidy(subject.and_then(|header| header.value().as_text()), LONGEST_SUBJECT),
+        preview: preview_of(&stored),
+        stored,
+    })
+}
+
+/// The first sender with an address. `Park, Zoe <zoe@example.com>` without quotes looks like two people, and is one.
+fn sender<'a>(headers: &(impl Iterator<Item = Header<'a>> + Clone)) -> (String, String) {
+    for list in headers.clone().filter_map(|header| header.value().as_address()) {
+        let mut names = vec![];
+        for person in list.mailboxes().take(10) {
+            names.extend(person.name());
+            if let Some(address) = person.address().filter(|address| address.contains('@')) {
+                return (tidy(Some(&names.join(", ")), LONGEST_NAME), plain_address(address));
+            }
+        }
+    }
+    let first = headers.clone().find_map(|header| header.value().as_address()?.first());
+    let (name, address) = first.map_or((None, None), |person| (person.name(), person.address()));
+    (tidy(name, LONGEST_NAME), plain_address(address.unwrap_or("")))
+}
+
+/// Hidden characters stay visible in an address. Without them it could look the same as a real one.
+fn plain_address(address: &str) -> String {
+    let odd = |c: char| hidden(c) || blank(c) || c.is_control();
+    address
+        .trim()
+        .chars()
+        .map(|c| if odd(c) { '\u{fffd}' } else { c })
+        .take(LONGEST_NAME)
+        .collect()
+}
+
+/// The ids in a References or In-Reply-To header. Old programs write a sentence around the id, and an address before it.
+fn ids(header: &Header) -> Vec<String> {
+    let value = header.value();
+    let mut found: Vec<String> = value
+        .as_text_list()
+        .iter()
+        .flat_map(|list| list.iter())
+        .filter_map(usable_id)
+        .collect();
+    let mut inside = false;
+    let sentence = header.raw_value().iter().any(|byte| {
+        match byte {
+            b'<' => inside = true,
+            b'>' => inside = false,
+            byte => return !inside && !byte.is_ascii_whitespace() && *byte != b',',
+        }
+        false
+    });
+    if sentence && found.len() > 1 {
+        found.drain(..found.len() - 1);
+    }
+    found
+}
+
+/// Cuts where the parser found the parts. Each piece starts where the last one ends, so no byte is lost or repeated.
+fn cut(raw: &[u8], message: &Message, charset: Option<Charset>) -> Option<Stored> {
+    // A message inside this one is an attachment, so its parts are not listed.
+    let parts: Vec<MessagePart> = message.root().parts().take(MOST_PARTS).collect();
+    let places: HashMap<_, _> = parts
+        .iter()
+        .enumerate()
+        .map(|(place, part)| (part.id(), place))
+        .collect();
+    let bytes = |from: usize, to: usize| raw.get(from..to).map(<[u8]>::to_vec);
+    let mut stored = Stored {
+        headers: vec![],
+        parts: vec![],
+    };
+    for (place, part) in parts.iter().enumerate() {
+        let next = parts
+            .get(place + 1)
+            .map_or(raw.len(), |next| next.offset_header() as usize);
+        let body = part.offset_body() as usize;
+        // For a part that holds others, this is what comes before the first of them.
+        let end = if part.is_multipart() {
+            next
+        } else {
+            part.offset_end() as usize
+        };
+        let mut headers = bytes(part.offset_header() as usize, body)?;
+        if place == 0 {
+            stored.headers = bytes(0, body)?;
+            headers.clear();
+        }
+        stored.parts.push(Part {
+            parent: part.parent().and_then(|parent| places.get(&parent.id()).copied()),
+            headers,
+            body: Some(bytes(body, end)?),
+            after: bytes(end, next)?,
+            attachment: attachment(part, charset),
+        });
+    }
+    Some(stored)
+}
+
+/// All text of a message stays in the database, also when its type is unusual or damaged. Attachments can be removed later.
+fn attachment(part: &MessagePart, charset: Option<Charset>) -> Option<Attachment> {
+    let again = readable(part.raw_headers(), charset);
+    let named = again.as_ref().map_or(*part, |headers| headers.root().root_part());
+    let name = named.attachment_name().unwrap_or("");
+    let kind = part.content_type();
+    let main = kind.map_or("text", |kind| kind.ctype()).to_lowercase();
+    let sub = kind.and_then(|kind| kind.subtype()).unwrap_or("").to_lowercase();
+    let asked = part.content_disposition().is_some_and(|how| how.is_attachment());
+    let readable = match main.as_str() {
+        _ if part.is_message() => false,
+        "text" => [
+            "",
+            "plain",
+            "html",
+            "markdown",
+            "enriched",
+            "richtext",
+            "x-amp-html",
+            "watch-html",
+        ]
+        .contains(&sub.as_str()),
+        // Its boundary is missing, so it is one piece of text.
+        "multipart" => true,
+        main => sub.is_empty() && ["html", "plain"].contains(&main),
+    };
+    let shown = part.is_text() && !asked && (part.in_text_body() || part.in_html_body());
+    let only_text = part.parent().is_none() && (part.is_text() || readable);
+    if part.is_multipart() || shown || (!asked && (only_text || (readable && name.trim().is_empty()))) {
+        return None;
+    }
+    Some(Attachment {
+        name: file_name(name),
+        kind: match (part.is_message() && kind.is_none(), sub.is_empty()) {
+            (true, _) => "message/rfc822".to_string(),
+            (_, true) => tidy(Some(&main), LONGEST_NAME),
+            _ => tidy(Some(&format!("{main}/{sub}")), LONGEST_NAME),
+        },
+        content_id: part
+            .content_id()
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && id.len() <= LONGEST_ID)
+            .map(str::to_string),
+        size: part.decoded_len(),
+    })
+}
+
+/// A long name is shortened in the middle, so that what kind of file it is stays visible.
+fn file_name(name: &str) -> String {
+    let name: Vec<char> = tidy(Some(name), usize::MAX).chars().collect();
+    if name.len() <= LONGEST_NAME {
+        return name.into_iter().collect();
+    }
+    let (start, end) = (&name[..LONGEST_NAME - NAME_END - 1], &name[name.len() - NAME_END..]);
+    start.iter().chain(&['…']).chain(end).collect()
+}
+
+/// From the first part with something to read. Newsletters often start with an empty one.
+fn preview_of(message: &Stored) -> String {
+    let parts = message.parts.iter().enumerate();
+    let texts = parts.filter(|(place, part)| {
+        let holds_others = message
+            .parts
+            .get(place + 1)
+            .is_some_and(|next| next.parent == Some(*place));
+        part.attachment.is_none() && !holds_others
+    });
+    let mut previews = texts.map(|(place, part)| {
+        let headers = if place == 0 { &message.headers } else { &part.headers };
+        match text(headers, part.body.as_deref().unwrap_or_default()) {
+            Text::Html(html) => preview(&preview_html(&html, 20 * LONGEST_PREVIEW)),
+            Text::Plain(text) => preview(&text[..text.floor_char_boundary(20 * LONGEST_PREVIEW)]),
+        }
+    });
+    previews.find(|preview| !preview.is_empty()).unwrap_or_default()
+}
+
+/// Everything after the headers as one piece of text.
+fn in_one_part(raw: &[u8], body: usize) -> Stored {
+    let (headers, body) = raw.split_at(body.min(raw.len()));
+    Stored {
+        headers: headers.to_vec(),
+        parts: vec![Part {
+            parent: None,
+            headers: vec![],
+            body: Some(body.to_vec()),
+            after: vec![],
+            attachment: None,
+        }],
+    }
+}
+
+/// Some programs send `null` or a sentence instead of an id. If those counted, unrelated messages would be joined.
+fn usable_id(id: &str) -> Option<String> {
+    let id = id.trim();
+    let two_sides = id
+        .split_once('@')
+        .is_some_and(|(before, after)| !before.is_empty() && !after.is_empty());
+    let looks_random = id.len() >= 16 && id.contains(|c: char| c.is_ascii_digit());
+    let one_word = !id.contains(|c: char| c.is_whitespace() || c.is_control());
+    (one_word && id.len() <= LONGEST_ID && (two_sides || looks_random)).then(|| id.to_string())
+}
+
+/// Characters that nobody sees. Some change the order in which text is shown, so that a program looks like a picture.
+fn hidden(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// Letters that look like empty space.
+fn blank(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}')
+}
+
+/// One line without hidden characters.
+pub(crate) fn tidy(text: Option<&str>, longest: usize) -> String {
+    let text = text.unwrap_or_default();
+    // The flags of Scotland, Wales, and England are a black flag and hidden letters.
+    let flag = text.contains('\u{1f3f4}');
+    let keep = |c: &char| !hidden(*c) || (flag && *c > '\u{e0000}');
+    let text: String = text.chars().filter(keep).collect();
+    let words = text.split(|c: char| blank(c) || c.is_control());
+    // Newsletters fill the preview with joiners that join nothing.
+    let words = words.filter(|word| word.chars().any(|c| !matches!(c, '\u{200c}' | '\u{200d}')));
+    words.collect::<Vec<_>>().join(" ").chars().take(longest).collect()
+}
+
+fn preview(text: &str) -> String {
+    tidy(Some(text), LONGEST_PREVIEW)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIXED: &str = "Received: by example\r\nFrom: =?utf-8?q?Zo=C3=AB?= Park <zoe@example.com>\r\nSubject: The\r\n plan\r\nDate: Tue, 1 Dec 2026 10:00:00 +0200\r\nMessage-ID: <m1@example.com>\r\nIn-Reply-To: <m0@example.com>\r\nReferences: <r0@example.com>\r\n\t<m0@example.com>\r\nContent-Type: multipart/mixed; boundary=out\r\n\r\nFor old programs\r\n--out\r\nContent-Type: multipart/alternative; boundary=\"in\"\r\n\r\n--in\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nCaf=E9 at   noon,=20\r\nok?\r\n--in\r\nContent-Type: text/html\r\n\r\n<p>Caf&eacute;</p>\r\n--in--  \r\n\r\n--out\r\nContent-Type: Image/PNG; name=\"=?utf-8?q?caf=C3=A9.png?=\"\r\nContent-Transfer-Encoding: base64\r\nContent-ID: <pic@x>\r\nContent-Disposition: inline\r\n\r\niVBORw0K\r\nGgo=\r\n--out\r\nContent-Type: message/rfc822\r\n\r\nSubject: Inside\r\nContent-Type: multipart/mixed; boundary=deep\r\n\r\n--deep\r\n\r\nx\r\n--deep--\r\n--out--\r\nAfter the end";
+
+    fn attached(message: &Parsed) -> Vec<(&str, &str, usize)> {
+        let parts = message.stored.parts.iter().filter_map(|part| part.attachment.as_ref());
+        parts.map(|a| (a.name.as_str(), a.kind.as_str(), a.size)).collect()
+    }
+
+    fn same(raw: &[u8]) -> Parsed {
+        let message = parse(raw);
+        assert!(
+            rebuild(&message.stored).as_deref() == Some(raw),
+            "{:?}",
+            String::from_utf8_lossy(raw)
+        );
+        message
+    }
+
+    #[test]
+    fn a_message_is_read_and_split() {
+        let message = same(MIXED.as_bytes());
+        assert_eq!(message.message_id.as_deref(), Some("m1@example.com"));
+        assert_eq!(message.references, ["r0@example.com", "m0@example.com"]);
+        assert_eq!(message.sent, Some(1_796_112_000));
+        assert_eq!(
+            (message.sender_name.as_str(), message.sender_address.as_str()),
+            ("Zoë Park", "zoe@example.com")
+        );
+        assert_eq!(
+            (message.subject.as_str(), message.preview.as_str()),
+            ("The plan", "Café at noon, ok?")
+        );
+        let parents: Vec<_> = message.stored.parts.iter().map(|part| part.parent).collect();
+        assert_eq!(parents, [None, Some(0), Some(1), Some(1), Some(0), Some(0)]);
+        assert_eq!(
+            attached(&message),
+            [("café.png", "image/png", 8), ("", "message/rfc822", 86)]
+        );
+        let image = &message.stored.parts[4];
+        assert_eq!(image.attachment.as_ref().unwrap().content_id.as_deref(), Some("pic@x"));
+        assert_eq!(
+            content(&image.headers, image.body.as_ref().unwrap()),
+            b"\x89PNG\r\n\x1a\n"
+        );
+        let text = &message.stored.parts[2];
+        assert_eq!(
+            content(&text.headers, text.body.as_ref().unwrap()),
+            b"Caf\xe9 at   noon, \r\nok?"
+        );
+    }
+
+    #[test]
+    fn unusual_bytes_come_back_exactly() {
+        let long = "x".repeat(100_000);
+        let strange = [
+            MIXED.replace("\r\n", "\n"),
+            MIXED.replace("\r\n", "\r"),
+            MIXED.replacen("\r\n", "\n", 12),
+            MIXED.replace("iVBORw0K\r\nGgo=", "iV\r\nBORw0KG\r\n\r\ngo  =\r\n\r\n"),
+            MIXED.replace("Caf=E9", &format!("{long}=e9=\r\n=zz=")),
+            MIXED.replace("--out--", ""),
+            MIXED.replace("--in", "--other"),
+            MIXED.replace("boundary=out", "boundary=\"\""),
+            MIXED.replace("quoted-printable", "x-unknown"),
+            MIXED.replace(
+                "Subject: The",
+                &format!("X-Long: {long}\r\nno colon here\r\nSubject: The"),
+            ),
+            format!("\r\n{MIXED}"),
+            format!("From someone Tue Dec  1 10:00:00 2026\n{MIXED}"),
+        ];
+        for raw in &strange {
+            same(raw.as_bytes());
+        }
+        same(b"Subject: caf\xe9\r\nContent-Type: text/plain; charset=shift_jis\r\n\r\n\x83\x65\x83\x58\x83\x67\x00\xff\r\n.\r\n");
+    }
+
+    #[test]
+    fn only_ids_count_as_references() {
+        for (headers, expected) in [
+            (
+                "In-Reply-To: Your message of \"Tue, 1 Dec\" <a@x> (Ana)\r\nReferences: <b@x><c@x> <a@x>",
+                vec!["b@x", "c@x", "a@x"],
+            ),
+            (
+                "In-Reply-To: Message from Ana <ana@example.com> of \"Tue\" <m1@x>",
+                vec!["m1@x"],
+            ),
+            (
+                "In-Reply-To: <a@x> <b@x>\r\nReferences: <c@x>\r\nReferences: <d@x>",
+                vec!["c@x", "d@x", "a@x", "b@x"],
+            ),
+            ("In-Reply-To: a@x", vec!["a@x"]),
+            ("In-Reply-To: <20261201.120000.77>", vec!["20261201.120000.77"]),
+            (
+                "In-Reply-To: null\r\nReferences: <undefined> <0> <-> <@> <@x> <a@> <no-id>",
+                vec![],
+            ),
+            ("In-Reply-To: Your message of Tue, 1 Dec 2026 10:00:00", vec![]),
+        ] {
+            assert_eq!(
+                parse(format!("{headers}\r\n\r\n").as_bytes()).references,
+                expected,
+                "{headers}"
+            );
+        }
+        assert_eq!(parse(b"Message-ID: null\r\n\r\n").message_id, None);
+    }
+
+    /// How many parts are text, the attachments, and the preview.
+    fn about(raw: &str) -> (usize, usize, String) {
+        let message = same(raw.as_bytes());
+        let files = attached(&message).len();
+        (message.stored.parts.len() - files, files, message.preview)
+    }
+
+    #[test]
+    fn the_text_of_a_message_is_never_an_attachment() {
+        for kind in [
+            "multipart/alternative",
+            "multipart/mixed; boundary=none",
+            "text",
+            "text; charset=us-ascii",
+            "text/markdown",
+            "text/enriched",
+            "text/plain charset=utf-8",
+            "html",
+            "TEXT/HTML",
+            "text/plain; name=a.txt",
+            "",
+            "text/calendar",
+        ] {
+            assert_eq!(
+                about(&format!("Content-Type: {kind}\r\n\r\nThe only text")),
+                (1, 0, "The only text".into()),
+                "{kind}"
+            );
+        }
+        let two = |first: &str, second: &str| {
+            format!("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n{first}\r\n--b\r\n{second}\r\n--b--")
+        };
+        let image = "Content-Type: image/png\r\n\r\nx";
+        assert_eq!(
+            about(&two(image, "Content-Type: text/html\r\n\r\n<p>Hi</p>").replace("mixed", "related")),
+            (2, 1, "Hi".into())
+        );
+        assert_eq!(
+            about(&two(image, "\r\nSent from my phone")),
+            (2, 1, "Sent from my phone".into())
+        );
+        assert_eq!(
+            about(&two("\r\n \r\n", "Content-Type: text/html\r\n\r\n<p>Real</p>").replace("mixed", "alternative")),
+            (3, 0, "Real".into())
+        );
+        for file in [
+            "Content-Disposition: attachment\r\n\r\nx",
+            "Content-Type: text/calendar\r\n\r\nx",
+            "Content-Type: text/csv; name=a.csv\r\n\r\nx",
+        ] {
+            assert_eq!(about(&two("\r\nHi", file)), (2, 1, "Hi".into()), "{file}");
+        }
+        assert_eq!(about("Content-Type: application/pdf\r\n\r\nx"), (0, 1, "".into()));
+        let digest =
+            same(b"Content-Type: multipart/digest; boundary=b\r\n\r\n--b\r\n\r\nSubject: Inside\r\n\r\nx\r\n--b--");
+        assert_eq!(attached(&digest), [("", "message/rfc822", 20)]);
+    }
+
+    #[test]
+    fn the_sender_is_found_and_cannot_be_disguised() {
+        for (from, name, address) in [
+            ("Park, Zoe <zoe@example.com>", "Park, Zoe", "zoe@example.com"),
+            ("Acme, Inc. <news@example.com>", "Acme, Inc.", "news@example.com"),
+            ("ana@example.com, Bo <bo@example.com>", "", "ana@example.com"),
+            (
+                "Ana <a@example.com>\r\nFrom: Eve <e@example.com>",
+                "Ana",
+                "a@example.com",
+            ),
+            ("<ceo@exam\u{200b}ple.com>", "", "ceo@exam\u{fffd}ple.com"),
+            ("ceo@example.com\u{ad}", "", "ceo@example.com\u{fffd}"),
+            ("Nobody", "Nobody", ""),
+            ("", "", ""),
+            ("\r\nSender: Li <li@example.com>", "Li", "li@example.com"),
+        ] {
+            let message = same(format!("From: {from}\r\n\r\nx").as_bytes());
+            assert_eq!(
+                (message.sender_name.as_str(), message.sender_address.as_str()),
+                (name, address),
+                "{from}"
+            );
+        }
+    }
+
+    #[test]
+    fn old_encodings_are_read_everywhere() {
+        let message = same(b"From: Andr\xe9 <a@example.com>\r\nSubject: Caf\xe9\r\n\r\nD\xe9j\xe0 vu");
+        assert_eq!(
+            (
+                message.sender_name.as_str(),
+                message.subject.as_str(),
+                message.preview.as_str()
+            ),
+            ("André", "Café", "Déjà vu")
+        );
+        let message =
+            same(b"Subject: \xd6\xd0\xce\xc4\r\nContent-Type: text/plain; charset=gb2312\r\n\r\n\xd6\xd0\xce\xc4");
+        assert_eq!((message.subject.as_str(), message.preview.as_str()), ("中文", "中文"));
+        let message = same(b"Content-Type: text/html\r\n\r\n<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=gb2312\"></head>\xd6\xd0\xce\xc4");
+        assert_eq!(message.preview, "中文");
+        assert_eq!(
+            attached(&same(b"Content-Type: application/pdf; name=\"caf\xe9.pdf\"\r\n\r\nx"))[0].0,
+            "café.pdf"
+        );
+    }
+
+    #[test]
+    fn very_long_headers_hide_nothing() {
+        let to = "Someone <someone@example.com>,\r\n ".repeat(60_000);
+        let raw = format!(
+            "To: {to}z@example.com\r\nSubject: Late\r\n{}",
+            &MIXED[MIXED.find("Content-Type").unwrap()..]
+        );
+        let message = same(raw.as_bytes());
+        assert_eq!((message.subject.as_str(), attached(&message).len()), ("Late", 2));
+        // The parts of a forwarded message do not count.
+        let inner = "--in\r\n\r\nx\r\n".repeat(2000);
+        let raw = format!("Content-Type: multipart/mixed; boundary=out\r\n\r\n--out\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed; boundary=in\r\n\r\n{inner}--in--\r\n--out\r\nContent-Type: application/pdf; name=real.pdf\r\n\r\nx\r\n--out--");
+        assert_eq!(attached(&same(raw.as_bytes()))[1].0, "real.pdf");
+    }
+
+    #[test]
+    fn debug_output_shows_nothing() {
+        let shown = format!("{:?}", parse(MIXED.as_bytes()));
+        for text in ["plan", "zoe", "png", "Caf", "m1@"] {
+            assert!(!shown.contains(text), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_removed_attachment_cannot_be_rebuilt() {
+        let mut message = parse(MIXED.as_bytes()).stored;
+        message.parts[4].body = None;
+        assert_eq!(rebuild(&message), None);
+    }
+
+    #[test]
+    fn hostile_messages_are_kept_and_readable() {
+        let mut nested = String::new();
+        for depth in 0..3000 {
+            nested += &format!("Content-Type: multipart/mixed; boundary=b{depth}\r\n\r\n--b{depth}\r\n");
+        }
+        let many = format!(
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\n{}",
+            "--b\r\nContent-Type: a/b\r\n\r\nx\r\n".repeat(20_000)
+        );
+        let forwarded = "Content-Type: message/rfc822\r\n\r\n".repeat(5000);
+        let headers = "X: y\r\n".repeat(200_000);
+        let references = format!(
+            "References: {}\r\n\r\n",
+            (0..50_000).map(|n| format!("<{n}@x> ")).collect::<String>()
+        );
+        for raw in [
+            nested,
+            many.clone(),
+            forwarded,
+            headers,
+            references.clone(),
+            "\r\n".repeat(100_000),
+            "<".repeat(300_000),
+        ] {
+            same(raw.as_bytes());
+        }
+        // One file per attachment, so there is a limit.
+        assert_eq!(parse(many.as_bytes()).stored.parts.len(), MOST_PARTS);
+        let references = parse(references.as_bytes()).references;
+        assert_eq!(
+            (references.len(), references[0].as_str(), references[99].as_str()),
+            (100, "0@x", "49999@x")
+        );
+        for raw in [
+            "",
+            "\r\n",
+            "\0",
+            "no headers at all",
+            "Subject:",
+            ":\r\n\r\n",
+            "Date: Fri, 99 Foo 99999 99:99:99 +9999\r\n\r\n",
+        ] {
+            assert_eq!(same(raw.as_bytes()).sent, None);
+        }
+    }
+
+    /// Changes sample messages at random places, always the same ones.
+    #[test]
+    fn damaged_messages_are_kept_exactly() {
+        let mut state = 7_u64;
+        let mut random = |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % below
+        };
+        let pieces: [&[u8]; 12] = [
+            b"\r\n",
+            b"\n",
+            b"\r",
+            b"--out",
+            b"--in--",
+            b"--",
+            b"\0",
+            b"\xff\xfe",
+            b"=",
+            b"\r\n\r\n",
+            b"boundary=",
+            b"message/rfc822",
+        ];
+        for _ in 0..20_000 {
+            let mut raw = MIXED.as_bytes().to_vec();
+            for _ in 0..=random(6) {
+                let from = random(raw.len());
+                let to = (from + random(40)).min(raw.len());
+                match random(3) {
+                    0 => drop(raw.drain(from..to)),
+                    1 => drop(raw.splice(from..from, pieces[random(pieces.len())].iter().copied())),
+                    _ => raw.extend_from_within(from..to),
+                }
+            }
+            let message = same(&raw);
+            for (place, part) in message.stored.parts.iter().enumerate() {
+                assert!(part.parent.map_or(place == 0, |parent| parent < place));
+                let headers = if place == 0 {
+                    &message.stored.headers
+                } else {
+                    &part.headers
+                };
+                let size = content(headers, part.body.as_ref().unwrap()).len();
+                assert!(
+                    part.attachment.as_ref().is_none_or(|a| a.size == size),
+                    "{:?}",
+                    String::from_utf8_lossy(&raw)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_panic_in_the_parser_costs_nothing() {
+        let raw = b"Subject: Hi\r\n\r\nHello";
+        let message = guarded(raw, |_| panic!("made up"));
+        assert_eq!(rebuild(&message.stored).as_deref(), Some(&raw[..]));
+        assert_eq!(message.preview, "Subject: Hi Hello");
+    }
+
+    #[test]
+    fn hidden_characters_are_not_shown() {
+        let raw = "Subject: a\u{202e}b\u{200b}c\r\nContent-Type: text/html\r\n\r\n<p>Hi &zwnj;&nbsp;&#847; &zwnj;&nbsp;&#847; there</p>\u{1f468}\u{200d}\u{1f469}";
+        let message = parse(raw.as_bytes());
+        assert_eq!(
+            (message.subject.as_str(), message.preview.as_str()),
+            ("abc", "Hi there \u{1f468}\u{200d}\u{1f469}")
+        );
+        let raw = "Content-Type: application/pdf; name=\"invoice\u{202e}fdp.exe\"\r\n\r\nx";
+        assert_eq!(
+            attached(&parse(raw.as_bytes())),
+            [("invoicefdp.exe", "application/pdf", 1)]
+        );
+        let name = |name: &str| {
+            attached(&parse(
+                format!("Content-Type: application/pdf; name=\"{name}\"\r\n\r\nx").as_bytes(),
+            ))[0]
+                .0
+                .to_string()
+        };
+        assert_eq!(name("i.pdf\u{3164}\u{2800}\u{180e}\u{e0020}.exe"), "i.pdf .exe");
+        let long = name(&format!("{}.pdf.exe", "x".repeat(300)));
+        assert!(
+            long.chars().count() == LONGEST_NAME && long.ends_with("xx.pdf.exe"),
+            "{long}"
+        );
+        let flag = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+        assert_eq!(parse(format!("Subject: {flag}\r\n\r\n").as_bytes()).subject, flag);
+    }
+}

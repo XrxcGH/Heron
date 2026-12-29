@@ -1,0 +1,791 @@
+//! Messages, and their attachments, which are encrypted files of their own.
+
+use crate::{patiently, KeyError, Secret, Store};
+use aws_lc_rs::aead::{Aad, Nonce, RandomizedNonceKey, AES_256_GCM, NONCE_LEN};
+use heron_core::{content, conversation_for, rebuild, Attachment, Lookup, Parsed, Part, Placement, Stored};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+pub(crate) const FOLDER: &str = "attachments";
+
+/// These never hold what was stored, because errors end up in logs.
+#[derive(Debug, thiserror::Error)]
+pub enum MailError {
+    #[error("there is no such message or attachment")]
+    Unknown,
+    /// It was removed because it is old, or something else deleted the file.
+    #[error("the attachment is not on this computer")]
+    NotKept,
+    #[error("the file of the attachment is damaged")]
+    Damaged,
+    #[error("a message from Gmail needs its conversation id")]
+    NoGmailId,
+    #[error(transparent)]
+    Key(#[from] KeyError),
+    #[error(transparent)]
+    File(#[from] io::Error),
+    #[error(transparent)]
+    Database(#[from] rusqlite::Error),
+}
+
+/// Where a message is, and its state there.
+#[derive(Debug, Clone, Copy)]
+pub struct Place {
+    pub folder: i64,
+    /// Its number in the folder on the server, if the server has it.
+    pub server_uid: Option<u32>,
+    pub seen: bool,
+    pub flagged: bool,
+    pub answered: bool,
+}
+
+/// What the server says about a message, beside its text.
+#[derive(Debug, Clone, Copy)]
+pub struct Arrived {
+    pub account: i64,
+    /// In seconds since 1970 in UTC.
+    pub received: i64,
+    /// Gmail's ids for the message and its conversation.
+    pub gmail: Option<(u64, u64)>,
+    pub place: Place,
+}
+
+/// A message whose attachments are old enough to be removed, and where the server should still have it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OldAttachments {
+    pub message: i64,
+    /// Folders, and the message's number in each.
+    pub places: Vec<(i64, u32)>,
+}
+
+/// Old enough, and with a copy on a server. A message that also waits to be sent there, such as a draft, is not in it.
+const REMOVABLE: &str = "account.kind != 'local'
+    AND EXISTS (SELECT 1 FROM place WHERE place.message_id = message.id AND server_uid IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM place WHERE place.message_id = message.id AND server_uid IS NULL)
+    AND message.id IN (SELECT part.message_id FROM attachment JOIN part ON part.id = part_id WHERE file IS NOT NULL)";
+
+impl Store {
+    /// Stores a message with its attachments and its place, and finds its conversation. Returns its id. A message that is already
+    /// stored is not stored again, so a sync that was stopped can start over.
+    pub fn add_message(&mut self, message: &Parsed, arrived: Arrived) -> Result<i64, MailError> {
+        let kind: Option<String> = self
+            .db
+            .query_row("SELECT kind FROM account WHERE id = ?1", [arrived.account], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if kind.ok_or(MailError::Unknown)? == "gmail" && arrived.gmail.is_none() {
+            return Err(MailError::NoGmailId);
+        }
+        if let Some(id) = self.known(arrived)? {
+            return Ok(id);
+        }
+        let folder = self.folder()?;
+        // The files come first. If Heron stops before the database has them, they are leftovers, and nothing is missing.
+        let mut files = vec![];
+        let result = write_all(&folder, &message.stored, &mut files).and_then(|()| {
+            let work = self.db.transaction()?;
+            let id = insert(&work, message, arrived, &files)?;
+            work.commit()?;
+            Ok(id)
+        });
+        if result.is_err() {
+            for (name, _) in files.iter().flatten() {
+                let _ = fs::remove_file(folder.join(name));
+            }
+        }
+        result
+    }
+
+    /// The id of a message that is already stored. If Gmail has it in one more place, the place is added.
+    fn known(&self, arrived: Arrived) -> Result<Option<i64>, MailError> {
+        let place = arrived.place;
+        let here = "SELECT message_id FROM place WHERE account_id = ?1 AND folder_id = ?2 AND server_uid = ?3";
+        let here = self
+            .db
+            .query_row(here, params![arrived.account, place.folder, place.server_uid], |row| {
+                row.get(0)
+            });
+        if let Some(id) = here.optional()? {
+            return Ok(Some(id));
+        }
+        let Some((gmail_id, _)) = arrived.gmail else {
+            return Ok(None);
+        };
+        let same = "SELECT id FROM message WHERE account_id = ?1 AND gmail_id = ?2";
+        let same = self
+            .db
+            .query_row(same, [arrived.account, gmail_id as i64], |row| row.get(0));
+        let same = same.optional()?;
+        if let Some(id) = same {
+            insert_place(&self.db, id, arrived)?;
+        }
+        Ok(same)
+    }
+
+    /// The folder with the attachments of this database. If a damaged database is set aside and a new one made, each keeps its own.
+    fn folder(&self) -> Result<PathBuf, MailError> {
+        let name = "SELECT value FROM setting WHERE key = 'attachment folder'";
+        let name: String = self.db.query_row(name, [], |row| row.get(0))?;
+        Ok(self.files.join(name))
+    }
+
+    /// The message in pieces, without the bytes of its attachments. Those come from `attachment`, so a file that is damaged or held
+    /// by another program never hides the text.
+    pub fn message(&self, id: i64) -> Result<Stored, MailError> {
+        self.load(id, None)
+    }
+
+    /// The original bytes, or `NotKept` if they must come from the server.
+    pub fn original(&self, id: i64) -> Result<Vec<u8>, MailError> {
+        rebuild(&self.load(id, Some(&self.folder()?))?).ok_or(MailError::NotKept)
+    }
+
+    /// The decoded bytes of an attachment, which is the part at `position` in the message.
+    pub fn attachment(&self, message: i64, position: usize) -> Result<Vec<u8>, MailError> {
+        let found = self
+            .db
+            .query_row(
+                "SELECT CASE position WHEN 0 THEN message.headers ELSE part.headers END, file, key
+                 FROM part JOIN attachment ON part_id = part.id JOIN message ON message.id = part.message_id
+                 WHERE part.message_id = ?1 AND position = ?2",
+                params![message, position as i64],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let (headers, file, key) = found.ok_or(MailError::Unknown)?;
+        Ok(content(&headers, &read(&self.folder()?, file, key)?))
+    }
+
+    /// Messages received before `time` whose attachments can be removed, once the server confirms that it still has them.
+    pub fn old_attachments(&self, time: i64) -> Result<Vec<OldAttachments>, MailError> {
+        let mut messages = self.db.prepare(&format!(
+            "SELECT message.id FROM message JOIN account ON account.id = message.account_id
+             WHERE message.received < ?1 AND {REMOVABLE} ORDER BY message.received, message.id"
+        ))?;
+        let ids = messages.query_map([time], |row| row.get(0))?;
+        ids.map(|id| {
+            let message = id?;
+            Ok(OldAttachments {
+                message,
+                places: places(&self.db, message)?,
+            })
+        })
+        .collect()
+    }
+
+    /// Call this only right after the server confirmed that it has the message in one of `old.places`. Nothing is removed if the
+    /// message has moved since, or if this computer now has the only copy. Returns whether anything was removed.
+    pub fn remove_attachments(&mut self, old: &OldAttachments) -> Result<bool, MailError> {
+        let work = self.db.transaction()?;
+        let still: bool = work.query_row(
+            &format!(
+                "SELECT count(*) > 0 FROM message JOIN account ON account.id = message.account_id
+                 WHERE message.id = ?1 AND {REMOVABLE}"
+            ),
+            [old.message],
+            |row| row.get(0),
+        )?;
+        if !still || places(&work, old.message)? != old.places {
+            return Ok(false);
+        }
+        let files: Vec<String> = work
+            .prepare(
+                "SELECT file FROM attachment JOIN part ON part_id = part.id WHERE message_id = ?1 AND file IS NOT NULL",
+            )?
+            .query_map([old.message], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        work.execute(
+            "UPDATE attachment SET file = NULL, key = NULL WHERE part_id IN (SELECT id FROM part WHERE message_id = ?1)",
+            [old.message],
+        )?;
+        work.execute("UPDATE message SET changed = unixepoch() WHERE id = ?1", [old.message])?;
+        work.commit()?;
+        let folder = self.folder()?;
+        // Nothing can read the files any more. If another program holds one, it is a leftover.
+        for file in files {
+            let _ = fs::remove_file(folder.join(file));
+        }
+        Ok(true)
+    }
+
+    /// Deletes the files of messages that are gone, and those of a message that was never finished. Returns how many.
+    pub fn remove_leftovers(&mut self) -> Result<usize, MailError> {
+        let entries = match fs::read_dir(self.folder()?) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            entries => entries?,
+        };
+        let used: HashSet<String> = self
+            .db
+            .prepare("SELECT file FROM attachment WHERE file IS NOT NULL")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut removed = 0;
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Only files with names that Heron makes.
+            let ours = name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            if ours && !used.contains(&name) && fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    fn load(&self, id: i64, files: Option<&Path>) -> Result<Stored, MailError> {
+        let headers = self
+            .db
+            .query_row("SELECT headers FROM message WHERE id = ?1", [id], |row| row.get(0))
+            .optional()?
+            .ok_or(MailError::Unknown)?;
+        let mut parts = self.db.prepare(
+            "SELECT parent, headers, body, after, name, type, content_id, size, file, key
+             FROM part LEFT JOIN attachment ON part_id = part.id WHERE message_id = ?1 ORDER BY position",
+        )?;
+        let mut rows = parts.query([id])?;
+        let mut stored = Stored { headers, parts: vec![] };
+        while let Some(row) = rows.next()? {
+            let name: Option<String> = row.get(4)?;
+            let body = match name {
+                Some(_) => match files {
+                    Some(folder) => Some(read(folder, row.get(8)?, row.get(9)?)?),
+                    None => None,
+                },
+                None => row.get(2)?,
+            };
+            stored.parts.push(Part {
+                parent: row.get::<_, Option<i64>>(0)?.map(|parent| parent as usize),
+                headers: row.get(1)?,
+                body,
+                after: row.get(3)?,
+                attachment: match name {
+                    Some(name) => Some(Attachment {
+                        name,
+                        kind: row.get(5)?,
+                        content_id: row.get(6)?,
+                        size: row.get::<_, i64>(7)? as usize,
+                    }),
+                    None => None,
+                },
+            });
+        }
+        Ok(stored)
+    }
+}
+
+/// The name of the file and its key, for each part that is an attachment.
+type Files = Vec<Option<(String, Secret)>>;
+
+fn write_all(folder: &Path, message: &Stored, files: &mut Files) -> Result<(), MailError> {
+    for part in &message.parts {
+        files.push(None);
+        if let (Some(_), Some(body)) = (&part.attachment, &part.body) {
+            let name: String = Secret::random()?.bytes()[..16]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let key = Secret::random()?;
+            // Listed before it is written, so that one written halfway is removed too.
+            *files.last_mut().unwrap() = Some((name.clone(), key.clone()));
+            write(folder, &name, &key, body)?;
+        }
+    }
+    Ok(())
+}
+
+/// A random nonce, and then the encrypted bytes with their check. The name is part of the check, so files cannot be swapped.
+fn write(folder: &Path, name: &str, key: &Secret, body: &[u8]) -> Result<(), MailError> {
+    let cipher = RandomizedNonceKey::new(&AES_256_GCM, key.bytes()).map_err(|_| KeyError::Damaged)?;
+    let mut bytes = body.to_vec();
+    let nonce = cipher
+        .seal_in_place_append_tag(Aad::from(name.as_bytes()), &mut bytes)
+        .map_err(|_| KeyError::Random)?;
+    fs::create_dir_all(folder)?;
+    let mut file = patiently(|| File::create_new(folder.join(name)))?;
+    file.write_all(nonce.as_ref())?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn read(folder: &Path, name: Option<String>, key: Option<Vec<u8>>) -> Result<Vec<u8>, MailError> {
+    let (Some(name), Some(key)) = (name, key.map(Secret::new)) else {
+        return Err(MailError::NotKept);
+    };
+    let path = folder.join(&name);
+    let mut bytes = match fs::exists(&path)? {
+        true => patiently(|| fs::read(&path))?,
+        false => return Err(MailError::NotKept),
+    };
+    let cipher = RandomizedNonceKey::new(&AES_256_GCM, key.bytes()).map_err(|_| MailError::Damaged)?;
+    let (nonce, sealed) = bytes.split_at_mut_checked(NONCE_LEN).ok_or(MailError::Damaged)?;
+    let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| MailError::Damaged)?;
+    let body = cipher
+        .open_in_place(nonce, Aad::from(name.as_bytes()), sealed)
+        .map_err(|_| MailError::Damaged)?;
+    Ok(body.to_vec())
+}
+
+fn insert(work: &Transaction, message: &Parsed, arrived: Arrived, files: &Files) -> Result<i64, MailError> {
+    let gmail_id = arrived.gmail.map(|(_, conversation)| conversation);
+    let account = Account {
+        db: work,
+        id: arrived.account,
+    };
+    let conversation = match conversation_for(message, gmail_id, &account)? {
+        Placement::New => {
+            work.execute(
+                "INSERT INTO conversation (account_id, gmail_id) VALUES (?1, ?2)",
+                params![arrived.account, gmail_id.map(|id| id as i64)],
+            )?;
+            work.last_insert_rowid()
+        }
+        Placement::Existing(id) => id,
+        Placement::Join { keep, others } => {
+            for other in others {
+                work.execute(
+                    "UPDATE message SET conversation_id = ?1, changed = unixepoch() WHERE conversation_id = ?2",
+                    [keep, other],
+                )?;
+                work.execute("DELETE FROM conversation WHERE id = ?1", [other])?;
+            }
+            keep
+        }
+    };
+    work.execute(
+        "UPDATE conversation SET changed = unixepoch() WHERE id = ?1",
+        [conversation],
+    )?;
+    let size: usize = message.stored.headers.len()
+        + message
+            .stored
+            .parts
+            .iter()
+            .map(|part| part.headers.len() + part.body.as_ref().map_or(0, Vec::len) + part.after.len())
+            .sum::<usize>();
+    work.execute(
+        "INSERT INTO message (account_id, conversation_id, gmail_id, message_id, received, sent, sender_name, sender_address, subject, preview, size, headers)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            arrived.account,
+            conversation,
+            arrived.gmail.map(|(id, _)| id as i64),
+            message.message_id,
+            arrived.received,
+            message.sent,
+            message.sender_name,
+            message.sender_address,
+            message.subject,
+            message.preview,
+            size as i64,
+            message.stored.headers,
+        ],
+    )?;
+    let id = work.last_insert_rowid();
+    for refers_to in &message.references {
+        work.execute("INSERT INTO reference VALUES (?1, ?2)", params![id, refers_to])?;
+    }
+    for (position, (part, file)) in message.stored.parts.iter().zip(files).enumerate() {
+        let body = part.body.as_ref().filter(|_| part.attachment.is_none());
+        work.execute(
+            "INSERT INTO part (message_id, position, parent, headers, body, after) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                position as i64,
+                part.parent.map(|parent| parent as i64),
+                part.headers,
+                body,
+                part.after
+            ],
+        )?;
+        if let Some(about) = &part.attachment {
+            work.execute(
+                "INSERT INTO attachment (part_id, name, type, content_id, size, file, key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    work.last_insert_rowid(),
+                    about.name,
+                    about.kind,
+                    about.content_id,
+                    about.size as i64,
+                    file.as_ref().map(|(name, _)| name),
+                    file.as_ref().map(|(_, key)| key.bytes()),
+                ],
+            )?;
+        }
+    }
+    insert_place(work, id, arrived)?;
+    Ok(id)
+}
+
+fn insert_place(db: &Connection, message: i64, arrived: Arrived) -> rusqlite::Result<()> {
+    let place = arrived.place;
+    db.execute(
+        "INSERT INTO place (account_id, folder_id, server_uid, message_id, received, seen, flagged, answered)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            arrived.account,
+            place.folder,
+            place.server_uid,
+            message,
+            arrived.received,
+            place.seen,
+            place.flagged,
+            place.answered
+        ],
+    )?;
+    Ok(())
+}
+
+fn places(db: &Connection, message: i64) -> rusqlite::Result<Vec<(i64, u32)>> {
+    db.prepare_cached(
+        "SELECT folder_id, server_uid FROM place WHERE message_id = ?1 AND server_uid IS NOT NULL ORDER BY id",
+    )?
+    .query_map([message], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
+}
+
+/// The conversations of one account.
+struct Account<'a> {
+    db: &'a Connection,
+    id: i64,
+}
+
+impl Lookup for Account<'_> {
+    type Error = rusqlite::Error;
+
+    fn by_gmail_id(&self, id: u64) -> rusqlite::Result<Option<i64>> {
+        self.db
+            .prepare_cached("SELECT id FROM conversation WHERE account_id = ?1 AND gmail_id = ?2")?
+            .query_row([self.id, id as i64], |row| row.get(0))
+            .optional()
+    }
+
+    fn by_message_ids(&self, ids: &[&str]) -> rusqlite::Result<Vec<i64>> {
+        let mut find = self.db.prepare_cached(
+            // One of each is enough. All messages that have or name the same id were joined when they arrived.
+            "SELECT * FROM (SELECT conversation_id FROM message WHERE account_id = ?1 AND message_id = ?2 LIMIT 1)
+             UNION SELECT * FROM (SELECT conversation_id FROM reference JOIN message ON message.id = reference.message_id
+             WHERE refers_to = ?2 AND account_id = ?1 LIMIT 1)",
+        )?;
+        let mut found = BTreeSet::new();
+        for id in ids {
+            for conversation in find.query_map(params![self.id, id], |row| row.get(0))? {
+                found.insert(conversation?);
+            }
+        }
+        Ok(found.into_iter().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemoryKeys;
+    use heron_core::parse;
+
+    const DAY: i64 = 24 * 60 * 60;
+    const PDF: &str = "JVBERi1tb25nb29zZQ==";
+
+    /// Account 1 has a server, account 2 is Gmail, and account 3 is "On this computer". Each has one folder with the same id.
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), &MemoryKeys::default()).unwrap();
+        for (id, kind) in [(1, "imap"), (2, "gmail"), (3, "local")] {
+            store
+                .db
+                .execute_batch(&format!(
+                    "INSERT INTO account (id, position, name, address, kind, servers) VALUES ({id}, {id}, 'Studio', 'sam@example.com', '{kind}', '{{}}');
+                     INSERT INTO folder (id, account_id, path, role) VALUES ({id}, {id}, 'INBOX', 'inbox');"
+                ))
+                .unwrap();
+        }
+        (dir, store)
+    }
+
+    fn with_pdf(id: &str, more: &str) -> Vec<u8> {
+        format!("Message-ID: <{id}@x>\r\n{more}Subject: Report\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nSee below\r\n--b\r\nContent-Type: application/pdf; name=\"zanzibar.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{PDF}\r\n--b--\r\n").into_bytes()
+    }
+
+    /// In the only folder of the account, and not on the server.
+    fn arrived(account: i64, received: i64) -> Arrived {
+        let place = Place {
+            folder: account,
+            server_uid: None,
+            seen: false,
+            flagged: false,
+            answered: false,
+        };
+        Arrived {
+            account,
+            received,
+            gmail: (account == 2).then_some((received as u64, u64::MAX)),
+            place,
+        }
+    }
+
+    fn add(store: &mut Store, account: i64, raw: &[u8], received: i64) -> i64 {
+        store.add_message(&parse(raw), arrived(account, received)).unwrap()
+    }
+
+    /// The same, and on the server.
+    fn add_at(store: &mut Store, account: i64, raw: &[u8], received: i64, server_uid: u32) -> i64 {
+        let mut arrived = arrived(account, received);
+        arrived.place.server_uid = Some(server_uid);
+        store.add_message(&parse(raw), arrived).unwrap()
+    }
+
+    fn put(store: &Store, account: i64, message: i64, server_uid: Option<u32>) {
+        let sql = "INSERT INTO place (account_id, folder_id, server_uid, message_id, received, seen, flagged, answered) VALUES (?1, ?1, ?2, ?3, 0, 0, 0, 0)";
+        store.db.execute(sql, params![account, server_uid, message]).unwrap();
+    }
+
+    fn conversation(store: &Store, message: i64) -> i64 {
+        let sql = "SELECT conversation_id FROM message WHERE id = ?1";
+        store.db.query_row(sql, [message], |row| row.get(0)).unwrap()
+    }
+
+    fn files(store: &Store) -> Vec<std::path::PathBuf> {
+        fs::read_dir(store.folder().unwrap()).map_or(vec![], |all| all.map(|entry| entry.unwrap().path()).collect())
+    }
+
+    #[test]
+    fn a_message_comes_back_exactly_and_its_attachment_is_unreadable_on_disk() {
+        let (dir, mut store) = store();
+        let raw = with_pdf("a", "");
+        let id = add(&mut store, 1, &raw, 0);
+        let mut without = parse(&raw).stored;
+        without.parts[2].body = None;
+        assert_eq!(store.message(id).unwrap(), without);
+        assert_eq!(store.original(id).unwrap(), raw);
+        assert_eq!(store.attachment(id, 2).unwrap(), b"%PDF-mongoose");
+        assert!(matches!(store.attachment(id, 1), Err(MailError::Unknown)));
+        let mut all = files(&store);
+        assert_eq!(all.len(), 1);
+        all.extend(["heron.db", "heron.db-wal"].map(|name| dir.path().join(name)));
+        for path in all {
+            let bytes = fs::read(&path).unwrap();
+            for text in ["zanzibar", "%PDF", "mongoose", &PDF[..8], "See below"] {
+                assert!(!path.to_string_lossy().contains(text));
+                assert!(
+                    !bytes.windows(text.len()).any(|window| window == text.as_bytes()),
+                    "{text} is in {path:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_that_is_only_an_attachment_can_be_opened() {
+        let (_dir, mut store) = store();
+        let raw = format!("Content-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n{PDF}");
+        let id = add(&mut store, 1, raw.as_bytes(), 0);
+        assert_eq!(store.attachment(id, 0).unwrap(), b"%PDF-mongoose");
+        assert_eq!(store.original(id).unwrap(), raw.as_bytes());
+    }
+
+    #[test]
+    fn a_damaged_missing_or_swapped_file_is_noticed() {
+        let (_dir, mut store) = store();
+        let first = add(&mut store, 1, &with_pdf("a", ""), 0);
+        let path = files(&store).remove(0);
+        let good = fs::read(&path).unwrap();
+        let mut bad = good.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        for bytes in [&bad[..], &good[..20], &good[..5], &[]] {
+            fs::write(&path, bytes).unwrap();
+            assert!(matches!(store.attachment(first, 2), Err(MailError::Damaged)));
+            assert!(matches!(store.original(first), Err(MailError::Damaged)));
+            assert_eq!(
+                store.message(first).unwrap().parts[1].body.as_deref(),
+                Some(&b"See below"[..])
+            );
+        }
+        let second = add(&mut store, 1, &with_pdf("b", ""), 0);
+        let other = files(&store).into_iter().find(|file| *file != path).unwrap();
+        fs::copy(&other, &path).unwrap();
+        assert!(matches!(store.attachment(first, 2), Err(MailError::Damaged)));
+        assert!(store.attachment(second, 2).is_ok());
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(store.original(first), Err(MailError::NotKept)));
+    }
+
+    #[test]
+    fn conversations_join_and_never_cross_accounts() {
+        let (_dir, mut store) = store();
+        let first = add(&mut store, 1, &with_pdf("a", ""), 1);
+        let second = add(&mut store, 1, &with_pdf("b", ""), 2);
+        let elsewhere = add(&mut store, 3, &with_pdf("a", ""), 3);
+        assert_ne!(conversation(&store, first), conversation(&store, second));
+        let late = add(&mut store, 1, &with_pdf("c", "References: <a@x> <b@x>\r\n"), 4);
+        let kept = conversation(&store, first);
+        assert_eq!([second, late].map(|id| conversation(&store, id)), [kept, kept]);
+        assert_ne!(conversation(&store, elsewhere), kept);
+        // A reply in one account does not pull in what another account's reply refers to.
+        let reply = add(&mut store, 3, &with_pdf("d", "References: <z@x>\r\n"), 4);
+        let other = add(&mut store, 1, &with_pdf("e", "References: <z@x>\r\n"), 4);
+        assert_ne!(conversation(&store, reply), conversation(&store, other));
+        let count: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM conversation", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 4);
+        // Gmail's largest possible id, which is negative in the database.
+        let one = add(&mut store, 2, &with_pdf("a", ""), 5);
+        let two = add(&mut store, 2, &with_pdf("d", ""), 6);
+        assert_eq!(conversation(&store, one), conversation(&store, two));
+        let without_id = Arrived {
+            gmail: None,
+            ..arrived(2, 7)
+        };
+        assert!(matches!(
+            store.add_message(&parse(b""), without_id),
+            Err(MailError::NoGmailId)
+        ));
+    }
+
+    #[test]
+    fn old_attachments_go_only_when_the_server_has_the_message() {
+        let (_dir, mut store) = store();
+        let now = 1000 * DAY;
+        let old = now - 91 * DAY;
+        let raw = with_pdf("a", "");
+        let on_server = add_at(&mut store, 1, &raw, old, 5);
+        let recent = add_at(&mut store, 1, &raw, now - 89 * DAY, 6);
+        // A draft that waits to be uploaded, mail kept on this computer, and a message that is in no folder.
+        let draft = add(&mut store, 1, &raw, old);
+        let local = add_at(&mut store, 3, &raw, old, 7);
+        let nowhere = add(&mut store, 1, &raw, old);
+        store
+            .db
+            .execute("DELETE FROM place WHERE message_id = ?1", [nowhere])
+            .unwrap();
+        // On the server, with a new place that is not sent there yet.
+        let moving = add_at(&mut store, 1, &raw, old, 8);
+        put(&store, 1, moving, None);
+
+        let found = store.old_attachments(now - 90 * DAY).unwrap();
+        let expected = OldAttachments {
+            message: on_server,
+            places: vec![(1, 5)],
+        };
+        assert_eq!(found, std::slice::from_ref(&expected));
+        // Even when asked, the only copy is never removed.
+        for message in [draft, local, nowhere, moving] {
+            let places = places(&store.db, message).unwrap();
+            assert!(!store.remove_attachments(&OldAttachments { message, places }).unwrap());
+        }
+        // The server answered for a place where the message no longer is.
+        store
+            .db
+            .execute("UPDATE place SET server_uid = 9 WHERE message_id = ?1", [on_server])
+            .unwrap();
+        assert!(!store.remove_attachments(&expected).unwrap());
+        assert_eq!(files(&store).len(), 6);
+
+        let confirmed = store.old_attachments(now - 90 * DAY).unwrap().remove(0);
+        assert!(store.remove_attachments(&confirmed).unwrap());
+        assert_eq!(files(&store).len(), 5);
+        assert!(matches!(store.attachment(on_server, 2), Err(MailError::NotKept)));
+        assert!(matches!(store.original(on_server), Err(MailError::NotKept)));
+        let mut rest = parse(&raw).stored;
+        rest.parts[2].body = None;
+        assert_eq!(store.message(on_server).unwrap(), rest);
+        assert_eq!(store.old_attachments(now - 90 * DAY).unwrap(), []);
+        for message in [recent, draft, local, nowhere, moving] {
+            assert_eq!(store.original(message).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn a_message_that_cannot_be_stored_leaves_nothing() {
+        let (_dir, mut store) = store();
+        let message = parse(&with_pdf("a", ""));
+        // The folder of another account.
+        let mut wrong = arrived(1, 1);
+        wrong.place.folder = 2;
+        assert!(matches!(
+            store.add_message(&message, wrong),
+            Err(MailError::Database(_))
+        ));
+        let unknown = Arrived { account: 9, ..wrong };
+        assert!(matches!(store.add_message(&message, unknown), Err(MailError::Unknown)));
+        let count = "SELECT (SELECT count(*) FROM message) + (SELECT count(*) FROM conversation)";
+        let count: i64 = store.db.query_row(count, [], |row| row.get(0)).unwrap();
+        assert_eq!((files(&store).len(), count), (0, 0));
+    }
+
+    #[test]
+    fn a_message_that_arrives_again_is_not_stored_twice() {
+        let (_dir, mut store) = store();
+        store
+            .db
+            .execute("INSERT INTO folder (id, account_id, path) VALUES (4, 2, 'Trash')", [])
+            .unwrap();
+        let raw = with_pdf("a", "");
+        let first = add_at(&mut store, 1, &raw, 1, 5);
+        assert_eq!(add_at(&mut store, 1, &raw, 1, 5), first);
+        // The same bytes under another number are another copy, as the server has two.
+        assert_ne!(add_at(&mut store, 1, &raw, 1, 6), first);
+        let gmail = add_at(&mut store, 2, &raw, 1, 5);
+        let mut trash = arrived(2, 1);
+        trash.place = Place {
+            folder: 4,
+            server_uid: Some(9),
+            seen: true,
+            ..trash.place
+        };
+        for _ in 0..2 {
+            assert_eq!(store.add_message(&parse(&raw), trash).unwrap(), gmail);
+        }
+        assert_eq!(places(&store.db, gmail).unwrap(), [(2, 5), (4, 9)]);
+        assert_eq!(files(&store).len(), 3);
+    }
+
+    #[test]
+    fn a_new_database_leaves_the_attachments_of_the_old_one() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let folder = Store::open(dir.path(), &keys).unwrap().folder().unwrap();
+        let theirs = folder.join("0123456789abcdef0123456789abcdef");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&theirs, "x").unwrap();
+        fs::rename(dir.path().join("heron.db"), dir.path().join("aside.db")).unwrap();
+        assert_eq!(Store::open(dir.path(), &keys).unwrap().remove_leftovers().unwrap(), 0);
+        assert!(theirs.exists());
+    }
+
+    /// Each of these once read every message of the account, which takes seconds with 100,000 of them.
+    #[test]
+    fn nothing_reads_every_message() {
+        let (_dir, store) = store();
+        let old =
+            format!("SELECT message.id FROM message JOIN account ON account.id = message.account_id WHERE {REMOVABLE}");
+        for sql in ["DELETE FROM conversation WHERE id = 1", &old] {
+            let mut plan = store.db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let steps = plan.query_map([], |row| row.get::<_, String>(3)).unwrap();
+            for step in steps.map(Result::unwrap) {
+                let all = step.starts_with("SCAN message") || step.contains("message_by_message_id");
+                assert!(!all, "{step}");
+            }
+        }
+    }
+
+    #[test]
+    fn leftover_files_are_deleted_and_nothing_else() {
+        let (_dir, mut store) = store();
+        assert_eq!(store.remove_leftovers().unwrap(), 0);
+        let gone = add(&mut store, 1, &with_pdf("a", ""), 0);
+        let kept = add(&mut store, 1, &with_pdf("b", ""), 0);
+        store.db.execute("DELETE FROM message WHERE id = ?1", [gone]).unwrap();
+        fs::write(store.folder().unwrap().join("0123456789abcdef0123456789abcdef"), "half").unwrap();
+        fs::write(store.folder().unwrap().join("notes.txt"), "someone else's").unwrap();
+        assert_eq!(store.remove_leftovers().unwrap(), 2);
+        assert_eq!(files(&store).len(), 2);
+        assert!(store.original(kept).is_ok());
+    }
+}

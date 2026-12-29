@@ -7,6 +7,8 @@ CREATE TABLE setting (
   value TEXT NOT NULL,
   changed INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT, WITHOUT ROWID;
+-- Each database has a folder of its own, so a cleanup never deletes the attachments of one that was set aside.
+INSERT INTO setting (key, value) VALUES ('attachment folder', lower(hex(randomblob(16))));
 
 CREATE TABLE account (
   id INTEGER PRIMARY KEY,
@@ -68,7 +70,8 @@ CREATE TABLE message (
   -- No cascade: a conversation that still has messages cannot be deleted.
   FOREIGN KEY (conversation_id, account_id) REFERENCES conversation (id, account_id)
 ) STRICT;
-CREATE INDEX message_in_conversation ON message (conversation_id, received);
+-- With the account, because deleting a conversation looks for both.
+CREATE INDEX message_in_conversation ON message (conversation_id, account_id, received);
 CREATE INDEX message_by_message_id ON message (account_id, message_id);
 
 -- The In-Reply-To and References headers, to find the conversation of a message that arrives later.
@@ -141,8 +144,10 @@ CREATE TABLE attachment (
   type TEXT NOT NULL,
   content_id TEXT,
   size INTEGER NOT NULL,
-  -- The name of the encrypted file. Null when it is no longer kept on this computer.
-  file TEXT UNIQUE
+  -- The name of the encrypted file, and the key that only it uses. Null when it is no longer kept on this computer.
+  file TEXT UNIQUE,
+  key BLOB,
+  CHECK ((file IS NULL) = (key IS NULL))
 ) STRICT;
 
 -- Why each message was sorted or moved.

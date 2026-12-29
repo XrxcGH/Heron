@@ -1,0 +1,15 @@
+[package]
+name = "heron-core"
+version = "0.1.0-alpha.1"
+description = "Heron's rules for messages and conversations"
+authors = ["Heron contributors"]
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+# With the older Chinese, Japanese, and Korean encodings.
+mail-parser = { version = "1.1", features = ["full_encoding"] }
+
+[lints]
+workspace = true
