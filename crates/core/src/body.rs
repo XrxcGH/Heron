@@ -19,8 +19,8 @@ pub fn body(message: &Stored) -> Body {
     } else {
         texts(message, 0)
     };
-    let plain = texts.iter().all(|text| matches!(text, Text::Plain(_)));
-    let texts = texts.into_iter().map(|text| match text {
+    let plain = texts.iter().all(|part| matches!(part.text, Text::Plain(_)));
+    let texts = texts.into_iter().map(|part| match part.text {
         Text::Html(html) => html,
         Text::Plain(text) => text_to_html(&text),
     });
@@ -30,8 +30,14 @@ pub fn body(message: &Stored) -> Body {
     }
 }
 
+struct Part {
+    text: Text,
+    /// Nothing in it would show. It still counts when no other part has text, because this is not always known.
+    empty: bool,
+}
+
 /// The text in one part and in those inside it, in order.
-fn texts(message: &Stored, place: usize) -> Vec<Text> {
+fn texts(message: &Stored, place: usize) -> Vec<Part> {
     let part = &message.parts[place];
     let headers = if place == 0 { &message.headers } else { &part.headers };
     let kind = kind(headers);
@@ -43,35 +49,30 @@ fn texts(message: &Stored, place: usize) -> Vec<Text> {
         // Versions for a watch, or for programs that run scripts in mail. The same text is there without them.
         let other_version = kind == "text/x-amp-html" || kind == "text/watch-html";
         return match &part.body {
-            Some(body) if part.attachment.is_none() && !other_version => match text(headers, body) {
-                Text::Html(html) if shows_nothing(&html) => vec![],
-                text => vec![text],
-            },
+            Some(body) if part.attachment.is_none() && !other_version => {
+                let text = text(headers, body);
+                let empty = match &text {
+                    Text::Html(html) => shows_nothing(html),
+                    Text::Plain(text) => text.trim().is_empty(),
+                };
+                vec![Part { text, empty }]
+            }
             _ => vec![],
         };
     }
-    let mut each = inside
+    let each: Vec<Vec<Part>> = inside.into_iter().map(|at| texts(message, at)).collect();
+    let html = |parts: &[Part]| parts.iter().any(|part| matches!(part.text, Text::Html(_)));
+    let shows = |parts: &[Part]| parts.iter().any(|part| !part.empty);
+    let any = each.iter().any(|parts| shows(parts));
+    let each = each
         .into_iter()
-        .map(|at| texts(message, at))
-        .filter(|texts| !texts.iter().all(is_empty));
+        .filter(|parts| if any { shows(parts) } else { html(parts) });
     if kind != "multipart/alternative" {
-        return each.flatten().filter(|text| !is_empty(text)).collect();
+        return each.flatten().filter(|part| !any || !part.empty).collect();
     }
     // The same text in several ways, with the best one last.
-    let first = each.next().unwrap_or_default();
-    each.fold(first, |best, next| {
-        let html = |texts: &[Text]| texts.iter().any(|text| matches!(text, Text::Html(_)));
-        if html(&best) && !html(&next) {
-            best
-        } else {
-            next
-        }
-    })
-}
-
-fn is_empty(text: &Text) -> bool {
-    let (Text::Html(text) | Text::Plain(text)) = text;
-    text.trim().is_empty()
+    each.reduce(|best, next| if html(&best) && !html(&next) { best } else { next })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -101,6 +102,12 @@ mod tests {
     const HTML: &str = "Content-Type: text/html\r\n\r\n<p>html</p>";
     const PICTURE: &str = "Content-Type: image/png\r\nContent-ID: <a@x>\r\n\r\nx";
 
+    const DOT: &str = "Content-Type: text/html\r\n\r\n<img src=//example.com/a width=1 height=\"1\"><img src=//example.com/b style='width: 1px; height:0'>";
+    const HIDDEN: &str = "Content-Type: text/html\r\n\r\n<div style='display: none'>a<br><b>b</b></div><p hidden>c</p>";
+    const VIDEO: &str =
+        "Content-Type: text/html\r\n\r\n<video><source src=//example.com/a><img src=//example.com/b></video>";
+    const DRAWN: &str = "Content-Type: text/html\r\n\r\n<div class=\"a\"></div>";
+
     #[test]
     fn the_best_version_is_shown_once() {
         let amp = "Content-Type: text/x-amp-html\r\n\r\n<html amp>";
@@ -122,6 +129,13 @@ mod tests {
                 "<p>html</p>",
                 false,
             ),
+            (parts("alternative", &[PLAIN, DOT]), "[plain]", true),
+            (parts("alternative", &[PLAIN, HIDDEN]), "[plain]", true),
+            (parts("alternative", &[PLAIN, VIDEO]), "[plain]", true),
+            // Nothing else has text, so it is shown, in case a style draws something.
+            (DRAWN.to_string(), "<div class=\"a\"></div>", false),
+            (parts("mixed", &[DRAWN, PICTURE]), "<div class=\"a\"></div>", false),
+            (parts("mixed", &[DRAWN, PLAIN]), "[plain]", true),
             // Text around a picture, as phones send it, and a line that a mailing list adds.
             (parts("mixed", &[PLAIN, PICTURE, PLAIN]), "[plain]<hr>[plain]", true),
             (parts("mixed", &[HTML, PLAIN]), "<p>html</p><hr>[plain]", false),

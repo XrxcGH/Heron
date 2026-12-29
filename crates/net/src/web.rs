@@ -10,6 +10,7 @@ use std::{
 };
 use tokio::time::timeout;
 use url::Url;
+use zeroize::Zeroizing;
 
 /// The root certificates of Mozilla and of this computer. Heron does not let Windows check a certificate, because Windows would ask any
 /// address that the certificate names, also in a private network.
@@ -20,8 +21,13 @@ fn roots() -> &'static RootCertStore {
 
 /// Those that can be read, in both forms that the libraries want.
 fn store() -> (Vec<CertificateDer<'static>>, RootCertStore) {
+    usable(with_own(rustls_native_certs::load_native_certs().certs))
+}
+
+/// With those of this computer, which can hold one of a company or a virus scanner.
+fn with_own(computer: Vec<CertificateDer<'static>>) -> impl Iterator<Item = CertificateDer<'static>> {
     let own = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned();
-    usable(own.chain(rustls_native_certs::load_native_certs().certs))
+    own.chain(computer)
 }
 
 /// One that cannot be read must not cost the person the others.
@@ -58,8 +64,16 @@ pub(crate) fn client() -> ClientBuilder {
 }
 
 /// A small text from a public address. An address with `https` never leads to one without.
-pub(crate) async fn text(address: &Url, bytes: usize, time: Duration) -> Option<String> {
-    text_from(address, bytes, time, pictures::public).await
+pub(crate) async fn text(address: &Url, bytes: usize, time: Duration, public: fn(IpAddr) -> bool) -> Option<String> {
+    let limits = Limits { public, bytes, time };
+    pictures::check(address, public).ok()?;
+    let work = async {
+        let client = client_for(address, limits).ok()?;
+        let answer = client.get(address.clone()).send().await.ok()?;
+        answer.status().is_success().then_some(())?;
+        read(answer, bytes).await.map(|text| text.to_string())
+    };
+    timeout(time, work).await.ok()?
 }
 
 /// A client that stays on verified connections if the address starts with one, also after a redirect.
@@ -71,38 +85,30 @@ fn client_for(address: &Url, limits: Limits) -> reqwest::Result<Client> {
     )
 }
 
-async fn text_from(address: &Url, bytes: usize, time: Duration, public: fn(IpAddr) -> bool) -> Option<String> {
-    let limits = Limits { public, bytes, time };
-    pictures::check(address, public).ok()?;
-    let work = async {
-        let client = client_for(address, limits).ok()?;
-        let answer = client.get(address.clone()).send().await.ok()?;
-        answer.status().is_success().then_some(())?;
-        read(answer, bytes).await
-    };
-    timeout(time, work).await.ok()?
-}
-
 /// Sends a form, and gives the status and the text of the answer. It follows no redirect, because the form holds secrets.
-pub(crate) async fn post(address: &Url, form: &str, bytes: usize) -> Option<(u16, String)> {
+///
+/// Copies in this crate are wiped after use. Those that the libraries for the web and for encryption make stay in memory for a while,
+/// because they offer no way to wipe them.
+pub(crate) async fn post(address: &Url, mut form: Zeroizing<String>, bytes: usize) -> Option<(u16, Zeroizing<String>)> {
     let client = client().no_proxy().redirect(Policy::none()).build().ok()?;
     let request = client
         .post(address.clone())
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded");
-    let answer = request.body(form.to_string()).send().await.ok()?;
+    let answer = request.body(std::mem::take(&mut *form)).send().await.ok()?;
     Some((answer.status().as_u16(), read(answer, bytes).await?))
 }
 
-async fn read(mut answer: Response, most: usize) -> Option<String> {
-    let mut bytes = vec![];
+async fn read(mut answer: Response, most: usize) -> Option<Zeroizing<String>> {
+    // All of the space at once, because a list that grows leaves copies behind.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(most));
     while let Some(more) = answer.chunk().await.ok()? {
-        bytes.extend_from_slice(&more);
-        if bytes.len() > most {
+        if bytes.len() + more.len() > most {
             return None;
         }
+        bytes.extend_from_slice(&more);
     }
     // One wrong letter in a name must not cost the rest.
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    Some(Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 #[cfg(test)]
@@ -127,9 +133,9 @@ mod tests {
         });
         let time = Duration::from_secs(5);
         let all: fn(IpAddr) -> bool = |_| true;
-        assert_eq!(text_from(&address, 5, time, all).await.as_deref(), Some("hello"));
-        assert_eq!(text_from(&address, 4, time, all).await, None);
-        assert_eq!(text(&address, 5, time).await, None);
+        assert_eq!(text(&address, 5, time, all).await.as_deref(), Some("hello"));
+        assert_eq!(text(&address, 4, time, all).await, None);
+        assert_eq!(text(&address, 5, time, pictures::public).await, None);
         // The same client is used for every redirect.
         let limits = Limits {
             public: all,
@@ -142,10 +148,26 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_is_given_up() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let start = tokio::time::Instant::now();
+        assert_eq!(text(&address, 5, Duration::from_secs(8), |_| true).await, None);
+        assert_eq!(start.elapsed().as_secs(), 8);
+    }
+
     #[test]
     fn every_root_certificate_works_alone() {
         let (roots, all) = store();
-        assert!(roots.len() >= webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() * 9 / 10);
+        let mozilla = webpki_root_certs::TLS_SERVER_ROOT_CERTS.len();
+        assert!(roots.len() >= mozilla * 9 / 10);
+        // One that only this computer has.
+        let company = CertificateDer::from(vec![0x30, 0]);
+        let with_company: Vec<_> = with_own(vec![company.clone()]).collect();
+        assert!(with_company.len() == mozilla + 1 && with_company.contains(&company));
+        let computer = rustls_native_certs::load_native_certs().certs;
+        assert_eq!(usable(with_own(computer)).0.len(), roots.len());
         assert!(all.len() == roots.len() && client().build().is_ok());
         let one = roots[0].clone();
         let broken = CertificateDer::from(vec![0x30, 3, 1, 1, 0]);

@@ -10,6 +10,8 @@ use html5ever::{
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
+    collections::HashMap,
+    mem,
 };
 
 /// Browsers show about 500 levels.
@@ -18,6 +20,8 @@ const DEEPEST: usize = 500;
 const MOST_REPEATED: usize = 500_000;
 /// How many bytes their attributes may have together.
 const MOST_BYTES: usize = 50_000_000;
+/// How many bytes the library may read again while it writes the text. This takes about a second.
+const MOST_REREAD: usize = 10_000_000_000;
 /// How many bytes are read between two looks at the tree.
 const STEP: usize = 1024;
 
@@ -32,7 +36,11 @@ pub fn too_much(html: &str) -> bool {
         parser.process(StrTendril::from(now));
         let tree = &parser.tokenizer.sink.sink;
         let nodes = tree.nodes.borrow();
-        if nodes.len() > most || tree.bytes.get() > html.len() + MOST_BYTES || tree.deepest() > DEEPEST {
+        if nodes.len() > most
+            || tree.bytes.get() > html.len() + MOST_BYTES
+            || tree.deepest() > DEEPEST
+            || tree.reread.get() > MOST_REREAD
+        {
             return true;
         }
         rest = later;
@@ -50,7 +58,34 @@ struct Tree {
     levels: Cell<usize>,
     /// The bytes of all attributes.
     bytes: Cell<usize>,
+    /// The text that is still growing in each group of children: at its end, and before a table that text is moved out of.
+    texts: RefCell<HashMap<usize, [Size; 2]>>,
+    /// For each text, its length times how many of its characters are written in another way.
+    reread: Cell<usize>,
 }
+
+#[derive(Clone, Copy, Default)]
+struct Size {
+    length: usize,
+    special: usize,
+}
+
+impl Size {
+    fn of(text: &str) -> Size {
+        let special = text.bytes().filter(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | 0xc2));
+        Size {
+            length: text.len(),
+            special: special.count(),
+        }
+    }
+
+    fn cost(self) -> usize {
+        self.length.saturating_mul(self.special)
+    }
+}
+
+const AT_THE_END: usize = 0;
+const BEFORE_A_TABLE: usize = 1;
 
 struct Node {
     name: QualName,
@@ -84,6 +119,44 @@ impl Tree {
         let level = nodes[self.groups.borrow()[group]].level + 1;
         (nodes[node].inside, nodes[node].level) = (Some(group), level);
         self.levels.set(self.levels.get().max(level));
+    }
+
+    /// Text that joins the one before it, if no tag is between them.
+    fn write(&self, parent: usize, place: usize, text: &str) {
+        let nodes = self.nodes.borrow();
+        // This is left out later.
+        if matches!(&*nodes[parent].name.local, "style" | "script" | "title") {
+            return;
+        }
+        let mut texts = self.texts.borrow_mut();
+        let size = &mut texts.entry(nodes[parent].children).or_default()[place];
+        let (before, more) = (size.cost(), Size::of(text));
+        size.length += more.length;
+        size.special += more.special;
+        self.reread.set(self.reread.get().saturating_add(size.cost() - before));
+    }
+
+    /// What comes after this tag is another text.
+    fn split(&self, group: usize, place: usize) {
+        if let Some(texts) = self.texts.borrow_mut().get_mut(&group) {
+            let text = mem::take(&mut texts[place]);
+            if place == AT_THE_END {
+                texts[BEFORE_A_TABLE] = text;
+            }
+        }
+    }
+
+    fn add_child(&self, parent: usize, child: usize, place: usize) {
+        let (group, template) = {
+            let nodes = self.nodes.borrow();
+            (nodes[parent].children, nodes[child].template)
+        };
+        self.split(group, place);
+        self.put(child, group);
+        if let Some(template) = template {
+            let group = self.nodes.borrow()[child].children;
+            self.put(template, group);
+        }
     }
 
     fn deepest(&self) -> usize {
@@ -136,6 +209,8 @@ impl TreeSink for Tree {
     fn create_element(&self, name: QualName, attributes: Vec<Attribute>, flags: ElementFlags) -> usize {
         let bytes: usize = attributes.iter().map(|attribute| attribute.value.len()).sum();
         self.bytes.set(self.bytes.get() + bytes);
+        let costs = attributes.iter().map(|attribute| Size::of(&attribute.value).cost());
+        self.reread.set(costs.fold(self.reread.get(), usize::saturating_add));
         let node = self.add(name);
         let template = flags.template.then(|| self.add(nameless()));
         let mut nodes = self.nodes.borrow_mut();
@@ -153,16 +228,9 @@ impl TreeSink for Tree {
     }
 
     fn append(&self, parent: &usize, child: NodeOrText<usize>) {
-        if let NodeOrText::AppendNode(child) = child {
-            let (group, template) = {
-                let nodes = self.nodes.borrow();
-                (nodes[*parent].children, nodes[child].template)
-            };
-            self.put(child, group);
-            if let Some(template) = template {
-                let group = self.nodes.borrow()[child].children;
-                self.put(template, group);
-            }
+        match child {
+            NodeOrText::AppendNode(child) => self.add_child(*parent, child, AT_THE_END),
+            NodeOrText::AppendText(text) => self.write(*parent, AT_THE_END, &text),
         }
     }
 
@@ -191,7 +259,10 @@ impl TreeSink for Tree {
         let group = self.nodes.borrow()[*sibling].inside;
         if let Some(group) = group {
             let parent = self.groups.borrow()[group];
-            self.append(&parent, child);
+            match child {
+                NodeOrText::AppendNode(child) => self.add_child(parent, child, BEFORE_A_TABLE),
+                NodeOrText::AppendText(text) => self.write(parent, BEFORE_A_TABLE, &text),
+            }
         }
     }
 
