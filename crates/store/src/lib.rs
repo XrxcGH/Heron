@@ -28,6 +28,7 @@ const FILE: &str = "heron.db";
 /// A copy made before an upgrade, and used if the database is gone at the next start.
 const COPY: &str = "heron.db.before-upgrade";
 const LOCK: &str = "heron.lock";
+const ASIDE: &str = "Damaged mail";
 const KEY: &str = "Database key";
 const TRIES: u32 = 10;
 const PAUSE: Duration = Duration::from_millis(100);
@@ -70,6 +71,29 @@ impl Store {
         open(dir, keys, UPGRADES)
     }
 
+    /// Moves a database that cannot be read, and its copy from an upgrade, into a folder of their own, so that the next `open` makes a
+    /// new one. Returns that folder. Nothing is deleted, and the key stays. The database must be closed.
+    pub fn set_aside(dir: &Path) -> Result<PathBuf, OpenError> {
+        let _lock = lock(dir)?;
+        let names = [
+            // The copy first. Without its database, the next start would bring it back.
+            COPY.to_string(),
+            format!("{COPY}.part"),
+            format!("{FILE}-wal"),
+            format!("{FILE}-shm"),
+            FILE.to_string(),
+        ];
+        let aside = new_folder(dir)?;
+        for name in names {
+            let from = dir.join(&name);
+            // A name that cannot be read is an error, and not a reason to leave the file.
+            if from.try_exists()? {
+                patiently(|| fs::rename(&from, aside.join(&name)))?;
+            }
+        }
+        Ok(aside)
+    }
+
     pub fn setting(&self, key: &str) -> rusqlite::Result<Option<String>> {
         self.db
             .query_row("SELECT value FROM setting WHERE key = ?1", [key], |row| row.get(0))
@@ -88,11 +112,7 @@ impl Store {
 fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, OpenError> {
     fs::create_dir_all(dir)?;
     // First, because two copies that start together could each make a key, and mail stored with one of them would be lost.
-    let lock = File::create(dir.join(LOCK))?;
-    lock.try_lock().map_err(|error| match error {
-        TryLockError::WouldBlock => OpenError::InUse,
-        TryLockError::Error(error) => error.into(),
-    })?;
+    let lock = lock(dir)?;
     let file = dir.join(FILE);
     let mut exists = has_content(&file)?;
     if !exists && has_content(&dir.join(COPY))? {
@@ -139,6 +159,36 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
         files: dir.join(files::FOLDER),
         _lock: lock,
     })
+}
+
+fn lock(dir: &Path) -> Result<File, OpenError> {
+    let lock = File::create(dir.join(LOCK))?;
+    lock.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => OpenError::InUse,
+        TryLockError::Error(error) => error.into(),
+    })?;
+    Ok(lock)
+}
+
+/// The first free one of `Damaged mail 1`, `Damaged mail 2`, and so on.
+fn new_folder(dir: &Path) -> io::Result<PathBuf> {
+    for number in 1.. {
+        let folder = dir.join(format!("{ASIDE} {number}"));
+        match fs::create_dir(&folder) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            made => return made.map(|()| folder),
+        }
+    }
+    unreachable!("there are more numbers than folders")
+}
+
+/// Whether an error means that the database is damaged, and not that it is busy, full, or used wrongly. Damage after the first page
+/// shows only when something reads it.
+pub fn is_damage(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    )
 }
 
 /// False for an empty file too, which is what remains when Heron stops just after it makes one.
@@ -529,6 +579,62 @@ mod tests {
                     .as_deref(),
                 Some("dark")
             );
+        }
+    }
+
+    #[test]
+    fn a_damaged_database_is_set_aside_and_nothing_is_deleted() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let at = |name: &str| dir.path().join(name);
+        for number in 1..=2 {
+            let store = Store::open(dir.path(), &keys).unwrap();
+            assert_eq!(store.setting("mode").unwrap(), None, "a new one is empty");
+            store.set_setting("mode", "dark").unwrap();
+            assert!(matches!(Store::set_aside(dir.path()), Err(OpenError::InUse)));
+            assert!(!at(&format!("{ASIDE} {number}")).exists());
+            drop(store);
+            let key = keys.get(KEY).unwrap();
+            let mut damaged = fs::read(at(FILE)).unwrap();
+            damaged[100] ^= 1;
+            fs::write(at(FILE), &damaged).unwrap();
+            for more in [COPY, "heron.db.before-upgrade.part", "heron.db-wal", "heron.db-shm"] {
+                fs::write(at(more), more).unwrap();
+            }
+            assert!(matches!(Store::open(dir.path(), &keys), Err(OpenError::Unreadable)));
+
+            let aside = Store::set_aside(dir.path()).unwrap();
+            assert_eq!(aside, at(&format!("{ASIDE} {number}")));
+            assert!(fs::read(aside.join(FILE)).unwrap() == damaged);
+            for more in [COPY, "heron.db.before-upgrade.part"] {
+                assert_eq!(fs::read_to_string(aside.join(more)).unwrap(), more);
+            }
+            let left = fs::read_dir(dir.path()).unwrap().map(|one| one.unwrap().file_name());
+            let left: Vec<_> = left
+                .filter(|name| name.to_string_lossy().starts_with("heron.db"))
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+            assert!(keys.get(KEY).unwrap() == key);
+        }
+    }
+
+    #[test]
+    fn damage_after_the_first_page_is_told_apart() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let store = Store::open(dir.path(), &keys).unwrap();
+        store.set_setting("long", &"x".repeat(100_000)).unwrap();
+        let wrong = store.db.execute_batch("SELECT nothing FROM nowhere").unwrap_err();
+        assert!(!is_damage(&wrong));
+        drop(store);
+        let mut bytes = fs::read(dir.path().join(FILE)).unwrap();
+        // One byte in the middle of every page but the first.
+        for place in (4096 + 2000..bytes.len()).step_by(4096) {
+            bytes[place] ^= 1;
+        }
+        fs::write(dir.path().join(FILE), bytes).unwrap();
+        match Store::open(dir.path(), &keys) {
+            Ok(store) => assert!(is_damage(&store.setting("long").unwrap_err())),
+            Err(OpenError::Database(error)) => assert!(is_damage(&error)),
+            Err(error) => panic!("{error}"),
         }
     }
 

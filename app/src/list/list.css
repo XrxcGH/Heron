@@ -16,7 +16,7 @@
   position: absolute;
   inset: 0 0 auto;
   display: grid;
-  grid-template: auto auto auto / minmax(0, max-content) auto minmax(max-content, 1fr);
+  grid-template: auto auto auto / minmax(0, 1fr);
   align-content: center;
   align-items: center;
   column-gap: var(--space-2);
@@ -34,6 +34,20 @@
 .row[aria-selected='true'] {
   background: var(--accent-soft);
 }
+.row-top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+/* The sender gives way first, down to a width that still tells who it is. After that, the account's name does. */
+.row-top > .row-from {
+  flex: 0 1000 auto;
+  min-width: calc(64px * var(--text-scale));
+}
+.row-count {
+  flex: none;
+}
 .row.unread .row-from,
 .row.unread .row-subject {
   color: var(--text);
@@ -46,22 +60,25 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-/* Placed by hand, because a single message has no count before it. */
 .row-marks {
   display: flex;
-  grid-column: 3;
+  flex: 1 1 auto;
   justify-content: flex-end;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
   color: var(--muted);
 }
+/* Only the account's name can become shorter. */
+.row-marks > * {
+  flex: none;
+}
 .row-marks .icon {
   width: calc(14px * var(--text-scale));
   height: calc(14px * var(--text-scale));
 }
-.row-account {
-  flex: none;
+.row-marks > .row-account {
+  flex: 0 1 auto;
   max-width: calc(96px * var(--text-scale));
   color: var(--text-2);
   font-size: var(--t-hint);
@@ -84,12 +101,6 @@
   content: '';
   vertical-align: calc(1px * var(--text-scale));
 }
-.row-subject,
-.row-snippet {
-  grid-column: 1 / -1;
-  /* A long line must not widen the columns above it. */
-  contain: inline-size;
-}
 .row-snippet {
   color: var(--muted);
 }
@@ -100,6 +111,9 @@
 /* A long subject gives way. The list is this wide only where all of it has room. */
 .wide .row {
   grid-template: auto / calc(180px * var(--text-scale)) calc(24px * var(--text-scale)) minmax(0, max-content) minmax(calc(96px * var(--text-scale)), 1fr) max-content;
+}
+.wide .row-top {
+  display: contents;
 }
 .wide .row-from {
   grid-column: 1;
@@ -113,7 +127,6 @@
   grid-row: 1;
 }
 .wide .row-subject {
-  contain: none;
   grid-column: 3;
 }
 .wide .row-snippet {
