@@ -16,7 +16,7 @@ use hickory_resolver::{
 };
 use std::{future::Future, net::IpAddr, pin::pin, time::Duration};
 use tokio::{
-    select,
+    join, select,
     time::{timeout, timeout_at, Instant},
 };
 use url::{Host, Url};
@@ -131,7 +131,7 @@ pub struct Found {
     pub imap: Option<Server>,
     pub smtp: Option<Server>,
     pub sign_in: SignIn,
-    /// The first place that had something. A later one can have added the other server.
+    /// The first place that had something that counts. A later one can have added the other server.
     pub source: Source,
     /// Someone in between could have changed at least one of the servers, so the person has to confirm the servers.
     pub confirm: bool,
@@ -214,8 +214,12 @@ struct Search<'a, L> {
 }
 
 impl<L: Lookup> Search<'_, L> {
-    /// Fills in what is missing. Like the steps below, it says whether both servers are there now.
+    /// Fills in what is missing. Both servers of one place are better than a half that the person has to confirm, and take its place.
+    /// Like the steps below, it says whether both servers are there now.
     fn add(&mut self, more: Pair, source: Source, confirm: bool) -> bool {
+        if self.replaceable() && more.complete() {
+            (self.pair, self.source, self.confirm) = Default::default();
+        }
         let Pair { imap, smtp } = &self.pair;
         if (imap.is_none() && more.imap.is_some()) || (smtp.is_none() && more.smtp.is_some()) {
             let Pair { imap, smtp } = std::mem::take(&mut self.pair);
@@ -229,7 +233,12 @@ impl<L: Lookup> Search<'_, L> {
         self.pair.complete()
     }
 
-    /// Looks for both servers at once, and does not wait for one that is there already.
+    /// Whether there is only a half that the person has to confirm.
+    fn replaceable(&self) -> bool {
+        self.confirm && !self.pair.complete()
+    }
+
+    /// Looks for both servers at once, and does not wait for one that is there already, unless both together could take its place.
     async fn add_both(
         &mut self,
         imap: impl Future<Output = Option<Server>>,
@@ -237,6 +246,14 @@ impl<L: Lookup> Search<'_, L> {
         source: Source,
         confirm: bool,
     ) -> bool {
+        if self.replaceable() {
+            let (imap, smtp) = join!(imap, smtp);
+            let pair = Pair {
+                imap: imap.map(Half::password),
+                smtp: smtp.map(Half::password),
+            };
+            return self.add(pair, source, confirm);
+        }
         let (mut imap, mut smtp) = (pin!(imap), pin!(smtp));
         select! {
             biased;
@@ -354,7 +371,7 @@ impl<L: Lookup> Search<'_, L> {
         false
     }
 
-    /// The usual names for what is still missing, if a server with a valid certificate for that name is there.
+    /// The usual names for what is still missing or could be replaced, if a server with a valid certificate for that name is there.
     async fn guessed(&mut self) -> bool {
         let (lookup, domain) = (self.lookup, self.person);
         let one = |name: &'static str, (port, security): (u16, Security), kind| async move {
@@ -378,13 +395,13 @@ impl<L: Lookup> Search<'_, L> {
             .await
         };
         let imap = first(
-            self.pair.imap.is_none(),
+            self.pair.imap.is_none() || self.replaceable(),
             ["imap", "mail"],
             [(993, Security::Tls), (143, Security::StartTls)],
             Kind::Imap,
         );
         let smtp = first(
-            self.pair.smtp.is_none(),
+            self.pair.smtp.is_none() || self.replaceable(),
             ["smtp", "mail"],
             [(465, Security::Tls), (587, Security::StartTls)],
             Kind::Smtp,
@@ -938,6 +955,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_whole_pair_is_better_than_a_half_to_confirm() {
+        let imap = |host: &str| half("incomingServer", "imap", host, "password-cleartext");
+        let smtp = |host: &str| half("outgoingServer", "smtp", host, "password-cleartext");
+        let (a, b) = ("a.example.net", "b.example.net");
+        let whole = ["imap.example.com", "smtp.example.com"];
+        let own = ["imap.example.org", "smtp.example.org"];
+        let guesses = || own.into_iter().zip([993, 465]).collect();
+        let provider = "https://autoconfig.thunderbird.net/v1.1/provider.example";
+        for (pages, listed, servers, expected, source, confirm) in [
+            // Nothing is left of the half, so its place no longer counts.
+            (
+                vec![(OPEN, imap(a)), (DATABASE, page("example.com"))],
+                services([]),
+                vec![],
+                whole,
+                Source::Database,
+                false,
+            ),
+            (
+                vec![(OPEN, smtp(b)), (provider, page("example.com"))],
+                services([]),
+                vec![],
+                whole,
+                Source::Dns,
+                true,
+            ),
+            (
+                vec![(provider, page("example.com"))],
+                services(["_imaps"]),
+                vec![],
+                whole,
+                Source::Dns,
+                true,
+            ),
+            // The two answers of DNS are one pair, whichever comes first.
+            (
+                vec![(OPEN, smtp(b))],
+                services(["_imaps", "_submissions"]),
+                vec![],
+                [a, a],
+                Source::Dns,
+                true,
+            ),
+            (
+                vec![(OPEN, imap(b))],
+                services(["_imaps", "_submissions"]),
+                vec![],
+                [a, a],
+                Source::Dns,
+                true,
+            ),
+            (
+                vec![(OPEN, imap(a))],
+                services([]),
+                guesses(),
+                own,
+                Source::Guessed,
+                false,
+            ),
+            (
+                vec![],
+                services(["_submissions"]),
+                guesses(),
+                own,
+                Source::Guessed,
+                false,
+            ),
+            // Without a whole pair, halves are joined.
+            (
+                vec![(OPEN, smtp(b))],
+                services(["_imaps"]),
+                vec![],
+                [a, b],
+                Source::Published,
+                true,
+            ),
+            (
+                vec![(OPEN, imap(a))],
+                services([]),
+                vec![("smtp.example.org", 465)],
+                [a, "smtp.example.org"],
+                Source::Published,
+                true,
+            ),
+            (
+                vec![(OPEN, imap(a))],
+                services([]),
+                vec![("imap.example.org", 993)],
+                [a, ""],
+                Source::Published,
+                true,
+            ),
+        ] {
+            let made = Made {
+                pages: pages.iter().map(|(at, page)| (at.to_string(), page.clone())).collect(),
+                places: listed.clone(),
+                mail_hosts: HashMap::from([("example.org.".to_string(), vec!["mx1.provider.example.".to_string()])]),
+                servers: servers.iter().map(|(host, port)| (host.to_string(), *port)).collect(),
+                ..Made::default()
+            };
+            let found = find("ana@example.org", &made).await.remove(0);
+            assert_eq!(
+                (both(&found), found.source, found.confirm),
+                (expected, source, confirm),
+                "{pages:?} {listed:?} {servers:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_own_page_of_a_mail_provider_has_to_be_confirmed() {
+        for address in [
+            "https://autoconfig.provider.example/mail/config-v1.1.xml",
+            "https://provider.example/.well-known/autoconfig/mail/config-v1.1.xml",
+        ] {
+            let made = Made {
+                pages: HashMap::from([(address.to_string(), page("provider.example"))]),
+                mail_hosts: HashMap::from([("example.org.".to_string(), vec!["mx1.provider.example.".to_string()])]),
+                ..Made::default()
+            };
+            assert_eq!(
+                search("ana@example.org", &made).await,
+                Some(("imap.provider.example".into(), Source::Dns, true)),
+                "{address}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn one_server_without_passwords_is_enough_to_say_so() {
         let mut made = Made::default();
         for (address, side, kind, way) in [
@@ -999,6 +1145,17 @@ mod tests {
         let (time, found) = slow_search(slow, made).await;
         assert!(time <= most, "{time:?}");
         assert_eq!(both(&found[0]), ["a.example.net", ""]);
+        // Also with a half that a whole pair could replace.
+        let imap = half("incomingServer", "imap", "a.example.net", "password-cleartext");
+        let made = Made {
+            pages: HashMap::from([(OPEN.to_string(), imap)]),
+            servers: vec![("smtp.example.org".into(), 465)],
+            ..Made::default()
+        };
+        let slow = &["https://", "_tcp", "imap.", "mail."];
+        let (time, found) = slow_search(slow, made).await;
+        assert!(time <= most, "{time:?}");
+        assert_eq!(both(&found[0]), ["a.example.net", "smtp.example.org"]);
         // The usual names still get their turn.
         let made = Made {
             servers: vec![("mail.example.org".into(), 143), ("smtp.example.org".into(), 465)],

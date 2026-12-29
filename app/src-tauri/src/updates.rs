@@ -193,6 +193,11 @@ impl Updates {
         if self.looks.load(Ordering::Relaxed) != looks {
             return self.looked.load(Ordering::Relaxed);
         }
+        self.check_now(app, source).await
+    }
+
+    /// The same, for a caller whose turn it is.
+    async fn check_now<R: Runtime>(&self, app: &AppHandle<R>, source: &Source) -> bool {
         // One that was found stays until there is an answer.
         let had = self.found.lock().unwrap().is_some() || self.ready.lock().unwrap().is_some();
         if !had {
@@ -370,9 +375,17 @@ impl Updates {
 
     /// Looks for a newer version by itself, if the person wants that and it is time.
     async fn look_again<R: Runtime>(&self, app: &AppHandle<R>, source: &Source) {
-        let due = is_due(*self.last.lock().unwrap(), SystemTime::now());
-        if due && *self.choice.lock().unwrap() != Choice::Never {
-            self.check(app, source).await;
+        let wanted = || {
+            let due = is_due(*self.last.lock().unwrap(), SystemTime::now());
+            due && *self.choice.lock().unwrap() != Choice::Never
+        };
+        if !wanted() {
+            return;
+        }
+        let _turn = self.turn.lock().await;
+        // The choice can be another one after the wait, and a look can have ended in the meantime.
+        if wanted() {
+            self.check_now(app, source).await;
         }
     }
 
@@ -1071,6 +1084,30 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn the_cleanup_does_not_follow_a_junction() {
+        let port = Server::new().port;
+        let temp = Folder(env::temp_dir().join(format!("heron-test-{}-{port}", std::process::id())));
+        let (link, file) = ("Heron-1.3.0-updater-a1B2c3", "Heron-1.3.0-installer.exe");
+        fs::create_dir_all(temp.0.join("elsewhere")).unwrap();
+        fs::write(temp.0.join("elsewhere").join(file), "x").unwrap();
+        // Names without a path, so nothing in them needs quotes.
+        let made = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J", link, "elsewhere"])
+            .current_dir(&temp.0)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let link = temp.0.join(link);
+        assert!(fs::read_link(&link).is_ok() && link.join(file).exists());
+        delete_old_installers(&temp.0, "Heron");
+        assert!(temp.0.join("elsewhere").join(file).exists());
+        assert!(fs::read_link(&link).is_ok());
+        // Only the junction itself, before the folder goes.
+        fs::remove_dir(&link).unwrap();
+    }
+
     /// Whether Heron can read a public key. A signature by another key must fail because of the key, and not before.
     fn can_read(key: &str) -> bool {
         let (server, keys, app) = (Server::new(), KeyPair::generate_unencrypted_keypair().unwrap(), app());
@@ -1106,6 +1143,36 @@ mod tests {
         for _ in 0..2 {
             block_on(updates.look_again(app.handle(), &source));
             assert_eq!(asked(), 1);
+        }
+    }
+
+    #[test]
+    fn a_check_that_waits_follows_the_choice() {
+        let (server, keys, app) = (Server::new(), KeyPair::generate_unencrypted_keypair().unwrap(), app());
+        let source = source(&server, &keys);
+        server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/a.exe"));
+        for (choice, by_itself) in [(Choice::Never, 0), (Choice::Ask, 1), (Choice::Auto, 1)] {
+            for (person, expected) in [(false, by_itself), (true, 1)] {
+                let updates = with(Choice::Auto);
+                server.asked.lock().unwrap().clear();
+                block_on(async {
+                    // Stands for a download that runs.
+                    let turn = updates.turn.lock().await;
+                    let check = async {
+                        if person {
+                            assert!(updates.check(app.handle(), &source).await);
+                        } else {
+                            updates.look_again(app.handle(), &source).await;
+                        }
+                    };
+                    // The check is polled first, so it waits already when the choice changes.
+                    tokio::join!(biased; check, async {
+                        updates.set_choice(choice);
+                        drop(turn);
+                    });
+                });
+                assert_eq!(server.count("/latest.json"), expected, "{choice:?} {person}");
+            }
         }
     }
 
