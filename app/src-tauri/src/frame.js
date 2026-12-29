@@ -1,11 +1,19 @@
 const page = document.documentElement;
 const tell = (message) => parent.postMessage(message, '*');
+const box = document.querySelector('heron-box');
 // The whole page, with the space around the message and a scroll bar below it.
-const measure = () => tell({ height: Math.ceil(page.getBoundingClientRect().height) + innerHeight - page.clientHeight });
+const measure = () => {
+  // Text can flow out of a part with a height of its own, and the box would cut it off.
+  box.style.minHeight = '';
+  const more = box.scrollHeight - box.clientHeight;
+  if (more > 0) box.style.minHeight = `${box.offsetHeight + more}px`;
+  tell({ height: Math.ceil(page.getBoundingClientRect().height) + innerHeight - page.clientHeight });
+};
 new ResizeObserver(measure).observe(page);
 addEventListener('resize', measure);
 // The browser does not observe a frame that is out of view, and a message can start with no height at all.
 document.addEventListener('load', measure, true);
+document.addEventListener('toggle', measure, true);
 measure();
 // The app does not hear the keys that are pressed here. It needs only these two.
 addEventListener('keydown', (event) => {

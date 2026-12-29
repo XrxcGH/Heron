@@ -31,21 +31,23 @@ function watchLook(changed: () => void): () => void {
 export function MessageFrame({ frames, raw, title, askPictures, onSize }: Props) {
   const look = useSyncExternalStore(watchLook, readLook);
   const [allowed, setAllowed] = useState(false);
-  const [shown, setShown] = useState<Shown | 'failed' | null>(null);
+  const [shown, setShown] = useState<(Shown & { look: string }) | 'failed' | null>(null);
   const [height, setHeight] = useState(0);
   const [link, setLink] = useState<string | null>(null);
   const frame = useRef<HTMLIFrameElement>(null);
   const pictures = allowed || !askPictures;
+  // A message with its own colors stays as it is when the app changes, with its open quotes and its focus.
+  const used = shown && shown !== 'failed' && !shown.plain ? shown.look : look;
 
   useEffect(() => {
     let current = true;
     let id: number | null = null;
-    frames.show(raw, JSON.parse(look) as Look, pictures).then(
+    frames.show(raw, JSON.parse(used) as Look, pictures).then(
       (next) => {
         if (!current) return frames.hide(next.id);
         id = next.id;
         setLink(null);
-        setShown(next);
+        setShown({ ...next, look: used });
       },
       () => current && setShown('failed'),
     );
@@ -53,7 +55,7 @@ export function MessageFrame({ frames, raw, title, askPictures, onSize }: Props)
       current = false;
       if (id !== null) frames.hide(id);
     };
-  }, [frames, raw, look, pictures]);
+  }, [frames, raw, used, pictures]);
 
   const links = shown && shown !== 'failed' ? shown.links : null;
   useEffect(() => {

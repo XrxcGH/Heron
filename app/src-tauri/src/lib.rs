@@ -1,7 +1,10 @@
 mod frame;
 
 use frame::Frames;
-use tauri::{webview::NewWindowResponse, Emitter, Manager, WebviewWindowBuilder};
+use tauri::{
+    webview::{NewWindowResponse, PageLoadEvent},
+    Emitter, Manager, WebviewWindowBuilder,
+};
 
 /// Tauri's own settings for WebView2, which these replace, and two more: no address outside the app can be reached, also not for calls. Pictures come
 /// through Heron. The content policy alone is not enough, because WebView2 can open a connection for a tag that the policy blocks.
@@ -40,9 +43,15 @@ pub fn run() {
                         || (url.scheme() == "tauri" && host == "localhost")
                         || (tauri::is_dev() && host == "localhost")
                 })
+                // After F5, for example.
+                .on_page_load(|window, load| {
+                    if load.event() == PageLoadEvent::Started {
+                        window.state::<Frames>().clear();
+                    }
+                })
                 // Every link in a message asks for a new window. None ever opens in Heron.
                 .on_new_window(move |url, _| {
-                    if let Some(question) = handle.state::<Frames>().follow(&url) {
+                    if let Some(question) = handle.state::<Frames>().click(&url) {
                         let _ = handle.emit_to("main", "link", question);
                     }
                     NewWindowResponse::Deny

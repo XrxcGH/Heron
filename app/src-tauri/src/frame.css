@@ -8,10 +8,12 @@ html {
 }
 body {
   margin: 0 !important;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
-img {
+/* Not in a table, where the picture gives its column the width. */
+:where(img:not(td img, th img)) {
   max-width: 100%;
+  height: auto;
 }
 a {
   color: var(--accent);
@@ -28,6 +30,11 @@ blockquote[type='cite'] {
 }
 .heron-text {
   white-space: pre-wrap;
+}
+/* Each line reads from its own side. */
+.heron-text,
+.heron-text blockquote {
+  unicode-bidi: plaintext;
 }
 .heron-quoted > summary {
   width: fit-content;
