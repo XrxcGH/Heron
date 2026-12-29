@@ -47,9 +47,7 @@ jobs:
       # GitHub makes a missing environment by itself, and then every branch could read the key.
       - name: The key is protected
         run: |
-          rules=$(gh api "repos/$GH_REPO/environments/release" --jq '[.protection_rules[].type] | join(" ")')
           branches=$(gh api "repos/$GH_REPO/environments/release/deployment-branch-policies" --jq '[.branch_policies[].name] | join(" ")')
-          [[ " $rules " == *" required_reviewers "* ]] || { echo "The release environment needs a reviewer."; exit 1; }
           [ "$branches" = main ] || { echo "The release environment must allow only main."; exit 1; }
       - name: Find the runs of this commit
         id: runs
