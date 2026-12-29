@@ -1,0 +1,420 @@
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: var(--bar-h);
+  padding: 0 var(--space-3);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-2);
+  container: topbar / inline-size;
+}
+/* Both sides are equally wide, so the search box is in the middle of the window. */
+.menus,
+.topbar-end {
+  display: flex;
+  flex: 1 1 0;
+  min-width: max-content;
+}
+.topbar-end {
+  gap: var(--space-1);
+  justify-content: flex-end;
+}
+
+.menu {
+  position: relative;
+}
+.menu-list {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 4px);
+  left: 0;
+  width: max-content;
+  min-width: 230px;
+  max-width: calc(100vw - 2 * var(--space-1));
+  padding: var(--space-1);
+  overflow-y: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+.menu-list.end {
+  right: 0;
+  left: auto;
+}
+.menu-list button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: var(--control-h-sm);
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--t-body);
+  text-align: left;
+  cursor: pointer;
+}
+.menu-list button:hover:not([aria-disabled='true']),
+.menu-list button:focus-visible {
+  background: var(--panel-hover);
+}
+.menu-list button:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.menu-list button[aria-disabled='true'] {
+  color: var(--muted);
+  cursor: default;
+}
+.menu-check {
+  flex: none;
+  width: 18px;
+  color: var(--accent);
+  text-align: center;
+}
+.menu-hint {
+  margin-left: auto;
+  padding-left: var(--space-5);
+  color: var(--muted);
+  font-size: var(--t-hint);
+  text-align: right;
+}
+.menu-line {
+  height: 1px;
+  margin: var(--space-1);
+  background: var(--border);
+}
+
+.search {
+  position: relative;
+  /* What is left between two sides as wide as the menus. */
+  flex: 0 1 min(520px, 100% - 2 * (270px * var(--text-scale) + var(--space-3)));
+  min-width: 0;
+}
+/* Without room for that, the search box takes all the space there is. */
+@container topbar (max-width: 54em) {
+  .menus,
+  .topbar-end {
+    flex: none;
+  }
+  .search {
+    flex: 1;
+  }
+}
+.search > .icon {
+  position: absolute;
+  top: 50%;
+  left: 10px;
+  transform: translateY(-50%);
+  color: var(--muted);
+  pointer-events: none;
+}
+.search input {
+  width: 100%;
+  height: var(--control-h);
+  padding: 0 var(--space-3) 0 calc(var(--icon) + var(--space-5));
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  font-size: var(--t-body);
+}
+.search input::placeholder,
+.settings-find::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+.search-results {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 4px);
+  left: 0;
+  /* Wide enough to read when the box itself is not. */
+  width: max(100%, min(calc(320px * var(--text-scale)), 100vw - 2 * var(--space-1)));
+  padding: var(--space-1);
+  overflow-y: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+.search-result {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: var(--row-h);
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-xs);
+  font-size: var(--t-body);
+  cursor: pointer;
+}
+.search-result[aria-selected='true'] {
+  background: var(--panel-hover);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.search-group {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: var(--t-hint);
+}
+.search-results p {
+  margin: var(--space-2) var(--space-3);
+  color: var(--muted);
+  font-size: var(--t-hint);
+}
+
+.panes {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  /* The keyboard and screen readers follow the panes as they are placed, not their order in the page. */
+  reading-flow: grid-columns;
+}
+.pane-list {
+  container: list / inline-size;
+}
+.pane-reading {
+  container: reading / inline-size;
+}
+@container reading (max-width: 20em) {
+  .back-where {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+/* When the tabs do not all fit, the others keep their icon and count, and then only their icon. Widths follow the text size. */
+@container list (max-width: 32.5em) {
+  .tabs [aria-selected='false'] .tab-name {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+@container list (max-width: 20em) {
+  /* The account's letter and edge still show which one it is. */
+  .row-account,
+  .tabs [aria-selected='false'] .count {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+.column {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--panel);
+}
+.pane-nav {
+  background: var(--bg-2);
+}
+.pane-reading {
+  background: var(--bg);
+}
+.pane.drop-target {
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
+}
+.pane-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: calc(var(--row-h) + var(--space-2));
+  padding: 0 var(--space-2);
+  border-bottom: 1px solid var(--border);
+}
+.grip {
+  display: flex;
+  padding: var(--space-1) var(--space-half);
+  border-radius: var(--radius-xs);
+  color: var(--muted);
+  cursor: grab;
+}
+.grip:hover {
+  background: var(--panel-hover);
+  color: var(--text);
+}
+.pane-title {
+  flex: 1;
+  font-size: var(--t-base);
+  font-weight: 700;
+}
+.pane-empty {
+  display: grid;
+  flex: 1;
+  place-content: center;
+  justify-items: center;
+  gap: var(--space-3);
+  padding: var(--space-5);
+  color: var(--muted);
+  text-align: center;
+}
+
+.splitter {
+  position: relative;
+  z-index: 5;
+  flex: none;
+  background: var(--border);
+  touch-action: none;
+}
+.splitter.vertical {
+  width: 1px;
+  cursor: col-resize;
+}
+.splitter.horizontal {
+  height: 1px;
+  cursor: row-resize;
+}
+/* A wider area to grab than the line that shows. */
+.splitter::after {
+  position: absolute;
+  content: '';
+}
+.splitter.vertical::after {
+  inset: 0 -5px;
+}
+.splitter.horizontal::after {
+  inset: -5px 0;
+}
+.splitter:hover::after,
+.splitter:active::after,
+.splitter:focus-visible::after {
+  background: var(--accent);
+  opacity: 0.55;
+}
+
+.tabs {
+  position: relative;
+  display: flex;
+  gap: var(--space-half);
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.tabs button {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  min-height: var(--row-h);
+  padding: 0 var(--space-1);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--t-body);
+  font-weight: 600;
+  cursor: pointer;
+}
+.tabs .icon {
+  color: var(--tab);
+}
+.tabs button:hover {
+  background: var(--panel-hover);
+}
+.tabs button[aria-selected='true'] {
+  background: color-mix(in srgb, var(--tab) 12%, var(--panel));
+  box-shadow: inset 0 -3px 0 var(--tab);
+  color: var(--text);
+}
+.tabs button:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.tabs .count {
+  color: var(--muted);
+  font-size: var(--t-hint);
+  font-variant-numeric: tabular-nums;
+}
+
+.statusbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-height: var(--status-h);
+  padding: 0 var(--space-3);
+  border-top: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--muted);
+  font-size: var(--t-hint);
+}
+.statusbar span:last-child {
+  flex: none;
+  margin-left: auto;
+}
+
+dialog {
+  max-width: 480px;
+  padding: var(--space-5);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.dialog-body {
+  min-height: 0;
+  margin-bottom: var(--space-4);
+  overflow-y: auto;
+}
+dialog .btn {
+  flex: none;
+  align-self: flex-start;
+}
+dialog::backdrop {
+  background: var(--overlay);
+}
+dialog h2 {
+  margin-bottom: var(--space-3);
+  font-size: var(--t-h2);
+  font-weight: 700;
+}
+dialog dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: var(--space-2) var(--space-4);
+  font-size: var(--t-body);
+}
+dialog dt {
+}
+dialog dd {
+  margin: 0;
+}
+
+@media (max-width: 760px) {
+  .topbar {
+    gap: var(--space-1);
+    padding: 0 var(--space-1);
+  }
+  .menus .btn {
+    padding: 0 var(--space-1);
+  }
+}

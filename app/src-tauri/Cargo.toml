@@ -1,0 +1,21 @@
+[package]
+name = "heron"
+version = "0.1.0-alpha.1"
+description = "Open-source desktop email app"
+authors = ["Heron contributors"]
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "heron_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[lints]
+workspace = true

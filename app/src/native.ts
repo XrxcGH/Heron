@@ -1,0 +1,12 @@
+// What the app asks of its own window. In a plain browser, as in tests, there is no window to ask.
+import type { Mode } from './settings/settings';
+
+const inApp = '__TAURI_INTERNALS__' in window;
+const appWindow = async () => (await import('@tauri-apps/api/window')).getCurrentWindow();
+
+export const closeWindow = inApp ? () => void appWindow().then((window) => window.close()) : null;
+
+/** Makes the title bar light or dark with the page. */
+export function setWindowMode(mode: Mode): void {
+  if (inApp) void appWindow().then((window) => window.setTheme(mode === 'system' ? null : mode));
+}

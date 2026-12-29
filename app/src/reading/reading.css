@@ -1,0 +1,188 @@
+.reading {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  /* In a very short pane, all of it scrolls, so nothing is out of reach. */
+  overflow: hidden auto;
+  container: message / size;
+}
+.reading-scroll {
+  flex: 1 0 0;
+  min-height: 5em;
+  overflow: hidden auto;
+  padding: var(--space-half) var(--space-5) var(--space-5);
+}
+/* Above what scrolls, so the subject is always in view. */
+.reading-title {
+  padding: var(--space-5) var(--space-5) var(--space-3);
+}
+.reading-scroll:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.reading-heading {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.reading-heading .btn {
+  flex: none;
+  /* Level with the first line of the subject. */
+  margin-block: calc((1.25 * var(--t-h2) - var(--control-h-sm)) / 2);
+}
+.reading-heading .btn .icon {
+  translate: 0 var(--mark-drop);
+}
+.reading-subject {
+  display: -webkit-box;
+  max-width: 76ch;
+  margin-bottom: var(--space-1);
+  /* Room for the tails of letters, which the limit on lines would cut. */
+  padding-bottom: var(--space-1);
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  font-size: var(--t-h2);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+/* A short pane has room for one line. */
+@container message (max-height: 28em) {
+  .reading-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    /* As wide as the messages, so the account lines up with their edge. */
+    max-width: calc(860px + 2 * var(--space-5));
+    padding: var(--space-2) var(--space-5);
+  }
+  .reading-heading .btn {
+    margin-block: calc((1.25 * var(--t-h3) - var(--control-h-sm)) / 2);
+  }
+  .reading-title .reading-subject {
+    display: block;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    overflow: clip visible;
+    font-size: var(--t-h3);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .reading-title .reading-subject.whole {
+    white-space: normal;
+  }
+}
+/* The letter still shows which account it is. */
+@container message (max-height: 28em) and (max-width: 26em) {
+  .reading-account-name {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+.reading-subject.whole {
+  display: block;
+}
+.reading-account {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--t-body);
+}
+.message {
+  max-width: 860px;
+  margin-bottom: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+}
+.message h4 {
+  font-size: var(--t-body);
+  line-height: 1.5;
+}
+.message-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 var(--space-3);
+  width: 100%;
+  min-height: calc(var(--row-h) + var(--space-2));
+  padding: var(--space-1) var(--space-4);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.message-head:hover {
+  background: var(--panel-hover);
+}
+.message-head .message-from {
+  max-width: 45%;
+  min-width: 4em;
+  font-weight: 600;
+}
+.message-head .message-peek {
+  flex: 1;
+  /* With less room than this, the date goes below. */
+  min-width: 5em;
+  color: var(--muted);
+  font-weight: 400;
+}
+.message-date {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: var(--t-hint);
+  font-weight: 400;
+}
+.message-body {
+  padding: 0 var(--space-4) var(--space-3);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.message-body p {
+  max-width: 72ch;
+  margin: 0 0 var(--space-3);
+}
+.message-body .message-to {
+  color: var(--muted);
+  font-size: var(--t-hint);
+}
+.attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  font-size: var(--t-body);
+}
+.attachment span {
+  color: var(--muted);
+}
+.message-body .btn {
+  display: flex;
+  margin-left: calc(-1 * var(--space-3) - 1px);
+}
+blockquote {
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-3);
+  border-left: 3px solid var(--border-strong);
+  color: var(--text-2);
+}
+.reading-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-5);
+  border-top: 1px solid var(--border);
+}

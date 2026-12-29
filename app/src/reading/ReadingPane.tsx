@@ -1,0 +1,138 @@
+import { useLayoutEffect, useRef, useState } from 'react';
+import { fullDate } from '../list/dates';
+import type { AccountMark } from '../mail/marks';
+import type { Conversation, Message } from '../mail/types';
+import { Icon } from '../shell/Icon';
+import './reading.css';
+
+const ACTIONS = ['Reply', 'Reply all', 'Forward', 'Archive'];
+
+type Props = {
+  account: AccountMark;
+  conversation: Conversation;
+  /** The messages to open, decided when the conversation was opened. */
+  unreadIds: string[];
+};
+
+/** One conversation, newest at the bottom. Give it a `key` of the conversation id. */
+export function ReadingPane({ account, conversation, unreadIds }: Props) {
+  const { subject, messages } = conversation;
+  const [open, setOpen] = useState(() => new Set([messages.at(-1)!.id, ...unreadIds]));
+  const newest = useRef<HTMLElement>(null);
+
+  useLayoutEffect(() => {
+    if (messages.length > 1) newest.current?.scrollIntoView({ block: 'nearest' });
+  }, [messages.length]);
+
+  function toggle(id: string) {
+    const next = new Set(open);
+    if (!next.delete(id)) next.add(id);
+    setOpen(next);
+  }
+
+  return (
+    <div className="reading">
+      <div className="reading-title">
+        <Subject subject={subject} />
+        <p className="reading-account">
+          <span className="tile" style={account.style} aria-hidden="true">
+            {account.letter}
+          </span>
+          <span className="reading-account-name">{account.name}</span>
+        </p>
+      </div>
+      <div className="reading-scroll" tabIndex={0} role="region" aria-label="Conversation">
+        {messages.map((message, index) => (
+          <article key={message.id} ref={index === messages.length - 1 ? newest : null} className="message">
+            <h4>
+              <button type="button" className="message-head" aria-expanded={open.has(message.id)} onClick={() => toggle(message.id)}>
+                <span className="message-from cut" title={message.from.name}>{message.from.name}</span>
+                {!open.has(message.id) && <span className="message-peek cut" title={message.body.join(' ')}>{message.body.join(' ')}</span>}
+                <time className="message-date" dateTime={new Date(message.date).toISOString()}>
+                  {fullDate(message.date)}
+                </time>
+              </button>
+            </h4>
+            {open.has(message.id) && <Body message={message} />}
+          </article>
+        ))}
+      </div>
+      <div className="reading-actions" role="group" aria-label="Message actions">
+        {ACTIONS.map((action) => (
+          <button key={action} type="button" className="btn" aria-disabled="true" title="Arrives in Stage 3">
+            {action}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** The subject, with a button to show the rest when it does not all fit. */
+function Subject({ subject }: { subject: string }) {
+  const [cut, setCut] = useState(false);
+  const [whole, setWhole] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(() => {
+    if (whole) return;
+    const element = heading.current!;
+    const measure = () => {
+      const now = element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight + 1;
+      // The button is about to go away, so its focus moves to the messages.
+      if (!now && element.nextElementSibling === document.activeElement) element.closest('.reading')!.querySelector<HTMLElement>('.reading-scroll')!.focus();
+      setCut(now);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [whole]);
+  const label = whole ? 'Show less of the subject' : 'Show the whole subject';
+  return (
+    <div className="reading-heading">
+      <h3 ref={heading} className={`reading-subject${whole ? ' whole' : ''}`} title={cut && !whole ? subject : undefined}>
+        {subject}
+      </h3>
+      {(cut || whole) && (
+        <button type="button" className="btn ghost icon-only" aria-expanded={whole} aria-label={label} title={label} onClick={() => setWhole(!whole)}>
+          <Icon name={whole ? 'up' : 'down'} />
+        </button>
+      )}
+    </div>
+  );
+}
+
+function Body({ message }: { message: Message }) {
+  const [quoted, setQuoted] = useState(false);
+  return (
+    <div className="message-body">
+      <p className="message-to">
+        {message.from.address} to {message.to.map((person) => person.name).join(', ')}
+      </p>
+      {message.body.map((paragraph) => (
+        <p key={paragraph}>{paragraph}</p>
+      ))}
+      {message.attachment && (
+        <p className="attachment">
+          <Icon name="clip" />
+          {message.attachment.name}
+          <span>{message.attachment.size}</span>
+        </p>
+      )}
+      {message.quoted && (
+        <>
+          <button type="button" className="btn ghost" aria-expanded={quoted} onClick={() => setQuoted(!quoted)}>
+            {quoted ? 'Hide quoted text' : 'Show quoted text'}
+          </button>
+          {quoted && (
+            <blockquote>
+              {message.quoted.map((paragraph) => (
+                <p key={paragraph}>{paragraph}</p>
+              ))}
+            </blockquote>
+          )}
+        </>
+      )}
+    </div>
+  );
+}

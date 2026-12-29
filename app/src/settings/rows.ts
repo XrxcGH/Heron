@@ -1,0 +1,62 @@
+import type { Settings } from './settings';
+
+/** One row of the Settings page. The search box in the window finds the same titles and words. */
+export type RowId = keyof Settings;
+
+export const ROWS: Record<RowId, { title: string; about: string; words: string }> = {
+  mode: {
+    title: 'Mode',
+    about: 'System follows the light or dark setting of the computer.',
+    words: 'theme color light dark night',
+  },
+  accent: {
+    title: 'Accent color',
+    about: 'Marks what is selected, focused, or unread. Heron adjusts any color until it can be read.',
+    words: 'theme highlight custom',
+  },
+  textSize: {
+    title: 'Text size',
+    about: 'Rows, buttons, and icons grow with the text.',
+    words: 'font zoom larger bigger smaller scale',
+  },
+  font: {
+    title: 'Typeface',
+    about: 'Easy to read keeps letters such as I, l, and 1 apart, which helps when checking an address.',
+    words: 'font letters hyperlegible serif',
+  },
+  density: {
+    title: 'Density',
+    about: 'How much space each message takes in the list.',
+    words: 'compact comfortable roomy spacing rows',
+  },
+  corners: {
+    title: 'Corners',
+    about: 'The shape of buttons, menus, and cards.',
+    words: 'round square shape radius',
+  },
+  accounts: {
+    title: 'Account marks',
+    about: 'The color and edge pattern that show which account a message belongs to.',
+    words: 'color pattern stripe edge',
+  },
+  hiddenTabs: {
+    title: 'Inbox tabs',
+    about: 'Mail from a tab you hide goes to People.',
+    words: 'categories',
+  },
+  list: {
+    title: 'Message list',
+    about: 'What each row shows. Account marks and names appear where accounts are combined.',
+    words: 'preview snippet stripe rows details',
+  },
+  layout: {
+    title: 'Layout',
+    about: 'Drag a pane by its grip to move it, and a divider to resize it. The View menu shows and hides panes.',
+    words: 'panes arrangement move resize',
+  },
+  sampleSize: {
+    title: 'Sample mail',
+    about: 'How many made-up conversations to show. This goes away when Heron can connect to an account.',
+    words: 'test speed conversations messages',
+  },
+};
