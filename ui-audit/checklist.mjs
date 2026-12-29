@@ -57,7 +57,7 @@ export const CHECKLIST = {
     ['C2', 'Unavailable controls stay readable, at 3 to 1 or more.', script('contrast-text')],
     ['C3', 'Icons and the edges of fields have a contrast of at least 3 to 1.', script('contrast-control')],
     ['C4', 'Color is never the only sign. There is also a word, letter, icon, pattern, or shape.', person],
-    ['C5', 'Each color has one job. An accent never looks like a tab, an account, or a warning.', person],
+    ['C5', 'Each color has one job. An accent never looks like a tab, an account, or a warning. The default accent and the People tab are both gray on purpose.', person],
     ['C6', 'Default tab colors differ clearly, also for people with color blindness, unless each has its own icon and word.', person],
     ['C7', 'No raw color outside the token file, and no stock blue, indigo, or violet from a design library.', script('source')],
     ['C8', 'No gradient from blue to purple. About 60 percent is background, 30 percent surfaces, and 10 percent accent. This is a guide, and colors a person chose do not count.', person],
