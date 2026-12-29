@@ -30,3 +30,5 @@ Stage
 ui
 PNG
 Dependabot
+SQLCipher
+LibTomCrypt
