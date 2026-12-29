@@ -1,13 +1,15 @@
 // Proves that each check catches the fault it is for, and stays quiet on a clean example. Run with `npm run test:audit`.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { chromium } from 'playwright';
 import { missingTokens, styleProblems, wordsIn } from './check-source.mjs';
 import { ITEMS } from './checklist.mjs';
 import { LIMITS } from './limits.mjs';
-import { gateProblems } from './release-gate.mjs';
+import { appId, gateProblems, SOURCES } from './release-gate.mjs';
 import { hiddenText } from './text-shows.mjs';
 import { problemsIn } from './writing.mjs';
 
@@ -116,4 +118,33 @@ test('the release gate wants every rule checked for this very app', () => {
   assert.deepEqual(gateProblems({ app: 'a', rules: { X1: 'pass', X2: 'not built: sending' } }, 'a', items), []);
   assert.equal(gateProblems({ app: 'b', rules: { X1: 'pass', X2: 'pass' } }, 'a', items).length, 1);
   assert.equal(gateProblems({ app: 'a', rules: { X1: 'not built: later', X2: '' } }, 'a', items).length, 2);
+});
+
+test('a change to any file the app is built from makes a release record out of date', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'gate-'));
+  const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=none', ...args], { stdio: 'pipe' });
+  const save = (name, text) => {
+    const file = ['app', 'crates', 'scripts', '.cargo'].includes(name) ? `${name}/file` : name;
+    mkdirSync(dirname(join(repo, file)), { recursive: true });
+    writeFileSync(join(repo, file), text);
+    git('add', '-A');
+    git('commit', '-q', '-m', 'TEST: Change');
+  };
+  try {
+    git('init', '-q');
+    for (const name of [...SOURCES, 'README.md']) save(name, 'first');
+    const seen = new Set([appId(repo)]);
+    save('README.md', 'second');
+    assert.equal(seen.has(appId(repo)), true);
+    for (const name of SOURCES) {
+      save(name, 'second');
+      assert.equal(seen.has(appId(repo)), false, name);
+      seen.add(appId(repo));
+    }
+    git('rm', '-rq', 'crates');
+    git('commit', '-q', '-m', 'TEST: Change');
+    assert.throws(() => appId(repo), /crates/);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
 });

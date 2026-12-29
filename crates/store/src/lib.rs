@@ -1,5 +1,6 @@
 //! Heron's encrypted database. Nothing here uses the network or the window.
 
+mod files;
 mod keys;
 
 // SQLCipher calls this crate by name, so it only has to be in the program.
@@ -12,12 +13,13 @@ use rusqlite::{
 use std::{
     fs::{self, File, TryLockError},
     io,
-    path::Path,
+    path::{Path, PathBuf},
     thread::sleep,
     time::Duration,
 };
 use zeroize::Zeroizing;
 
+pub use files::{Arrived, MailError, OldAttachments, Place};
 #[cfg(windows)]
 pub use keys::WindowsKeys;
 pub use keys::{KeyError, KeyStore, MemoryKeys, Secret};
@@ -56,6 +58,8 @@ pub enum OpenError {
 
 pub struct Store {
     db: Connection,
+    /// Holds a folder of encrypted attachments for each database.
+    files: PathBuf,
     /// Held until the database is closed.
     _lock: File,
 }
@@ -130,7 +134,11 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
     }
     // The upgrade is one transaction, so a copy that is still here is no longer needed. If something holds it, the next start tries again.
     let _ = fs::remove_file(dir.join(COPY));
-    Ok(Store { db, _lock: lock })
+    Ok(Store {
+        db,
+        files: dir.join(files::FOLDER),
+        _lock: lock,
+    })
 }
 
 /// False for an empty file too, which is what remains when Heron stops just after it makes one.
@@ -264,7 +272,7 @@ fn copy(db: Connection, dir: &Path, key: &Secret) -> Result<Connection, OpenErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{path::PathBuf, sync::Mutex};
+    use std::sync::Mutex;
 
     fn all_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         let mut files: Vec<_> = fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
@@ -606,7 +614,7 @@ mod tests {
             .open(dir.path().join(COPY))
             .unwrap();
         let release = std::thread::spawn(move || {
-            sleep(3 * PAUSE);
+            sleep(PAUSE);
             drop(held);
         });
         open(dir.path(), &keys, &[UPGRADES[0], "CREATE TABLE added (a)"]).unwrap();
@@ -679,7 +687,7 @@ mod tests {
                      INSERT INTO conversation (id, account_id) VALUES ({id}, {id});
                      INSERT INTO message (id, account_id, conversation_id, received, sender_name, sender_address, subject, preview, size, headers)
                        VALUES ({id}, {id}, {id}, 0, 'Ana', 'ana@example.com', 'Lunch', '', 1, x'');
-                     INSERT INTO reference VALUES ({id}, 'a@example.com');
+                     INSERT INTO reference VALUES ({id}, {id}, 'a@example.com');
                      INSERT INTO place (account_id, folder_id, server_uid, message_id, received, seen, flagged, answered) VALUES ({id}, {id}, 5, {id}, 0, 0, 0, 0);
                      INSERT INTO label (id, account_id, name) VALUES ({id}, {id}, 'Trip');
                      INSERT INTO message_label VALUES ({id}, {id}, {id}, 0);

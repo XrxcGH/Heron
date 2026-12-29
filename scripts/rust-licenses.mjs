@@ -15,7 +15,7 @@ const SAME_TEXT = { selectors: 'cssparser', 'webview2-com-sys': 'webview2-com' }
  */
 export const MORE_TEXT = {
   // SQLCipher and SQLite. Heron does not build the LibTomCrypt code that is also in it. "blessing" is SQLite's public domain notice.
-  'sqlcipher-src': { files: ['sqlcipher/LICENSE-sqlcipher'], license: 'BSD-3-Clause' },
+  'sqlcipher-src': { files: ['sqlcipher/LICENSE-sqlcipher'], license: 'MIT AND BSD-3-Clause' },
   // Only the comments at the top of the file.
   'aws-lc-sqlcipher': { files: ['src/sqlcipher_provider.h'], license: 'MIT AND BSD-3-Clause' },
 };

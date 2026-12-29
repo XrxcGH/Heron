@@ -7,6 +7,8 @@ CREATE TABLE setting (
   value TEXT NOT NULL,
   changed INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT, WITHOUT ROWID;
+-- Each database has a folder of its own, so a cleanup never deletes the attachments of one that was set aside.
+INSERT INTO setting (key, value) VALUES ('attachment folder', lower(hex(randomblob(16))));
 
 CREATE TABLE account (
   id INTEGER PRIMARY KEY,
@@ -35,8 +37,9 @@ CREATE TABLE folder (
   UNIQUE (id, account_id)
 ) STRICT;
 
+-- With AUTOINCREMENT, a number is never used again, so nothing that remembers a deleted row finds another one.
 CREATE TABLE conversation (
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   uid TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
   account_id INTEGER NOT NULL REFERENCES account ON DELETE CASCADE,
   -- Gmail's own conversation id.
@@ -47,7 +50,7 @@ CREATE TABLE conversation (
 ) STRICT;
 
 CREATE TABLE message (
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   uid TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
   account_id INTEGER NOT NULL REFERENCES account ON DELETE CASCADE,
   conversation_id INTEGER NOT NULL,
@@ -68,16 +71,19 @@ CREATE TABLE message (
   -- No cascade: a conversation that still has messages cannot be deleted.
   FOREIGN KEY (conversation_id, account_id) REFERENCES conversation (id, account_id)
 ) STRICT;
-CREATE INDEX message_in_conversation ON message (conversation_id, received);
+-- With the account, because deleting a conversation looks for both.
+CREATE INDEX message_in_conversation ON message (conversation_id, account_id, received);
 CREATE INDEX message_by_message_id ON message (account_id, message_id);
 
 -- The In-Reply-To and References headers, to find the conversation of a message that arrives later.
 CREATE TABLE reference (
-  message_id INTEGER NOT NULL REFERENCES message ON DELETE CASCADE,
+  account_id INTEGER NOT NULL,
+  message_id INTEGER NOT NULL,
   refers_to TEXT NOT NULL,
-  PRIMARY KEY (message_id, refers_to)
+  PRIMARY KEY (message_id, refers_to),
+  FOREIGN KEY (message_id, account_id) REFERENCES message (id, account_id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX reference_by_target ON reference (refers_to);
+CREATE INDEX reference_by_target ON reference (refers_to, account_id);
 
 -- The folders a message is in, which can be several.
 CREATE TABLE place (
@@ -141,8 +147,10 @@ CREATE TABLE attachment (
   type TEXT NOT NULL,
   content_id TEXT,
   size INTEGER NOT NULL,
-  -- The name of the encrypted file. Null when it is no longer kept on this computer.
-  file TEXT UNIQUE
+  -- The name of the encrypted file, and the key that only it uses. Null when it is no longer kept on this computer.
+  file TEXT UNIQUE,
+  key BLOB,
+  CHECK ((file IS NULL) = (key IS NULL))
 ) STRICT;
 
 -- Why each message was sorted or moved.
