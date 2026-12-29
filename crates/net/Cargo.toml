@@ -1,0 +1,20 @@
+[package]
+name = "heron-net"
+version = "0.1.0-alpha.1"
+description = "Everything in Heron that uses the network"
+authors = ["Heron contributors"]
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls"] }
+thiserror = "2"
+tokio = { version = "1", features = ["net", "sync", "time"] }
+url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

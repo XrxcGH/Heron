@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["app/src-tauri", "crates/core", "crates/store"]
+members = ["app/src-tauri", "crates/core", "crates/net", "crates/store"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
