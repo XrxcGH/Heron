@@ -476,6 +476,26 @@ describe('settings', () => {
     }
   });
 
+  it('leaves room for the sender, whatever the time and the account are', async () => {
+    await page.viewport(1093, 614);
+    await render(<App />);
+    const spacing = document.head.appendChild(document.createElement('style'));
+    spacing.textContent = '* { letter-spacing: 0.12em !important; word-spacing: 0.16em !important }';
+    try {
+      for (const row of rows()) {
+        row.querySelector('.row-date')!.textContent = '12:58 PM';
+        row.querySelector('.row-account')!.textContent = 'Garden club';
+        const sender = row.querySelector<HTMLElement>('.row-from')!;
+        expect(sender.offsetWidth, row.textContent!).toBeGreaterThanOrEqual(3 * parseFloat(getComputedStyle(sender).fontSize));
+        const marks = row.querySelector('.row-marks')!;
+        expect(marks.scrollWidth, row.textContent!).toBeLessThanOrEqual(marks.clientWidth);
+        expect(marks.getBoundingClientRect().right).toBeLessThanOrEqual(row.getBoundingClientRect().right);
+      }
+    } finally {
+      spacing.remove();
+    }
+  });
+
   it('fits every inbox tab, at each text size and typeface', async () => {
     for (const textSize of [90, 100, 125, 150]) {
       for (const font of ['hyperlegible', 'system', 'serif']) {
