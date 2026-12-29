@@ -9,6 +9,16 @@ const EXTRA = join(ROOT, 'app/src-tauri/licenses');
 const ALLOWED = ['0BSD', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'CC0-1.0', 'ISC', 'MIT', 'MIT-0', 'MPL-2.0', 'Unicode-3.0', 'Unlicense', 'Zlib'];
 /** Crates that leave out their license file, and where its text is. The rest of the texts are in the licenses folder. */
 const SAME_TEXT = { selectors: 'cssparser', 'webview2-com-sys': 'webview2-com' };
+/**
+ * License files that a crate keeps under another name or in another folder. A crate whose name ends in `-src` only brings C
+ * code for the build, but that code ends up in the app. `license` is for the part that Heron uses.
+ */
+export const MORE_TEXT = {
+  // SQLCipher and SQLite. Heron does not build the LibTomCrypt code that is also in it. "blessing" is SQLite's public domain notice.
+  'sqlcipher-src': { files: ['sqlcipher/LICENSE-sqlcipher'], license: 'BSD-3-Clause' },
+  // Only the comments at the top of the file.
+  'aws-lc-sqlcipher': { files: ['src/sqlcipher_provider.h'], license: 'MIT AND BSD-3-Clause' },
+};
 
 /**
  * True when every license that applies is allowed. `OR` and the older `/` offer a choice, and `AND` does not.
@@ -38,11 +48,24 @@ function cratesInApp() {
   const visit = (id) => {
     if (found.has(id) || isMacro(id)) return;
     found.add(id);
-    for (const dep of nodes.get(id).deps) if (dep.dep_kinds.some(({ kind }) => kind === null)) visit(dep.pkg);
+    for (const dep of nodes.get(id).deps) {
+      if (dep.dep_kinds.some(({ kind }) => kind === null || (kind === 'build' && packages.get(dep.pkg).name.endsWith('-src')))) visit(dep.pkg);
+    }
   };
   for (const id of metadata.workspace_members) visit(id);
   for (const id of metadata.workspace_members) found.delete(id);
   return [...found].map((id) => packages.get(id)).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * A license file as it is, or the comments at the top of a code file.
+ * @param {string} name
+ * @param {string} text
+ */
+export function moreText(name, text) {
+  const found = name.endsWith('.h') ? /^(\s*\/\*[\s\S]*?\*\/)+/.exec(text)?.[0].replace(/^[ \t]*(\/\*|\*\/|\*{1,2}(?!\/) ?)/gm, '') : text;
+  if (!found || !/copyright/i.test(found) || !/redistribut|permission/i.test(found)) throw new Error(`${name} has no license text.`);
+  return found.trim();
 }
 
 function licenseText(crate) {
@@ -56,6 +79,7 @@ function licenseText(crate) {
       return [];
     }
   });
+  for (const name of MORE_TEXT[crate.name]?.files ?? []) texts.push(moreText(name, readFileSync(join(folder, name), 'utf8')));
   if (texts.length) return texts.join('\n\n');
   if (SAME_TEXT[crate.name]) return `The license text is the one under ${SAME_TEXT[crate.name]}.`;
   return readdirSync(EXTRA).includes(`${crate.name}.txt`) ? readFileSync(join(EXTRA, `${crate.name}.txt`), 'utf8').trim() : null;
@@ -63,11 +87,16 @@ function licenseText(crate) {
 
 if (import.meta.main) {
   const problems = [];
-  const sections = cratesInApp().map((crate) => {
+  const crates = cratesInApp();
+  for (const name of Object.keys(MORE_TEXT)) {
+    if (!crates.some((crate) => crate.name === name)) problems.push(`${name} is no longer in the app. Check where its license text went, and update MORE_TEXT.`);
+  }
+  const sections = crates.map((crate) => {
     const text = licenseText(crate);
-    if (!isAllowed(crate.license)) problems.push(`${crate.name} has the license "${crate.license}", which is not in the list.`);
+    const license = MORE_TEXT[crate.name]?.license ?? crate.license;
+    if (!isAllowed(license)) problems.push(`${crate.name} has the license "${license}", which is not in the list.`);
     if (!text) problems.push(`${crate.name} has no license text. Add it as app/src-tauri/licenses/${crate.name}.txt.`);
-    return `${crate.name} ${crate.version}\nLicense: ${crate.license}\nSource: https://crates.io/crates/${crate.name}/${crate.version}\n\n${text}`;
+    return `${crate.name} ${crate.version}\nLicense: ${license}\nSource: https://crates.io/crates/${crate.name}/${crate.version}\n\n${text}`;
   });
   if (problems.length) {
     console.error(problems.join('\n'));

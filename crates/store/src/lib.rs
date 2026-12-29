@@ -4,11 +4,17 @@ mod keys;
 
 // SQLCipher calls this crate by name, so it only has to be in the program.
 use aws_lc_sqlcipher as _;
-use rusqlite::{ffi, Connection, ErrorCode, OptionalExtension};
+use rusqlite::{
+    ffi,
+    hooks::{AuthAction, AuthContext, Authorization},
+    Connection, ErrorCode, OptionalExtension,
+};
 use std::{
     fs::{self, File, TryLockError},
     io,
-    path::{Path, PathBuf},
+    path::Path,
+    thread::sleep,
+    time::Duration,
 };
 use zeroize::Zeroizing;
 
@@ -17,17 +23,19 @@ pub use keys::WindowsKeys;
 pub use keys::{KeyError, KeyStore, MemoryKeys, Secret};
 
 const FILE: &str = "heron.db";
-/// A copy made before an upgrade.
+/// A copy made before an upgrade, and used if the database is gone at the next start.
 const COPY: &str = "heron.db.before-upgrade";
 const LOCK: &str = "heron.lock";
 const KEY: &str = "Database key";
+const TRIES: u32 = 10;
+const PAUSE: Duration = Duration::from_millis(100);
 
 /// Each entry upgrades the database by one version. An entry never changes once a release has it.
 const UPGRADES: &[&str] = &[include_str!("schema.sql")];
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
-    #[error("another copy of Heron is using the stored mail")]
+    #[error("another program is using the stored mail")]
     InUse,
     #[error("the key for the stored mail is missing")]
     KeyMissing,
@@ -82,22 +90,24 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
         TryLockError::Error(error) => error.into(),
     })?;
     let file = dir.join(FILE);
-    // An empty file is what remains when Heron stops just after it makes one.
-    let exists = match fs::metadata(&file) {
-        Ok(about) => about.len() > 0,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error.into()),
-    };
-    let key = match keys.get(KEY)? {
-        Some(key) => key,
-        None if exists => return Err(OpenError::KeyMissing),
-        None => {
-            // Stored before the database is made, so no database is ever without its key.
-            let key = Secret::random()?;
-            keys.set(KEY, &key)?;
-            key
+    let mut exists = has_content(&file)?;
+    if !exists && has_content(&dir.join(COPY))? {
+        // Whatever is left of the lost database would change the copy.
+        for end in ["-wal", "-shm"] {
+            remove(&dir.join(format!("{FILE}{end}")))?;
         }
-    };
+        patiently(|| fs::rename(dir.join(COPY), &file))?;
+        exists = true;
+    }
+    let mut key = find_key(keys, exists)?;
+    let made = key.is_none();
+    if made {
+        // Stored before the database is made, so no database is ever without its key.
+        let new = Secret::random()?;
+        keep_key(keys, &new)?;
+        key = Some(new);
+    }
+    let key = key.unwrap();
 
     let mut db = connect(&file, &key)?;
     let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? as usize;
@@ -108,17 +118,73 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
         if version > 0 {
             db = copy(db, dir, &key)?;
         }
-        if let Err(error) = upgrade(&mut db, version, upgrades) {
+        upgrade(&mut db, version, upgrades).map_err(OpenError::Upgrade)?;
+    }
+    // Windows can report that a key is stored and still lose it. This is the last moment when nothing depends on it yet.
+    if made && !matches!(keys.get(KEY), Ok(Some(stored)) if stored == key) {
+        if let Err(error) = keep_key(keys, &key) {
             drop(db);
-            if version > 0 {
-                put_back(dir)?;
-            }
-            return Err(OpenError::Upgrade(error));
+            fs::remove_file(&file)?;
+            return Err(error.into());
         }
     }
     // The upgrade is one transaction, so a copy that is still here is no longer needed. If something holds it, the next start tries again.
     let _ = fs::remove_file(dir.join(COPY));
     Ok(Store { db, _lock: lock })
+}
+
+/// False for an empty file too, which is what remains when Heron stops just after it makes one.
+fn has_content(file: &Path) -> io::Result<bool> {
+    match fs::metadata(file) {
+        Ok(about) => Ok(about.is_file() && about.len() > 0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove(file: &Path) -> io::Result<()> {
+    match fs::remove_file(file) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Tries for up to a second, because a virus scanner or backup program can hold a file for a moment.
+fn patiently<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..TRIES {
+        match action() {
+            Err(_) => sleep(PAUSE),
+            done => return done,
+        }
+    }
+    action()
+}
+
+/// The stored key, or `None` if there is none and no database needs it.
+fn find_key(keys: &dyn KeyStore, needed: bool) -> Result<Option<Secret>, OpenError> {
+    for tries_left in (0..=TRIES).rev() {
+        match keys.get(KEY)? {
+            // SQLCipher would accept a shorter key, even an empty one, and encrypt with that.
+            Some(key) if key.bytes().len() != 32 => return Err(KeyError::Damaged.into()),
+            Some(key) => return Ok(Some(key)),
+            None if !needed => return Ok(None),
+            None if tries_left > 0 => sleep(PAUSE),
+            None => {}
+        }
+    }
+    Err(OpenError::KeyMissing)
+}
+
+/// Stores the key, and makes sure that it is there.
+fn keep_key(keys: &dyn KeyStore, key: &Secret) -> Result<(), KeyError> {
+    for _ in 0..TRIES {
+        keys.set(KEY, key)?;
+        if keys.get(KEY)?.as_ref() == Some(key) {
+            return Ok(());
+        }
+        sleep(PAUSE);
+    }
+    Err(KeyError::Unavailable)
 }
 
 fn connect(file: &Path, key: &Secret) -> Result<Connection, OpenError> {
@@ -142,15 +208,30 @@ fn connect(file: &Path, key: &Secret) -> Result<Connection, OpenError> {
     Ok(db)
 }
 
+/// Runs every step in one transaction. If anything fails, or Heron stops, the database is as it was.
 fn upgrade(db: &mut Connection, version: usize, upgrades: &[&str]) -> rusqlite::Result<()> {
     // Rebuilding a table drops the old one, which would delete every row that refers to it. This has no effect inside a transaction.
-    db.execute_batch("PRAGMA foreign_keys = OFF")?;
-    let change = db.transaction()?;
+    db.execute_batch("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE")?;
+    // No step can end the transaction and leave a half-upgraded database.
+    db.authorizer(Some(|about: AuthContext<'_>| match about.action {
+        AuthAction::Transaction { .. } | AuthAction::Savepoint { .. } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+    let result = run_steps(db, version, upgrades);
+    db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    result.and_then(|()| db.execute_batch("COMMIT")).inspect_err(|_| {
+        // If this fails too, closing the database undoes the changes.
+        let _ = db.execute_batch("ROLLBACK");
+    })?;
+    db.execute_batch("PRAGMA foreign_keys = ON")
+}
+
+fn run_steps(db: &Connection, version: usize, upgrades: &[&str]) -> rusqlite::Result<()> {
     for sql in &upgrades[version..] {
-        change.execute_batch(sql)?;
+        db.execute_batch(sql)?;
     }
-    change.pragma_update(None, "user_version", upgrades.len() as u32)?;
-    let broken: i64 = change.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get(0))?;
+    db.pragma_update(None, "user_version", upgrades.len() as u32)?;
+    let broken: i64 = db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get(0))?;
     if broken > 0 {
         let why = format!("{broken} rows refer to something that is gone");
         return Err(rusqlite::Error::SqliteFailure(
@@ -158,36 +239,32 @@ fn upgrade(db: &mut Connection, version: usize, upgrades: &[&str]) -> rusqlite::
             Some(why),
         ));
     }
-    change.commit()?;
-    db.execute_batch("PRAGMA foreign_keys = ON")
+    Ok(())
 }
 
 /// Copies the database beside itself. It is closed first, so everything is in the one file.
 fn copy(db: Connection, dir: &Path, key: &Secret) -> Result<Connection, OpenError> {
-    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    // A checkpoint that another program blocks is not an error. It says so in its result.
+    let blocked: bool = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    if blocked {
+        return Err(OpenError::InUse);
+    }
     db.close().map_err(|(_, error)| error)?;
     let part = dir.join(format!("{COPY}.part"));
-    fs::copy(dir.join(FILE), &part)?;
-    fs::OpenOptions::new().write(true).open(&part)?.sync_all()?;
+    // Not `fs::copy`, which would also copy that a file is read-only.
+    let mut to = patiently(|| File::create(&part))?;
+    io::copy(&mut File::open(dir.join(FILE))?, &mut to)?;
+    to.sync_all()?;
+    drop(to);
     // Only a whole copy ever has this name.
-    fs::rename(&part, dir.join(COPY))?;
+    patiently(|| fs::rename(&part, dir.join(COPY)))?;
     connect(&dir.join(FILE), key)
-}
-
-fn put_back(dir: &Path) -> io::Result<()> {
-    // These belong to the failed upgrade, and would change the copy.
-    for name in ["-wal", "-shm"].map(|end| PathBuf::from(format!("{FILE}{end}"))) {
-        match fs::remove_file(dir.join(name)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-    }
-    fs::rename(dir.join(COPY), dir.join(FILE))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{path::PathBuf, sync::Mutex};
 
     fn all_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         let mut files: Vec<_> = fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
@@ -237,13 +314,13 @@ mod tests {
             include_bytes!("../testdata/made-by-libtomcrypt.db"),
         )
         .unwrap();
-        let store = Store::open(dir.path(), &keys).unwrap();
-        assert_eq!(store.setting("made by").unwrap().as_deref(), Some("libtomcrypt"));
-        let provider: String = store
-            .db
-            .query_row("PRAGMA cipher_provider", [], |row| row.get(0))
+        // Not through `open`, because the sample holds only settings and cannot be upgraded.
+        let db = connect(&dir.path().join(FILE), &keys.get(KEY).unwrap().unwrap()).unwrap();
+        let by: String = db
+            .query_row("SELECT value FROM setting WHERE key = 'made by'", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(provider, "aws-lc");
+        let provider: String = db.query_row("PRAGMA cipher_provider", [], |row| row.get(0)).unwrap();
+        assert_eq!((by.as_str(), provider.as_str()), ("libtomcrypt", "aws-lc"));
     }
 
     #[test]
@@ -313,6 +390,157 @@ mod tests {
             .unwrap();
     }
 
+    /// Says that it stored a key, and forgets it a few times. Then it cannot find it a few times.
+    struct Forgetful {
+        inside: MemoryKeys,
+        forgets: Mutex<u32>,
+        misses: Mutex<u32>,
+    }
+
+    impl Forgetful {
+        fn new(forgets: u32, misses: u32) -> Self {
+            Forgetful {
+                inside: MemoryKeys::default(),
+                forgets: Mutex::new(forgets),
+                misses: Mutex::new(misses),
+            }
+        }
+
+        fn less(count: &Mutex<u32>) -> bool {
+            let mut count = count.lock().unwrap();
+            let any = *count > 0;
+            *count = count.saturating_sub(1);
+            any
+        }
+    }
+
+    impl KeyStore for Forgetful {
+        fn get(&self, name: &str) -> Result<Option<Secret>, KeyError> {
+            match self.inside.get(name)? {
+                Some(_) if Self::less(&self.misses) => Ok(None),
+                key => Ok(key),
+            }
+        }
+
+        fn set(&self, name: &str, value: &Secret) -> Result<(), KeyError> {
+            if Self::less(&self.forgets) {
+                return Ok(());
+            }
+            self.inside.set(name, value)
+        }
+
+        fn delete(&self, name: &str) -> Result<(), KeyError> {
+            self.inside.delete(name)
+        }
+    }
+
+    #[test]
+    fn a_key_that_windows_loses_is_stored_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Forgetful::new(3, 2);
+        Store::open(dir.path(), &keys)
+            .unwrap()
+            .set_setting("mode", "dark")
+            .unwrap();
+        *keys.misses.lock().unwrap() = 3;
+        assert_eq!(
+            Store::open(dir.path(), &keys)
+                .unwrap()
+                .setting("mode")
+                .unwrap()
+                .as_deref(),
+            Some("dark")
+        );
+
+        // When it cannot be stored at all, no database is made that nobody could open.
+        let dir = tempfile::tempdir().unwrap();
+        let result = Store::open(dir.path(), &Forgetful::new(u32::MAX, 0));
+        assert!(matches!(result, Err(OpenError::Key(KeyError::Unavailable))));
+        assert!(!dir.path().join(FILE).exists());
+    }
+
+    /// Loses the key for good after it was read back once.
+    struct Losing(MemoryKeys, Mutex<u32>);
+
+    impl KeyStore for Losing {
+        fn get(&self, name: &str) -> Result<Option<Secret>, KeyError> {
+            *self.1.lock().unwrap() += 1;
+            Ok(self.0.get(name)?.filter(|_| *self.1.lock().unwrap() <= 2))
+        }
+
+        fn set(&self, name: &str, value: &Secret) -> Result<(), KeyError> {
+            self.0.set(name, value)
+        }
+
+        fn delete(&self, name: &str) -> Result<(), KeyError> {
+            self.0.delete(name)
+        }
+    }
+
+    #[test]
+    fn a_new_database_whose_key_is_lost_at_once_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = Store::open(dir.path(), &Losing(MemoryKeys::default(), Mutex::new(0)));
+        assert!(matches!(result, Err(OpenError::Key(KeyError::Unavailable))));
+        assert!(!dir.path().join(FILE).exists());
+    }
+
+    #[test]
+    fn a_key_of_the_wrong_length_is_refused() {
+        for length in [0, 16, 31, 33, 48] {
+            let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+            let bad = Secret::new(vec![7; length]);
+            keys.set(KEY, &bad).unwrap();
+            assert!(
+                matches!(Store::open(dir.path(), &keys), Err(OpenError::Key(KeyError::Damaged))),
+                "{length}"
+            );
+            assert!(!dir.path().join(FILE).exists());
+            assert!(keys.get(KEY).unwrap() == Some(bad));
+        }
+    }
+
+    #[test]
+    fn a_database_that_is_gone_comes_back_from_its_copy() {
+        for gone in [true, false] {
+            let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+            Store::open(dir.path(), &keys)
+                .unwrap()
+                .set_setting("mode", "dark")
+                .unwrap();
+            fs::rename(dir.path().join(FILE), dir.path().join(COPY)).unwrap();
+            fs::write(dir.path().join("heron.db-wal"), "left over").unwrap();
+            if !gone {
+                fs::write(dir.path().join(FILE), "").unwrap();
+            }
+            assert_eq!(
+                Store::open(dir.path(), &keys)
+                    .unwrap()
+                    .setting("mode")
+                    .unwrap()
+                    .as_deref(),
+                Some("dark")
+            );
+        }
+    }
+
+    #[test]
+    fn a_database_is_always_opened_safely() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        for _ in 0..2 {
+            let store = Store::open(dir.path(), &keys).unwrap();
+            let pragma = |name: &str| {
+                store
+                    .db
+                    .pragma_query_value(None, name, |row| row.get::<_, rusqlite::types::Value>(0))
+                    .unwrap()
+            };
+            assert_eq!(pragma("journal_mode"), "wal".to_string().into());
+            assert_eq!(pragma("synchronous"), 2.into());
+            assert_eq!(pragma("foreign_keys"), 1.into());
+        }
+    }
+
     #[test]
     fn an_upgrade_keeps_the_data_and_removes_its_copy() {
         let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
@@ -330,6 +558,86 @@ mod tests {
         assert_eq!(count(&store, "added"), 1);
         assert_eq!(store.setting("mode").unwrap().as_deref(), Some("dark"));
         assert!(!dir.path().join(COPY).exists());
+        drop(store);
+        // Every step counted, so none runs again.
+        let store = open(
+            dir.path(),
+            &keys,
+            &[UPGRADES[0], "CREATE TABLE added (a)", "INSERT INTO added VALUES (1)"],
+        )
+        .unwrap();
+        assert_eq!(count(&store, "added"), 1);
+    }
+
+    #[test]
+    fn a_read_only_database_can_be_upgraded_once_it_is_writable() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        Store::open(dir.path(), &keys)
+            .unwrap()
+            .set_setting("mode", "dark")
+            .unwrap();
+        let (file, steps) = (dir.path().join(FILE), [UPGRADES[0], "CREATE TABLE added (a)"]);
+        let writable = fs::metadata(&file).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&file, read_only).unwrap();
+        assert!(open(dir.path(), &keys, &steps).is_err());
+        fs::set_permissions(&file, writable).unwrap();
+        assert_eq!(
+            open(dir.path(), &keys, &steps)
+                .unwrap()
+                .setting("mode")
+                .unwrap()
+                .as_deref(),
+            Some("dark")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_upgrade_waits_for_a_moment_when_the_old_copy_is_held() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        Store::open(dir.path(), &keys).unwrap();
+        fs::write(dir.path().join(COPY), "old").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(dir.path().join(COPY))
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            sleep(3 * PAUSE);
+            drop(held);
+        });
+        open(dir.path(), &keys, &[UPGRADES[0], "CREATE TABLE added (a)"]).unwrap();
+        release.join().unwrap();
+    }
+
+    #[test]
+    fn an_upgrade_waits_for_other_programs_and_changes_nothing_if_they_stay() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        Store::open(dir.path(), &keys).unwrap();
+        let reader = connect(&dir.path().join(FILE), &keys.get(KEY).unwrap().unwrap()).unwrap();
+        reader.execute_batch("BEGIN; SELECT * FROM setting").unwrap();
+        reader
+            .query_row("SELECT count(*) FROM setting", [], |_| Ok(()))
+            .unwrap();
+        // Stored after the other program began to read, so its old view blocks the checkpoint.
+        Store::open(dir.path(), &keys)
+            .unwrap()
+            .set_setting("mode", "dark")
+            .unwrap();
+        let result = open(dir.path(), &keys, &[UPGRADES[0], "DELETE FROM setting"]);
+        assert!(matches!(result, Err(OpenError::InUse)));
+        drop(reader);
+        assert_eq!(
+            Store::open(dir.path(), &keys)
+                .unwrap()
+                .setting("mode")
+                .unwrap()
+                .as_deref(),
+            Some("dark")
+        );
     }
 
     #[test]
@@ -339,8 +647,14 @@ mod tests {
             .unwrap()
             .set_setting("mode", "dark")
             .unwrap();
-        // The second step ends the transaction, so only the copy can bring the old database back.
-        for bad in ["not SQL", "COMMIT; DELETE FROM setting; not SQL"] {
+        for bad in [
+            "not SQL",
+            "COMMIT; DELETE FROM setting",
+            "ROLLBACK; DELETE FROM setting",
+            "END",
+            "SAVEPOINT a",
+            "BEGIN",
+        ] {
             let result = open(dir.path(), &keys, &[UPGRADES[0], "CREATE TABLE added (a)", bad]);
             assert!(matches!(result, Err(OpenError::Upgrade(_))));
             let store = Store::open(dir.path(), &keys).unwrap();
@@ -366,9 +680,9 @@ mod tests {
                      INSERT INTO message (id, account_id, conversation_id, received, sender_name, sender_address, subject, preview, size, headers)
                        VALUES ({id}, {id}, {id}, 0, 'Ana', 'ana@example.com', 'Lunch', '', 1, x'');
                      INSERT INTO reference VALUES ({id}, 'a@example.com');
-                     INSERT INTO place (folder_id, server_uid, message_id, received, seen, flagged, answered) VALUES ({id}, 5, {id}, 0, 0, 0, 0);
+                     INSERT INTO place (account_id, folder_id, server_uid, message_id, received, seen, flagged, answered) VALUES ({id}, {id}, 5, {id}, 0, 0, 0, 0);
                      INSERT INTO label (id, account_id, name) VALUES ({id}, {id}, 'Trip');
-                     INSERT INTO message_label VALUES ({id}, {id}, 0);
+                     INSERT INTO message_label VALUES ({id}, {id}, {id}, 0);
                      INSERT INTO part (id, message_id, position, headers, after) VALUES ({id}, {id}, 0, x'', x'');
                      INSERT INTO attachment (part_id, name, type, size) VALUES ({id}, 'a.pdf', 'application/pdf', 1);
                      INSERT INTO history (message_id, what, why) VALUES ({id}, 'sorted', 'test');"
@@ -423,7 +737,7 @@ mod tests {
         let store = Store::open(dir.path(), &keys).unwrap();
         fill(&store);
         let add = |uid: Option<i64>| {
-            let sql = "INSERT INTO place (folder_id, server_uid, message_id, received, seen, flagged, answered) VALUES (1, ?1, 1, 0, 0, 0, 0)";
+            let sql = "INSERT INTO place (account_id, folder_id, server_uid, message_id, received, seen, flagged, answered) VALUES (1, 1, ?1, 1, 0, 0, 0, 0)";
             store.db.execute(sql, [uid])
         };
         assert!(add(None).is_ok() && add(None).is_ok() && add(Some(6)).is_ok());
@@ -438,6 +752,49 @@ mod tests {
         store.db.execute("DELETE FROM account WHERE id = 1", []).unwrap();
         for table in TABLES {
             assert_eq!(count(&store, table), 1, "{table}");
+        }
+    }
+
+    #[test]
+    fn two_accounts_cannot_be_mixed() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let store = Store::open(dir.path(), &keys).unwrap();
+        fill(&store);
+        for sql in [
+            "UPDATE message SET conversation_id = 2 WHERE id = 1",
+            "UPDATE message SET account_id = 2 WHERE id = 1",
+            "UPDATE place SET folder_id = 2, server_uid = 6 WHERE message_id = 1",
+            "UPDATE place SET message_id = 2 WHERE message_id = 1",
+            "UPDATE message_label SET label_id = 2 WHERE message_id = 1",
+            "UPDATE folder SET account_id = 2, path = 'other' WHERE id = 1",
+        ] {
+            let error = store.db.execute(sql, []).unwrap_err();
+            assert!(error.to_string().contains("FOREIGN KEY"), "{sql}: {error}");
+        }
+    }
+
+    #[test]
+    fn deleting_one_thing_removes_only_what_depends_on_it() {
+        for (table, also) in [
+            ("folder", &["place"][..]),
+            ("label", &["message_label"]),
+            (
+                "message",
+                &["reference", "place", "message_label", "part", "attachment", "history"],
+            ),
+        ] {
+            let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+            let store = Store::open(dir.path(), &keys).unwrap();
+            fill(&store);
+            assert!(store.db.execute("DELETE FROM conversation WHERE id = 1", []).is_err());
+            store
+                .db
+                .execute(&format!("DELETE FROM {table} WHERE id = 1"), [])
+                .unwrap();
+            for other in TABLES {
+                let left = if other == table || also.contains(&other) { 1 } else { 2 };
+                assert_eq!(count(&store, other), left, "{other} after deleting a {table}");
+            }
         }
     }
 }

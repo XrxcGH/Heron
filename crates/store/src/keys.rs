@@ -37,6 +37,8 @@ pub enum KeyError {
     Random,
     #[error("the secret is too long to store")]
     TooLong,
+    #[error("the stored key is damaged")]
+    Damaged,
     #[error("Windows Credential Manager could not be used")]
     Unavailable,
 }
@@ -158,6 +160,7 @@ mod tests {
         let (first, second) = (Secret::new(vec![0, 255, 13, 10]), Secret::random().unwrap());
         keys.set(&name, &first).unwrap();
         let read = keys.get(&name);
+        let about = keys.entry(&name).unwrap().get_attributes();
         keys.set(&name, &second).unwrap();
         let replaced = WindowsKeys::new("Heron test").unwrap().get(&name);
         let other = WindowsKeys::new("Heron other test").unwrap().get(&name);
@@ -165,6 +168,8 @@ mod tests {
         // Before the checks, so a failed test leaves nothing in Windows.
         keys.delete(&name).unwrap();
         assert_eq!(read, Ok(Some(first)));
+        // Kept on this computer. "Enterprise" would copy it to others the person signs in to.
+        assert_eq!(about.unwrap()["persistence"], "Local");
         assert_eq!(replaced, Ok(Some(second)));
         assert_eq!(other, Ok(None));
         assert_eq!(too_long, Err(KeyError::TooLong));

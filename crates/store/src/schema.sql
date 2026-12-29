@@ -1,4 +1,5 @@
 -- Gmail's ids are unsigned 64-bit numbers, stored as the signed number with the same bits.
+-- Rows that belong together name their account too, so the database refuses to mix two accounts. Removing one never touches another's mail.
 -- Times are seconds since 1970 in UTC. A `uid` never changes, also after a resync, so other computers and later features can rely on it.
 
 CREATE TABLE setting (
@@ -30,7 +31,8 @@ CREATE TABLE folder (
   uid_validity INTEGER,
   mod_seq INTEGER,
   changed INTEGER NOT NULL DEFAULT (unixepoch()),
-  UNIQUE (account_id, path)
+  UNIQUE (account_id, path),
+  UNIQUE (id, account_id)
 ) STRICT;
 
 CREATE TABLE conversation (
@@ -40,14 +42,15 @@ CREATE TABLE conversation (
   -- Gmail's own conversation id.
   gmail_id INTEGER,
   changed INTEGER NOT NULL DEFAULT (unixepoch()),
-  UNIQUE (account_id, gmail_id)
+  UNIQUE (account_id, gmail_id),
+  UNIQUE (id, account_id)
 ) STRICT;
 
 CREATE TABLE message (
   id INTEGER PRIMARY KEY,
   uid TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
   account_id INTEGER NOT NULL REFERENCES account ON DELETE CASCADE,
-  conversation_id INTEGER NOT NULL REFERENCES conversation ON DELETE CASCADE,
+  conversation_id INTEGER NOT NULL,
   gmail_id INTEGER,
   -- The Message-ID header, without the angle brackets.
   message_id TEXT,
@@ -60,7 +63,10 @@ CREATE TABLE message (
   size INTEGER NOT NULL,
   headers BLOB NOT NULL,
   changed INTEGER NOT NULL DEFAULT (unixepoch()),
-  UNIQUE (account_id, gmail_id)
+  UNIQUE (account_id, gmail_id),
+  UNIQUE (id, account_id),
+  -- No cascade: a conversation that still has messages cannot be deleted.
+  FOREIGN KEY (conversation_id, account_id) REFERENCES conversation (id, account_id)
 ) STRICT;
 CREATE INDEX message_in_conversation ON message (conversation_id, received);
 CREATE INDEX message_by_message_id ON message (account_id, message_id);
@@ -76,15 +82,18 @@ CREATE INDEX reference_by_target ON reference (refers_to);
 -- The folders a message is in, which can be several.
 CREATE TABLE place (
   id INTEGER PRIMARY KEY,
-  folder_id INTEGER NOT NULL REFERENCES folder ON DELETE CASCADE,
+  account_id INTEGER NOT NULL,
+  folder_id INTEGER NOT NULL,
   -- Null while the server has not given it a number: a move or draft that waits to be sent, or mail kept only on this computer.
   server_uid INTEGER,
-  message_id INTEGER NOT NULL REFERENCES message ON DELETE CASCADE,
+  message_id INTEGER NOT NULL,
   received INTEGER NOT NULL,
   seen INTEGER NOT NULL CHECK (seen IN (0, 1)),
   flagged INTEGER NOT NULL CHECK (flagged IN (0, 1)),
   answered INTEGER NOT NULL CHECK (answered IN (0, 1)),
-  UNIQUE (folder_id, server_uid)
+  UNIQUE (folder_id, server_uid),
+  FOREIGN KEY (folder_id, account_id) REFERENCES folder (id, account_id) ON DELETE CASCADE,
+  FOREIGN KEY (message_id, account_id) REFERENCES message (id, account_id) ON DELETE CASCADE
 ) STRICT;
 CREATE INDEX place_newest ON place (folder_id, received DESC);
 CREATE INDEX place_of_message ON place (message_id);
@@ -95,14 +104,18 @@ CREATE TABLE label (
   account_id INTEGER NOT NULL REFERENCES account ON DELETE CASCADE,
   name TEXT NOT NULL,
   changed INTEGER NOT NULL DEFAULT (unixepoch()),
-  UNIQUE (account_id, name)
+  UNIQUE (account_id, name),
+  UNIQUE (id, account_id)
 ) STRICT;
 
 CREATE TABLE message_label (
-  label_id INTEGER NOT NULL REFERENCES label ON DELETE CASCADE,
-  message_id INTEGER NOT NULL REFERENCES message ON DELETE CASCADE,
+  account_id INTEGER NOT NULL,
+  label_id INTEGER NOT NULL,
+  message_id INTEGER NOT NULL,
   received INTEGER NOT NULL,
-  PRIMARY KEY (label_id, message_id)
+  PRIMARY KEY (label_id, message_id),
+  FOREIGN KEY (label_id, account_id) REFERENCES label (id, account_id) ON DELETE CASCADE,
+  FOREIGN KEY (message_id, account_id) REFERENCES message (id, account_id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX message_label_newest ON message_label (label_id, received DESC);
 CREATE INDEX message_label_of_message ON message_label (message_id);

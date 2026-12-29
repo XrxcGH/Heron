@@ -11,7 +11,7 @@ publish = false
 # Exact, because it is small and new. Read its changes before each update.
 aws-lc-sqlcipher = { version = "=0.1.3", features = ["prebuilt-nasm"] }
 getrandom = "0.4"
-rusqlite = { version = "0.44", features = ["bundled-sqlcipher"] }
+rusqlite = { version = "0.44", features = ["bundled-sqlcipher", "hooks"] }
 thiserror = "2"
 zeroize = "1"
 
