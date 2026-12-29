@@ -15,9 +15,12 @@ body {
   max-width: 100%;
   object-fit: contain;
 }
-/* One that becomes narrower keeps the shape that the message gives it, also while it is not loaded. */
-:where(img[width][height]:not(td img, th img)) {
-  max-height: calc(100vw * attr(height type(<number>)) / attr(width type(<number>)));
+/* One that becomes narrower keeps the shape that the message gives it, also while it is not loaded. Only where both sizes are numbers,
+   and no style gives the height. One that is very narrow is there to make space, and does not grow in height with its width. */
+:where(img[width][height]:not(td img, th img, [width*='%'], [height*='%'], [width*='p' i], [height*='p' i], [width*='*'], [height*='*'], [width=''], [height=''], [width='0'], [height='0'], [style^='height' i], [style*=';height' i], [style*=' height' i])) {
+  height: auto;
+  max-height: calc(1px * attr(height type(<number>)) + 1e6px * max(0, attr(width type(<number>)) - 10));
+  aspect-ratio: attr(width type(<number>)) / attr(height type(<number>));
 }
 a {
   color: var(--accent);

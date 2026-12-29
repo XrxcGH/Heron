@@ -168,8 +168,13 @@ impl Pictures {
 
 /// The root certificates of Mozilla and of this computer. One that cannot be read must not cost the person the others.
 fn roots() -> Vec<Certificate> {
+    usable(with_own(rustls_native_certs::load_native_certs().certs))
+}
+
+/// With those of this computer, which can hold one of a company or a virus scanner.
+fn with_own(computer: Vec<CertificateDer<'static>>) -> impl Iterator<Item = CertificateDer<'static>> {
     let own = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned();
-    usable(own.chain(rustls_native_certs::load_native_certs().certs))
+    own.chain(computer)
 }
 
 fn usable(all: impl Iterator<Item = CertificateDer<'static>>) -> Vec<Certificate> {
@@ -951,12 +956,20 @@ mod tests {
     #[test]
     fn every_root_certificate_works_alone() {
         let roots = roots();
-        assert!(roots.len() >= webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() * 9 / 10);
+        let count = roots.len();
+        assert!(count >= webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() * 9 / 10);
         assert!(Client::builder().tls_certs_only(roots).build().is_ok());
         let one = webpki_root_certs::TLS_SERVER_ROOT_CERTS[0].clone();
         let broken = CertificateDer::from(vec![0x30, 3, 1, 1, 0]);
         let some = usable([broken.clone(), one, broken].into_iter());
         assert_eq!(some.len(), 1);
+        // One that only this computer has.
+        let mozilla = webpki_root_certs::TLS_SERVER_ROOT_CERTS.len();
+        let company = CertificateDer::from(vec![0x30, 0]);
+        let all: Vec<_> = with_own(vec![company.clone()]).collect();
+        assert!(all.len() == mozilla + 1 && all.contains(&company));
+        let computer = rustls_native_certs::load_native_certs().certs;
+        assert_eq!(usable(with_own(computer)).len(), count);
     }
 
     /// A server for `shop.example` with a certificate that `ca` signed.

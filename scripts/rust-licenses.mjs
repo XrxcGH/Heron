@@ -18,6 +18,11 @@ export const MORE_TEXT = {
   'sqlcipher-src': { files: ['sqlcipher/LICENSE-sqlcipher'], license: 'MIT AND BSD-3-Clause' },
   // Only the comments at the top of the file.
   'aws-lc-sqlcipher': { files: ['src/sqlcipher_provider.h'], license: 'MIT AND BSD-3-Clause' },
+  psl: {
+    files: [],
+    license: 'Apache-2.0 AND MPL-2.0',
+    note: 'The endings of domains in it come from the Public Suffix List of Mozilla, under the Mozilla Public License 2.0. Source: https://publicsuffix.org/list/public_suffix_list.dat',
+  },
 };
 
 /**
@@ -80,6 +85,7 @@ function licenseText(crate) {
     }
   });
   for (const name of MORE_TEXT[crate.name]?.files ?? []) texts.push(moreText(name, readFileSync(join(folder, name), 'utf8')));
+  if (MORE_TEXT[crate.name]?.note) texts.push(MORE_TEXT[crate.name].note);
   if (texts.length) return texts.join('\n\n');
   if (SAME_TEXT[crate.name]) return `The license text is the one under ${SAME_TEXT[crate.name]}.`;
   return readdirSync(EXTRA).includes(`${crate.name}.txt`) ? readFileSync(join(EXTRA, `${crate.name}.txt`), 'utf8').trim() : null;
