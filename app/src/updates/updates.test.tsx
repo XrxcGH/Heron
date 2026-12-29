@@ -55,7 +55,7 @@ it('stays quiet until there is something to do', async () => {
   // The button that was clicked stays, so that nobody loses their place.
   say({ is: 'downloading', version: '1.3.0' });
   await barSays('Heron 1.3.0 is downloading.');
-  expect(document.activeElement?.textContent).toBe('Please wait');
+  expect(document.activeElement?.textContent).toBe('Working');
   say({ is: 'broken', version: '1.3.0' });
   await barSays('Heron 1.3.0 could not be downloaded.');
   await bar().getByRole('button', { name: 'Try again' }).click();

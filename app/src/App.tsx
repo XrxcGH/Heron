@@ -567,7 +567,7 @@ export function App() {
         </span>
         {updates?.shows && (updates.action || updates.busy) && (
           <button type="button" className="btn ghost" aria-disabled={updates.busy || undefined} onClick={updates.action?.run}>
-            {updates.action?.label ?? 'Please wait'}
+            {updates.action?.label ?? 'Working'}
           </button>
         )}
         <span>{conversations.length.toLocaleString('en-US')} conversations</span>
