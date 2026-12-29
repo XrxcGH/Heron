@@ -8,13 +8,14 @@
   /* Set from Settings. Every size that holds text grows with it. */
   --text-scale: 1;
 
-  --t-label: calc(12px * var(--text-scale));
-  --t-hint: calc(13px * var(--text-scale));
-  --t-body: calc(14px * var(--text-scale));
-  --t-base: calc(15px * var(--text-scale));
-  --t-h3: calc(17px * var(--text-scale));
-  --t-h2: calc(21px * var(--text-scale));
-  --t-h1: calc(28px * var(--text-scale));
+  /* Whole pixels, because text on a fraction of one is blurry. */
+  --t-label: round(calc(12px * var(--text-scale)), 1px);
+  --t-hint: round(calc(13px * var(--text-scale)), 1px);
+  --t-body: round(calc(14px * var(--text-scale)), 1px);
+  --t-base: round(calc(15px * var(--text-scale)), 1px);
+  --t-h3: round(calc(17px * var(--text-scale)), 1px);
+  --t-h2: round(calc(21px * var(--text-scale)), 1px);
+  --t-h1: round(calc(28px * var(--text-scale)), 1px);
 
   --space-half: 2px;
   --space-1: 4px;
@@ -41,6 +42,11 @@
   --mark-w: 6px;
   /* How far marks move down to sit level with letters. It depends on where the typeface puts its baseline. */
   --mark-drop: 0px;
+
+  /* What lies over what. */
+  --layer-divider: 5;
+  --layer-hint: 10;
+  --layer-menu: 20;
 
   --ease: cubic-bezier(0.2, 0.7, 0.3, 1);
   --dur-fast: 120ms;

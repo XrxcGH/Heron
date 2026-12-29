@@ -1,0 +1,44 @@
+/* The look of a message that says nothing about its own. The tokens of the app come before it. */
+html {
+  background: var(--panel);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--t-base);
+  line-height: 1.5;
+}
+body {
+  margin: 0 !important;
+  overflow-wrap: anywhere;
+}
+img {
+  max-width: 100%;
+}
+a {
+  color: var(--accent);
+}
+a:focus-visible,
+summary:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+blockquote[type='cite'] {
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-3);
+  border-left: 3px solid var(--border-strong);
+}
+.heron-text {
+  white-space: pre-wrap;
+}
+.heron-quoted > summary {
+  width: fit-content;
+  margin-top: var(--space-3);
+  padding: var(--space-half) var(--space-3);
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text-2);
+  font-family: var(--font-ui);
+  font-size: var(--t-hint);
+  font-weight: 600;
+  cursor: pointer;
+}

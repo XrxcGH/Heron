@@ -1,6 +1,55 @@
+mod frame;
+
+use frame::Frames;
+use tauri::{webview::NewWindowResponse, Emitter, Manager, WebviewWindowBuilder};
+
+/// Tauri's own settings for WebView2, which these replace, and one more: no address outside the app can be reached. Pictures come
+/// through Heron. The content policy alone is not enough, because WebView2 can open a connection for a tag that the policy blocks.
+const BROWSER: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --host-resolver-rules=\"MAP * ~NOTFOUND\"";
+/// While Heron is developed, the page comes from a server on this computer.
+const BROWSER_DEV: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --host-resolver-rules=\"MAP * ~NOTFOUND, EXCLUDE localhost\"";
+
 /// Opens the main window and runs until it closes.
 pub fn run() {
     tauri::Builder::default()
+        .manage(Frames::new().expect("Heron could not prepare its picture downloads"))
+        .register_uri_scheme_protocol("mail", |app, request| {
+            app.app_handle().state::<Frames>().document(request.uri().path())
+        })
+        .register_asynchronous_uri_scheme_protocol("pic", |app, request, answer| {
+            let app = app.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let picture = app.state::<Frames>().picture(request.uri().path()).await;
+                answer.respond(picture);
+            });
+        })
+        .invoke_handler(tauri::generate_handler![
+            frame::show_message,
+            frame::hide_message,
+            frame::open_link
+        ])
+        .setup(|app| {
+            let window = app.config().app.windows[0].clone();
+            let handle = app.handle().clone();
+            WebviewWindowBuilder::from_config(app, &window)?
+                .additional_browser_args(if tauri::is_dev() { BROWSER_DEV } else { BROWSER })
+                // The window shows Heron's own page and nothing else.
+                .on_navigation(|url| {
+                    let host = url.host_str().unwrap_or_default();
+                    host == "tauri.localhost"
+                        || (url.scheme() == "tauri" && host == "localhost")
+                        || (tauri::is_dev() && host == "localhost")
+                })
+                // Every link in a message asks for a new window. None ever opens in Heron.
+                .on_new_window(move |url, _| {
+                    if let Some(question) = handle.state::<Frames>().follow(&url) {
+                        let _ = handle.emit_to("main", "link", question);
+                    }
+                    NewWindowResponse::Deny
+                })
+                .build()?;
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("Heron could not start");
 }

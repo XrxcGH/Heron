@@ -147,6 +147,17 @@ pub fn content(headers: &[u8], body: &[u8]) -> Vec<u8> {
     }
 }
 
+/// What a part says it is, in lowercase, such as `text/html`.
+pub(crate) fn kind(headers: &[u8]) -> String {
+    let message = parser().parse_headers(headers);
+    let kind = message
+        .as_ref()
+        .and_then(|message| message.root().root_part().content_type());
+    kind.map_or_else(String::new, |kind| {
+        format!("{}/{}", kind.ctype(), kind.subtype().unwrap_or("")).to_lowercase()
+    })
+}
+
 /// The text of a part, from its headers and its body as it was sent. For the first part, give the headers of the message.
 pub fn text(headers: &[u8], body: &[u8]) -> Text {
     let raw = [headers, body].concat();

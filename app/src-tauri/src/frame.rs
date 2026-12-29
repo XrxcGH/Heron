@@ -1,0 +1,414 @@
+//! Shows a message in a frame that can reach nothing: not the app, not the network, and not another page.
+
+use heron_core::{body, clean, content, parse, Cleaned, Link, Picture, Pictures, Stored};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    thread,
+};
+use tauri::{
+    http::{Response, StatusCode},
+    State,
+};
+use url::Url;
+
+#[cfg(windows)]
+const MAIL: &str = "http://mail.localhost/";
+#[cfg(windows)]
+const PICTURES: &str = "http://pic.localhost/";
+#[cfg(not(windows))]
+const MAIL: &str = "mail://localhost/";
+#[cfg(not(windows))]
+const PICTURES: &str = "pic://localhost/";
+
+/// The same colors and sizes as in the app.
+const TOKENS: &str = include_str!("../../src/theme/tokens.css");
+const STYLE: &str = include_str!("frame.css");
+/// The only script that runs in the frame. It reports how tall the message is, and which link is in use.
+const SCRIPT: &str = include_str!("frame.js");
+/// The policy allows the script by this. A test prints the right one when the script changes.
+const SCRIPT_HASH: &str = "sha256-Coc/lSDF6LZ67JVYzLKMYriBMqx7uS0vA4a2YMani08=";
+/// The oldest one goes away when there are more, if the page forgot to say so.
+const MOST: usize = 1000;
+
+type Answer = Response<Vec<u8>>;
+
+/// How the app looks now. A message without colors of its own follows it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Look {
+    dark: bool,
+    /// The accent color for this mode, such as `#1c1c1c`.
+    accent: String,
+    /// How large text is. 1 is the ordinary size.
+    scale: f32,
+}
+
+/// What the page needs to show a message.
+#[derive(Debug, Clone, Serialize)]
+pub struct Shown {
+    id: u64,
+    address: String,
+    /// The only addresses that the frame may report.
+    links: Vec<Url>,
+    /// Whether pictures from the internet are left out.
+    waiting: bool,
+}
+
+/// A link that opens only after a question, or not at all yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Question {
+    address: Url,
+    /// The other site that its text names.
+    names: Option<String>,
+}
+
+type Inside = Box<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+
+struct Message {
+    id: u64,
+    document: String,
+    pictures: Vec<Picture>,
+    links: Vec<Link>,
+    /// The bytes of a picture inside the message, by its content id.
+    inside: Inside,
+}
+
+pub struct Frames {
+    messages: Mutex<(u64, VecDeque<Arc<Message>>)>,
+    web: heron_net::Pictures,
+}
+
+impl Frames {
+    pub fn new() -> Result<Frames, heron_net::Refused> {
+        Ok(Frames {
+            messages: Mutex::default(),
+            web: heron_net::Pictures::new()?,
+        })
+    }
+
+    fn show(&self, message: &Stored, look: &Look, pictures: bool, inside: Inside) -> Shown {
+        let id = {
+            let mut messages = self.messages.lock().unwrap();
+            messages.0 += 1;
+            messages.0
+        };
+        let body = body(message);
+        let base = format!("{PICTURES}{id}/");
+        let cleaned = clean(
+            &body.html,
+            Pictures {
+                base: &base,
+                remote: pictures,
+            },
+        );
+        let document = document(&cleaned, body.plain.then_some(look));
+        let shown = Shown {
+            id,
+            address: format!("{MAIL}{id}"),
+            links: cleaned.links.iter().map(|link| link.address.clone()).collect(),
+            waiting: cleaned.waiting,
+        };
+        let message = Message {
+            id,
+            document,
+            pictures: cleaned.pictures,
+            links: cleaned.links,
+            inside,
+        };
+        let all = &mut self.messages.lock().unwrap().1;
+        all.push_back(Arc::new(message));
+        if all.len() > MOST {
+            all.pop_front();
+        }
+        shown
+    }
+
+    fn hide(&self, id: u64) {
+        self.messages.lock().unwrap().1.retain(|message| message.id != id);
+    }
+
+    fn find(&self, id: &str) -> Option<Arc<Message>> {
+        let id: u64 = id.parse().ok()?;
+        self.messages
+            .lock()
+            .unwrap()
+            .1
+            .iter()
+            .find(|message| message.id == id)
+            .cloned()
+    }
+
+    /// The page of a message, at `/<id>`.
+    pub fn document(&self, path: &str) -> Answer {
+        let Some(message) = self.find(path.trim_start_matches('/')) else {
+            return nothing();
+        };
+        let app = if tauri::is_dev() {
+            "http://localhost:1430"
+        } else {
+            "http://tauri.localhost tauri://localhost"
+        };
+        let policy = format!(
+            "default-src 'none'; img-src {PICTURES}; style-src 'unsafe-inline'; script-src '{SCRIPT_HASH}'; form-action 'none'; base-uri 'none'; frame-ancestors {app}; sandbox allow-scripts allow-popups"
+        );
+        answer(
+            "text/html; charset=utf-8",
+            message.document.clone().into_bytes(),
+            Some(policy),
+        )
+    }
+
+    /// A picture of a message, at `/<id>/<number>`.
+    pub async fn picture(&self, path: &str) -> Answer {
+        let found = path.trim_start_matches('/').split_once('/').and_then(|(id, number)| {
+            let message = self.find(id)?;
+            let picture = message.pictures.get(number.parse::<usize>().ok()?)?.clone();
+            Some((message, picture))
+        });
+        let picture = match found {
+            Some((_, Picture::Remote(address))) => self.web.fetch(&address).await.ok(),
+            Some((message, Picture::Inside(id))) => (message.inside)(&id).and_then(heron_net::Picture::from_bytes),
+            None => None,
+        };
+        picture.map_or_else(nothing, |picture| answer(picture.kind, picture.bytes, None))
+    }
+
+    /// The link that a message holds, if it still shows. Anything else never opens.
+    fn link(&self, address: &Url) -> Option<Question> {
+        let messages = self.messages.lock().unwrap();
+        let mut same = messages
+            .1
+            .iter()
+            .flat_map(|message| &message.links)
+            .filter(|link| link.address == *address)
+            .peekable();
+        same.peek()?;
+        // If one of them misleads, all of them ask, because it is not known which one was used.
+        Some(Question {
+            address: address.clone(),
+            names: same.find_map(|link| link.names.clone()),
+        })
+    }
+
+    /// Opens a link in the default browser, or returns what to ask first.
+    pub fn follow(&self, address: &Url) -> Option<Question> {
+        let question = self.link(address)?;
+        if question.names.is_some() || !on_the_web(address) {
+            return Some(question);
+        }
+        open_in_browser(address.clone());
+        None
+    }
+}
+
+fn on_the_web(address: &Url) -> bool {
+    matches!(address.scheme(), "http" | "https")
+}
+
+/// On a thread of its own, because Windows can take seconds to start a browser.
+fn open_in_browser(address: Url) {
+    thread::spawn(move || {
+        let _ = open::that_detached(address.as_str());
+    });
+}
+
+fn answer(kind: &str, bytes: Vec<u8>, policy: Option<String>) -> Answer {
+    let mut answer = Response::builder()
+        .header("Content-Type", kind)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Referrer-Policy", "no-referrer")
+        // Otherwise WebView2 would keep mail on the disk, where it is not encrypted.
+        .header("Cache-Control", "no-store");
+    if let Some(policy) = policy {
+        answer = answer.header("Content-Security-Policy", policy);
+    }
+    answer.body(bytes).unwrap_or_default()
+}
+
+fn nothing() -> Answer {
+    let mut answer = answer("text/plain", vec![], None);
+    *answer.status_mut() = StatusCode::NOT_FOUND;
+    answer
+}
+
+/// `look` is for a message without colors of its own. Any other one is shown on white, which is what its sender saw.
+fn document(message: &Cleaned, look: Option<&Look>) -> String {
+    let (theme, own) = look.and_then(own_look).unwrap_or(("light", String::new()));
+    let Cleaned { html, css, body, .. } = message;
+    let body = body.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+    // The box holds what floats, scrolls what is too wide, and is exactly as tall as the message.
+    format!(
+        "<!doctype html><html data-theme=\"{theme}\" style=\"{own}\"><head><meta charset=\"utf-8\"><style>{TOKENS}{STYLE}</style><style>{css}</style><style>html,body{{height:auto!important;min-height:0!important}}</style></head><body style=\"{body}\"><div style=\"overflow:auto hidden\">{html}</div><script>{SCRIPT}</script></body></html>"
+    )
+}
+
+fn own_look(Look { dark, accent, scale }: &Look) -> Option<(&'static str, String)> {
+    let color = accent.len() == 7 && accent.starts_with('#') && accent[1..].bytes().all(|b| b.is_ascii_hexdigit());
+    let theme = if *dark { "dark" } else { "light" };
+    (color && (0.5..=3.0).contains(scale)).then(|| (theme, format!("--accent:{accent};--text-scale:{scale}")))
+}
+
+/// Prepares a message for its frame. For now the page gives the message itself, because there is only sample mail.
+#[tauri::command(async)]
+pub fn show_message(frames: State<Frames>, raw: String, look: Look, pictures: bool) -> Shown {
+    let message = parse(raw.as_bytes()).stored;
+    let inside = message.clone();
+    let find = move |id: &str| {
+        let part = inside
+            .parts
+            .iter()
+            .find(|part| part.attachment.as_ref().and_then(|a| a.content_id.as_deref()) == Some(id))?;
+        Some(content(&part.headers, part.body.as_deref()?))
+    };
+    frames.show(&message, &look, pictures, Box::new(find))
+}
+
+#[tauri::command]
+pub fn hide_message(frames: State<Frames>, id: u64) {
+    frames.hide(id);
+}
+
+/// Opens a link after the person was asked. The address must still be in a message that shows.
+#[tauri::command]
+pub fn open_link(frames: State<Frames>, address: Url) {
+    if on_the_web(&address) && frames.link(&address).is_some() {
+        open_in_browser(address);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{prelude::BASE64_STANDARD, Engine};
+    use sha2::{Digest, Sha256};
+    use tauri::async_runtime::block_on;
+
+    fn look() -> Look {
+        Look {
+            dark: true,
+            accent: "#ffcc00".into(),
+            scale: 1.25,
+        }
+    }
+
+    fn show(frames: &Frames, raw: &str, pictures: bool) -> Shown {
+        let gif = |id: &str| (id == "a@x").then(|| b"GIF89a\x01\0\x01\0".to_vec());
+        frames.show(&parse(raw.as_bytes()).stored, &look(), pictures, Box::new(gif))
+    }
+
+    fn html(body: &str) -> String {
+        format!("Content-Type: text/html\r\n\r\n{body}")
+    }
+
+    fn page(frames: &Frames, shown: &Shown) -> String {
+        String::from_utf8(frames.document(&format!("/{}", shown.id)).into_body()).unwrap()
+    }
+
+    #[test]
+    fn the_policy_allows_only_our_script() {
+        let hash = format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(SCRIPT)));
+        assert_eq!(SCRIPT_HASH, hash);
+        let frames = Frames::new().unwrap();
+        let shown = show(&frames, &html("<script>bad()</script>Hi"), true);
+        let answer = frames.document(&format!("/{}", shown.id));
+        let policy = answer.headers()["Content-Security-Policy"].to_str().unwrap();
+        assert!(
+            policy.starts_with("default-src 'none'; ") && policy.contains(&hash) && !policy.contains("same-origin"),
+            "{policy}"
+        );
+        assert_eq!(answer.headers()["Cache-Control"], "no-store");
+        assert!(!page(&frames, &shown).contains("bad()"));
+    }
+
+    #[test]
+    fn a_message_is_gone_after_it_is_hidden() {
+        let frames = Frames::new().unwrap();
+        let shown = show(&frames, &html("<a href=https://example.com/a>x</a>"), true);
+        let address: Url = "https://example.com/a".parse().unwrap();
+        assert!(frames.link(&address).is_some());
+        frames.hide(shown.id);
+        assert!(frames.link(&address).is_none());
+        for path in [
+            format!("/{}", shown.id),
+            "/".into(),
+            "/x".into(),
+            "/99".into(),
+            "/../1".into(),
+        ] {
+            assert_eq!(frames.document(&path).status(), 404, "{path}");
+        }
+        for _ in 0..MOST + 5 {
+            show(&frames, "x", true);
+        }
+        assert_eq!(frames.messages.lock().unwrap().1.len(), MOST);
+    }
+
+    #[test]
+    fn only_the_pictures_of_a_message_are_served() {
+        let frames = Frames::new().unwrap();
+        let raw = html("<img src=cid:a@x><img src=cid:gone><img src=http://127.0.0.1/a.png>");
+        let shown = show(&frames, &raw, true);
+        assert!(!shown.waiting);
+        let get = |number: &str| block_on(frames.picture(&format!("/{}/{number}", shown.id)));
+        assert_eq!(
+            (get("0").status().as_u16(), &get("0").headers()["Content-Type"]),
+            (200, &"image/gif".parse().unwrap())
+        );
+        for number in ["1", "2", "3", "-1", "", "0/0"] {
+            assert_eq!(get(number).status(), 404, "{number}");
+        }
+        assert!(show(&frames, &raw, false).waiting);
+    }
+
+    #[test]
+    fn a_link_asks_when_its_text_names_another_site() {
+        let frames = Frames::new().unwrap();
+        let at = |address: &str| address.parse::<Url>().unwrap();
+        let shown = show(
+            &frames,
+            &html("<a href=https://bad.example/>bank.example</a><a href=mailto:ana@example.com>Ana</a>"),
+            true,
+        );
+        assert_eq!(shown.links.len(), 2);
+        let question = |address: &str, names: Option<&str>| Question {
+            address: at(address),
+            names: names.map(str::to_string),
+        };
+        assert_eq!(
+            frames.follow(&at("https://bad.example/")),
+            Some(question("https://bad.example/", Some("bank.example")))
+        );
+        assert_eq!(
+            frames.follow(&at("mailto:ana@example.com")),
+            Some(question("mailto:ana@example.com", None))
+        );
+        // Nothing asks and nothing opens for an address that no message holds.
+        for other in ["https://bad.example/x", "file:///c:/windows", "http://mail.localhost/1"] {
+            assert!(
+                frames.link(&at(other)).is_none() && frames.follow(&at(other)).is_none(),
+                "{other}"
+            );
+        }
+        // The same address without a misleading text, in another message.
+        show(&frames, &html("<a href=https://bad.example/>Read more</a>"), true);
+        assert!(frames.follow(&at("https://bad.example/")).unwrap().names.is_some());
+    }
+
+    #[test]
+    fn plain_text_follows_the_look_of_the_app_and_html_does_not() {
+        let frames = Frames::new().unwrap();
+        let plain = show(&frames, "Content-Type: text/plain\r\n\r\nHi", true);
+        assert!(
+            page(&frames, &plain).contains("<html data-theme=\"dark\" style=\"--accent:#ffcc00;--text-scale:1.25\">")
+        );
+        let own = show(&frames, &html("<body style='color:red\"><script>'>Hi"), true);
+        assert!(
+            page(&frames, &own).contains("<html data-theme=\"light\" style=\"\">")
+                && !page(&frames, &own).contains("\"><script>'")
+        );
+        let mut bad = look();
+        bad.accent = "#fff\"><b".into();
+        assert_eq!(own_look(&bad), None);
+    }
+}

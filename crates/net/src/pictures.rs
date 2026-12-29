@@ -28,6 +28,13 @@ pub struct Picture {
     pub bytes: Vec<u8>,
 }
 
+impl Picture {
+    /// `None` if the bytes are not a picture.
+    pub fn from_bytes(bytes: Vec<u8>) -> Option<Picture> {
+        kind(&bytes).map(|kind| Picture { kind, bytes })
+    }
+}
+
 /// These never hold the address, because errors end up in logs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Refused {
@@ -133,10 +140,7 @@ impl Pictures {
                 return Err(Refused::NotPicture);
             }
         }
-        Ok(Picture {
-            kind: kind(&bytes).ok_or(Refused::NotPicture)?,
-            bytes,
-        })
+        Picture::from_bytes(bytes).ok_or(Refused::NotPicture)
     }
 }
 

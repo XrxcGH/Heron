@@ -15,7 +15,16 @@ crate-type = ["rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+heron-core = { path = "../../crates/core" }
+heron-net = { path = "../../crates/net" }
+open = { version = "5", features = ["shellexecute-on-windows"] }
+serde = { version = "1", features = ["derive"] }
 tauri = { version = "2", features = [] }
+url = { version = "2", features = ["serde"] }
+
+[dev-dependencies]
+base64 = "0.22"
+sha2 = "0.10"
 
 [lints]
 workspace = true

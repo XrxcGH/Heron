@@ -49,6 +49,11 @@ export const ROWS: Record<RowId, { title: string; about: string; words: string }
     about: 'What each row shows. Account marks and names appear where accounts are combined.',
     words: 'preview snippet stripe rows details',
   },
+  pictures: {
+    title: 'Pictures in messages',
+    about: 'Loading a picture can tell the sender that you opened a message. In Spam, Heron always asks first.',
+    words: 'images remote tracking privacy load block',
+  },
   layout: {
     title: 'Layout',
     about: 'Drag a pane by its grip to move it, and a divider to resize it. The View menu shows and hides panes.',

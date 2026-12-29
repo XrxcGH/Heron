@@ -625,10 +625,19 @@ fn clean_css(css: &str, find: &dyn Fn(&str) -> Option<String>) -> String {
 }
 
 fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String>, depth: usize) {
+    // How much of `position:` was just read.
+    let mut position = 0;
     loop {
         let start = css.position();
         let Ok(token) = css.next_including_whitespace_and_comments().cloned() else {
             return;
+        };
+        let before = position;
+        position = match (&token, before) {
+            (Css::WhiteSpace(_) | Css::Comment(_), _) => before,
+            (Css::Ident(name), _) if name.eq_ignore_ascii_case("position") => 1,
+            (Css::Colon, 1) => 2,
+            _ => 0,
         };
         let picture = |address: &str| find(address).map_or("none".to_string(), |url| format!("url(\"{url}\")"));
         let close = match &token {
@@ -644,6 +653,21 @@ fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String
                         break;
                     }
                 }
+                continue;
+            }
+            // So that nothing lies on top of other text, or outside the message.
+            Css::Ident(name)
+                if before == 2
+                    && ["absolute", "fixed", "sticky"]
+                        .iter()
+                        .any(|value| name.eq_ignore_ascii_case(value)) =>
+            {
+                out.push_str("static");
+                continue;
+            }
+            // The frame is as tall as the message. A message as tall as its frame would grow forever.
+            Css::Dimension { value, unit, .. } if of_the_window(unit) => {
+                let _ = write!(out, "{}px", value * 8.0);
                 continue;
             }
             Css::UnquotedUrl(address) => {
@@ -693,6 +717,13 @@ fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String
         }
         out.push(close);
     }
+}
+
+/// Whether a length depends on how tall the window is. One percent of an ordinary window is 8 pixels.
+fn of_the_window(unit: &str) -> bool {
+    let unit = unit.to_ascii_lowercase();
+    let unit = unit.strip_prefix(['s', 'l', 'd']).unwrap_or(&unit);
+    ["vh", "vb", "vi", "vmin", "vmax"].contains(&unit)
 }
 
 /// Plain text as HTML, with its links and its quotes. Clean the result like any other HTML.
@@ -960,6 +991,16 @@ mod tests {
         assert_eq!(
             names("mailto:ana@bad.example.net", "ana@example.com").as_deref(),
             Some("example.com")
+        );
+    }
+
+    #[test]
+    fn a_message_stays_in_its_place_and_cannot_grow_with_its_frame() {
+        let result = cleaned("<style>.fixed, .a { position : FIXED; height: 100vh; margin: -1.5dvh 2vw } @media print { b { position:/**/sticky!important } }</style><p style='position:absolute;top:0;min-height:50svh'>x</p><p style='position:relative'>x</p>");
+        assert_eq!(result.css, ".fixed, .a { position : static; height: 800px; margin: -12px 2vw } @media print { b { position:static!important } }");
+        assert_eq!(
+            result.html,
+            "<p style=\"position:static;top:0;min-height:400px\">x</p><p style=\"position:relative\">x</p>"
         );
     }
 

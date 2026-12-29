@@ -1,0 +1,98 @@
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { readReport, type Frames, type Look, type Shown } from './frames';
+
+type Props = {
+  frames: Frames;
+  /** The whole message as it was sent. */
+  raw: string;
+  /** What a screen reader calls the frame. */
+  title: string;
+  /** Whether pictures from the internet wait for a click. */
+  askPictures: boolean;
+  /** After the message got taller or shorter. */
+  onSize?(): void;
+};
+
+/** The look of the app now, as text, so that equal looks are equal. */
+function readLook(): string {
+  const root = document.documentElement;
+  const value = (name: string) => getComputedStyle(root).getPropertyValue(name).trim();
+  const look: Look = { dark: root.getAttribute('data-theme') === 'dark', accent: value('--accent'), scale: Number(value('--text-scale')) || 1 };
+  return JSON.stringify(look);
+}
+
+function watchLook(changed: () => void): () => void {
+  const observer = new MutationObserver(changed);
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'style'] });
+  return () => observer.disconnect();
+}
+
+/** Shows a message exactly as tall as it is. Nothing in it can reach the app or the internet. */
+export function MessageFrame({ frames, raw, title, askPictures, onSize }: Props) {
+  const look = useSyncExternalStore(watchLook, readLook);
+  const [allowed, setAllowed] = useState(false);
+  const [shown, setShown] = useState<Shown | 'failed' | null>(null);
+  const [height, setHeight] = useState(0);
+  const [link, setLink] = useState<string | null>(null);
+  const frame = useRef<HTMLIFrameElement>(null);
+  const pictures = allowed || !askPictures;
+
+  useEffect(() => {
+    let current = true;
+    let id: number | null = null;
+    frames.show(raw, JSON.parse(look) as Look, pictures).then(
+      (next) => {
+        if (!current) return frames.hide(next.id);
+        id = next.id;
+        setLink(null);
+        setShown(next);
+      },
+      () => current && setShown('failed'),
+    );
+    return () => {
+      current = false;
+      if (id !== null) frames.hide(id);
+    };
+  }, [frames, raw, look, pictures]);
+
+  const links = shown && shown !== 'failed' ? shown.links : null;
+  useEffect(() => {
+    if (!links) return;
+    const listen = (event: MessageEvent) => {
+      // Other frames can send messages too, so only this one counts.
+      if (!frame.current || event.source !== frame.current.contentWindow) return;
+      const report = readReport(event.data, links);
+      if (report && 'height' in report) setHeight(report.height);
+      else if (report) setLink(report.link);
+    };
+    window.addEventListener('message', listen);
+    return () => window.removeEventListener('message', listen);
+  }, [links]);
+
+  const sized = useRef(onSize);
+  useEffect(() => {
+    sized.current = onSize;
+  });
+  useLayoutEffect(() => sized.current?.(), [height]);
+
+  if (shown === 'failed') return <p role="alert">Heron could not show this message. Close it, and open it again.</p>;
+  return (
+    <>
+      {shown?.waiting && (
+        <div className="message-pictures">
+          <p>Pictures from the internet are not shown. Loading them can tell the sender that you opened this message.</p>
+          <button type="button" className="btn" onClick={() => setAllowed(true)}>
+            Show pictures
+          </button>
+        </div>
+      )}
+      {shown && <iframe key={shown.address} ref={frame} className="message-frame" title={title} src={shown.address} sandbox="allow-scripts allow-popups" referrerPolicy="no-referrer" style={{ height }} />}
+      {link !== null && (
+        // The screen reader says the link itself.
+        <div className="link-address cut" aria-hidden="true">
+          {link}
+        </div>
+      )}
+    </>
+  );
+}

@@ -24,7 +24,21 @@ const SENDERS: Record<Exclude<Tab, 'people'>, Person[]> = {
   promotions: ['Corner Books', 'Trailhead Outfitters', 'Bean and Leaf'].map((n) => person(n, 'example.net')),
 };
 
-type Text = { subject: string; body: string[]; reply?: string[]; file?: string };
+type Text = { subject: string; body: string[]; reply?: string[]; file?: string; raw?: string };
+
+/** A newsletter as it is really sent, with a table, colors, links, and a picture. */
+const NEWSLETTER = `Content-Type: text/html; charset=utf-8
+
+<body style="margin:0;background:#f1ede4"><style>.card td { padding: 14px 24px }</style>
+<table width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:24px 12px">
+<table class="card" width="560" cellspacing="0" style="max-width:100%;background:#ffffff;border-radius:8px">
+<tr><td style="background:#3f4a2b;color:#ffffff;border-radius:8px 8px 0 0;font:700 22px Georgia,serif">Weekly Garden</td></tr>
+<tr><td><h2 style="margin:0 0 8px;font:700 20px Georgia,serif">What to plant this month</h2>
+<p style="margin:0 0 12px">Cool nights are good for greens. Here are five that do well in small beds.</p>
+<ul style="margin:0 0 12px"><li>Kale</li><li>Spinach</li><li>Chard</li><li>Arugula</li><li>Mustard greens</li></ul>
+<p style="margin:0"><a href="https://example.org/planting" style="color:#3f4a2b">Read the planting guide</a></p></td></tr>
+<tr><td style="color:#595959;font-size:13px">Questions? Write to <a href="mailto:weekly.garden@example.org" style="color:#595959">weekly.garden@example.org</a>, or see <a href="https://example.net/click?id=7" style="color:#595959">example.org</a>.</td></tr>
+</table></td></tr></table></body>`;
 const TEXTS: Record<Tab, Text[]> = {
   people: [
     {
@@ -64,7 +78,7 @@ const TEXTS: Record<Tab, Text[]> = {
     { subject: 'A folder was shared with you', body: ['Ana Torres shared the folder Summer exhibit with you.'] },
   ],
   newsletters: [
-    { subject: 'What to plant this month', body: ['Cool nights are good for greens. Here are five that do well in small beds.'] },
+    { subject: 'What to plant this month', body: ['Cool nights are good for greens. Here are five that do well in small beds.'], raw: NEWSLETTER },
     { subject: 'Five short reads for the weekend', body: ['A quiet collection this week, from tide pools to train maps.'] },
     { subject: 'A birdhouse from one board', body: ['One board, eight cuts, and an afternoon.'] },
   ],
@@ -122,6 +136,7 @@ export function sampleMail(count: number, now: number): Mailbox {
         to: [fromMe ? other : me],
         date: date - (length - 1 - m) * 190 * MINUTE,
         body,
+        ...(text.raw ? { raw: text.raw } : {}),
         ...(m > 0 ? { quoted: messages[m - 1]!.body } : {}),
         ...(m === 0 && text.file ? { attachment: { name: text.file, size: `${20 + (index % 900)} KB` } } : {}),
         read: !(last && unread),
