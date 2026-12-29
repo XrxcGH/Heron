@@ -83,7 +83,7 @@ CREATE TABLE reference (
   PRIMARY KEY (message_id, refers_to),
   FOREIGN KEY (message_id, account_id) REFERENCES message (id, account_id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX reference_by_target ON reference (account_id, refers_to);
+CREATE INDEX reference_by_target ON reference (refers_to, account_id);
 
 -- The folders a message is in, which can be several.
 CREATE TABLE place (

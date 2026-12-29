@@ -614,7 +614,7 @@ mod tests {
             .open(dir.path().join(COPY))
             .unwrap();
         let release = std::thread::spawn(move || {
-            sleep(3 * PAUSE);
+            sleep(PAUSE);
             drop(held);
         });
         open(dir.path(), &keys, &[UPGRADES[0], "CREATE TABLE added (a)"]).unwrap();
