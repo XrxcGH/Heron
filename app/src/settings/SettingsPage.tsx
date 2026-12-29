@@ -218,8 +218,9 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
               <Choice label="Updates" options={UPDATES} value={settings.updates} name={(option) => UPDATE_NAMES[option]} onChange={(choice) => onChange({ updates: choice })} />
               {updates && (
                 <div className="updates-now">
-                  <p role="status">{updates.words}</p>
-                  <button type="button" className="btn" onClick={updates.action?.run ?? updates.check}>
+                  {/* The status bar says it when it shows it. */}
+                  <p role={updates.shows ? undefined : 'status'}>{updates.words}</p>
+                  <button type="button" className="btn" aria-disabled={updates.busy || undefined} onClick={() => !updates.busy && (updates.action?.run ?? updates.check)()}>
                     {updates.action?.label ?? 'Check now'}
                   </button>
                 </div>

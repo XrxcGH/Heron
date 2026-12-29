@@ -565,9 +565,9 @@ export function App() {
         <span role="status" className="cut">
           {updates?.shows ? updates.words : 'Sample mail. Heron is not connected to any account.'}
         </span>
-        {updates?.shows && updates.action && (
-          <button type="button" className="btn ghost" onClick={updates.action.run}>
-            {updates.action.label}
+        {updates?.shows && (updates.action || updates.busy) && (
+          <button type="button" className="btn ghost" aria-disabled={updates.busy || undefined} onClick={updates.action?.run}>
+            {updates.action?.label ?? 'Please wait'}
           </button>
         )}
         <span>{conversations.length.toLocaleString('en-US')} conversations</span>

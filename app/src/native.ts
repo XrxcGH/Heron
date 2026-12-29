@@ -26,7 +26,7 @@ export const frames: Frames | null = inApp
 export const updates: Updates | null = inApp
   ? {
       choose: (choice) => invoke('choose_updates', { choice }),
-      check: () => invoke('check_for_updates', {}),
+      check: () => void invoke('check_for_updates', {}),
       download: () => void invoke('download_update', {}),
       restart: () => void invoke('restart_to_update', {}),
       onProgress: (changed) => onEvent<Progress>('update', changed),

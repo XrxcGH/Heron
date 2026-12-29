@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ITEMS } from './checklist.mjs';
 
-export const SOURCES = ['app', 'crates', 'scripts', '.cargo', 'Cargo.toml', 'Cargo.lock', 'package.json', 'package-lock.json', 'rust-toolchain.toml', 'LICENSE', 'NOTICE'];
+export const SOURCES = ['app', 'crates', 'scripts', '.github', '.cargo', 'Cargo.toml', 'Cargo.lock', 'package.json', 'package-lock.json', 'rust-toolchain.toml', 'LICENSE', 'NOTICE'];
 
 /** One id for all the committed files that the app is built from. */
 export function appId(repo = '.') {

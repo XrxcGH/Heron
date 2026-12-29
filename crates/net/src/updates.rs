@@ -2,7 +2,7 @@
 
 use crate::web;
 use reqwest::{redirect::Policy, ClientBuilder};
-use std::io;
+use std::{io, time::Duration};
 use url::Url;
 
 /// The releases of Heron, and nothing else on GitHub.
@@ -10,6 +10,8 @@ const RELEASES: &str = "/XrxcGH/Heron/releases/";
 /// Where GitHub sends a download on to.
 const FILES: &[&str] = &["release-assets.githubusercontent.com", "objects.githubusercontent.com"];
 const REDIRECTS: usize = 5;
+/// A download that brings nothing for this long has broken off.
+const SILENCE: Duration = Duration::from_secs(30);
 
 /// Whether an address is one that a release can start from.
 pub fn is_release(address: &Url) -> bool {
@@ -31,6 +33,7 @@ pub fn is_from_github(address: &Url) -> bool {
 pub fn update_client(start: ClientBuilder, allowed: fn(&Url) -> bool) -> ClientBuilder {
     web::with_roots(start)
         .user_agent("Heron")
+        .read_timeout(SILENCE)
         .referer(false)
         .redirect(Policy::custom(move |next| {
             if next.previous().len() > REDIRECTS || !allowed(next.url()) {

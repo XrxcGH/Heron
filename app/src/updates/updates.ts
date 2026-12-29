@@ -4,14 +4,13 @@ import type { Settings } from '../settings/settings';
 
 /** Where an update is. The app sends this. */
 export type Progress =
-  | { is: 'unknown' | 'checking' | 'newest' | 'failed' }
-  | { is: 'offered' | 'downloading' | 'ready'; version: string };
+  | { is: 'unknown' | 'unable' | 'checking' | 'newest' | 'unchecked' }
+  | { is: 'offered' | 'downloading' | 'ready' | 'broken'; version: string };
 
 export type Updates = {
   /** Tells the app what the person chose. Answers with where things are now. */
   choose(choice: Settings['updates']): Promise<Progress>;
-  /** Answers `false` if this build cannot update itself. */
-  check(): Promise<boolean>;
+  check(): void;
   download(): void;
   restart(): void;
   onProgress(changed: (progress: Progress) => void): () => void;
@@ -19,19 +18,24 @@ export type Updates = {
 
 const WORDS: Record<Progress['is'], (version: string) => string> = {
   unknown: () => 'Not checked yet.',
+  unable: () => 'This build of Heron does not update itself.',
   checking: () => 'Looking for a newer Heron.',
   newest: () => 'This is the newest Heron.',
   offered: (version) => `Heron ${version} is available.`,
   downloading: (version) => `Heron ${version} is downloading.`,
-  ready: (version) => `Heron ${version} is ready. It installs when you quit.`,
-  failed: () => 'The update did not work. Check your connection and try again.',
+  ready: (version) => `Heron ${version} is ready. Restart or quit Heron to install it.`,
+  unchecked: () => 'Heron could not look for updates. Check your connection and try again.',
+  broken: (version) => `Heron ${version} could not be downloaded. Check your connection and try again.`,
 };
-const NO_UPDATES = 'This build of Heron does not update itself.';
+/** How long the status bar shows an answer that needs nothing from the person. Settings keeps showing it. */
+const ANSWER_TIME = 10_000;
 
 export type UpdateState = {
   words: string;
   /** What the person can do now. */
   action: { label: string; run(): void } | null;
+  /** Whether Heron is busy, so that nothing can be done now. */
+  busy: boolean;
   /** Whether this belongs in the status bar: there is something to do, or the person asked. */
   shows: boolean;
   check(): void;
@@ -41,25 +45,37 @@ export type UpdateState = {
 export function useUpdates(choice: Settings['updates']): UpdateState | null {
   const [progress, setProgress] = useState<Progress>({ is: 'unknown' });
   const [asked, setAsked] = useState(false);
-  const [able, setAble] = useState(true);
   useEffect(() => updates?.onProgress(setProgress), []);
   // An answer can arrive after newer news.
   useEffect(() => void updates?.choose(choice).then((now) => setProgress((heard) => (heard.is === 'unknown' ? now : heard))), [choice]);
+  const answered = asked && (progress.is === 'newest' || progress.is === 'unable');
+  useEffect(() => {
+    if (!answered) return;
+    const timer = setTimeout(() => setAsked(false), ANSWER_TIME);
+    return () => clearTimeout(timer);
+  }, [answered]);
   if (!updates) return null;
   const app = updates;
 
   const check = () => {
     setAsked(true);
-    void app.check().then(setAble);
+    app.check();
+  };
+  // Shows how it goes too, and not only that there is something to do.
+  const download = () => {
+    setAsked(true);
+    app.download();
   };
   const actions: Partial<Record<Progress['is'], UpdateState['action']>> = {
-    offered: { label: 'Download', run: app.download },
+    offered: { label: 'Download', run: download },
+    broken: { label: 'Try again', run: download },
     ready: { label: 'Restart to update', run: app.restart },
   };
   return {
-    words: able ? WORDS[progress.is]('version' in progress ? progress.version : '') : NO_UPDATES,
+    words: WORDS[progress.is]('version' in progress ? progress.version : ''),
     action: actions[progress.is] ?? null,
-    shows: progress.is in actions || (asked && (!able || progress.is !== 'unknown')),
+    busy: progress.is === 'checking' || progress.is === 'downloading',
+    shows: progress.is === 'offered' || progress.is === 'ready' || (asked && progress.is !== 'unknown'),
     check,
   };
 }

@@ -3,15 +3,20 @@
 use heron_net::updates::{is_from_github, is_release, update_client};
 use serde::{Deserialize, Serialize};
 use std::{
+    future::{poll_fn, Future},
+    mem,
+    pin::pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
     },
+    task::Poll,
+    thread,
     time::{Duration, SystemTime},
 };
 use tauri::{async_runtime::spawn, AppHandle, Emitter, Manager, Runtime, State};
 use tauri_plugin_updater::{Error, Update, UpdaterExt};
-use tokio::time::sleep;
+use tokio::{sync::Notify, time::sleep};
 use url::Url;
 
 /// Lets the window open and mail load first.
@@ -36,9 +41,11 @@ pub enum Choice {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "is", rename_all = "lowercase")]
 pub enum Progress {
-    /// This build was not made for updates, or nothing was checked yet.
+    /// Nothing was checked yet.
     #[default]
     Unknown,
+    /// This build was not made for updates.
+    Unable,
     Checking,
     Newest,
     Offered {
@@ -50,15 +57,32 @@ pub enum Progress {
     Ready {
         version: String,
     },
-    Failed,
+    /// Heron could not look for a newer version.
+    Unchecked,
+    /// The download broke off, or the signature is wrong.
+    Broken {
+        version: String,
+    },
+}
+
+/// A newer version.
+struct Found {
+    update: Update,
+    /// Once it is here and its signature is right.
+    installer: Option<Vec<u8>>,
+    /// Whether the person asked for this version, so that it installs with every choice.
+    asked: bool,
 }
 
 #[derive(Default)]
 pub struct Updates {
     choice: Mutex<Choice>,
+    /// Wakes a download when the choice changes.
+    changed: Notify,
     progress: Mutex<Progress>,
-    /// The newest one that was found, and its installer once that is here.
-    found: Mutex<Option<(Update, Option<Vec<u8>>)>>,
+    found: Mutex<Option<Found>>,
+    /// When Heron last looked or downloaded, and whether that worked.
+    last: Mutex<Option<(SystemTime, bool)>>,
     /// One check or download at a time.
     turn: tokio::sync::Mutex<()>,
     started: AtomicBool,
@@ -76,8 +100,15 @@ struct Source {
 }
 
 impl Source {
-    /// `None` in a build without the key, such as one from a developer's own computer.
+    /// `None` in a build that is not a release, such as one from a developer's own computer.
     fn of<R: Runtime>(app: &AppHandle<R>) -> Option<Source> {
+        // Only the Build workflow sets this, on main.
+        option_env!("HERON_UPDATES").filter(|on| *on == "on")?;
+        Source::from_settings(app)
+    }
+
+    /// `None` until the owner has made the key.
+    fn from_settings<R: Runtime>(app: &AppHandle<R>) -> Option<Source> {
         let updater = app.config().plugins.0.get("updater")?;
         let key = updater.get("pubkey")?.as_str().filter(|key| !key.is_empty())?;
         Some(Source {
@@ -114,103 +145,151 @@ impl Updates {
         let _ = app.emit_to("main", "update", next);
     }
 
-    fn has(&self, version: &str) -> bool {
-        let found = self.found.lock().unwrap();
-        matches!(&*found, Some((update, Some(_))) if update.version == version)
+    /// Whether the person wants this version without another question.
+    fn wants(&self, asked: bool) -> bool {
+        asked || *self.choice.lock().unwrap() == Choice::Auto
     }
 
-    /// Looks for a newer version, and downloads it if the person wants that. Returns whether it worked.
-    async fn check<R: Runtime>(&self, app: &AppHandle<R>, source: &Source) -> bool {
+    /// Looks for a newer version, and downloads it if the person wants that.
+    async fn check<R: Runtime>(&self, app: &AppHandle<R>, source: &Source) {
         // The one that runs already gives the answer.
-        let Ok(_turn) = self.turn.try_lock() else {
-            return true;
-        };
-        let before = self.progress.lock().unwrap().clone();
-        let ready = matches!(before, Progress::Ready { .. });
-        // One that is ready stays ready until a newer one is.
-        if !ready {
+        let Ok(_turn) = self.turn.try_lock() else { return };
+        // One that was found stays until there is an answer.
+        let had = self.found.lock().unwrap().is_some();
+        if !had {
             self.say(app, Progress::Checking);
         }
-        let update = match source.look(app).await {
-            Ok(Some(update)) if !self.has(&update.version) => update,
-            Ok(Some(_)) => return true,
+        let result = source.look(app).await;
+        self.note(result.is_ok());
+        match result {
+            Ok(Some(update)) => {
+                let version = update.version.clone();
+                let same = matches!(&*self.found.lock().unwrap(), Some(found) if found.update.version == version);
+                if !same {
+                    *self.found.lock().unwrap() = Some(Found {
+                        update,
+                        installer: None,
+                        asked: false,
+                    });
+                    self.say(app, Progress::Offered { version });
+                }
+                self.fetch(app).await;
+            }
+            // Also when the owner took one back.
             Ok(None) => {
-                if !ready {
-                    self.say(app, Progress::Newest);
-                }
-                return true;
+                self.found.lock().unwrap().take();
+                self.say(app, Progress::Newest);
             }
-            Err(_) => {
-                if !ready {
-                    self.say(app, Progress::Failed);
-                }
-                return false;
-            }
-        };
-        if ready || *self.choice.lock().unwrap() == Choice::Auto {
-            return self.fetch(app, update).await;
+            Err(_) if had => {}
+            Err(_) => self.say(app, Progress::Unchecked),
         }
-        let version = update.version.clone();
-        *self.found.lock().unwrap() = Some((update, None));
-        self.say(app, Progress::Offered { version });
-        true
     }
 
-    async fn download<R: Runtime>(&self, app: &AppHandle<R>) -> bool {
-        let Ok(_turn) = self.turn.try_lock() else {
-            return true;
-        };
-        let offered = match &*self.found.lock().unwrap() {
-            Some((update, None)) => update.clone(),
-            _ => return true,
-        };
-        self.fetch(app, offered).await
+    fn note(&self, worked: bool) {
+        *self.last.lock().unwrap() = Some((SystemTime::now(), worked));
     }
 
-    /// Downloads an update and checks its signature.
-    async fn fetch<R: Runtime>(&self, app: &AppHandle<R>, update: Update) -> bool {
-        let version = update.version.clone();
-        let ready = matches!(*self.progress.lock().unwrap(), Progress::Ready { .. });
-        if !ready {
-            self.say(
-                app,
-                Progress::Downloading {
-                    version: version.clone(),
-                },
-            );
+    /// The person asked for the version that was found.
+    async fn download<R: Runtime>(&self, app: &AppHandle<R>) {
+        if let Some(found) = &mut *self.found.lock().unwrap() {
+            found.asked = true;
         }
-        match update.download(|_, _| {}, || {}).await {
-            Ok(installer) => {
-                *self.found.lock().unwrap() = Some((update, Some(installer)));
+        let Ok(_turn) = self.turn.try_lock() else { return };
+        self.fetch(app).await;
+    }
+
+    /// Downloads the version that was found and checks its signature, if the person wants it and it is not here yet.
+    async fn fetch<R: Runtime>(&self, app: &AppHandle<R>) {
+        let (update, asked) = match &*self.found.lock().unwrap() {
+            Some(found) if found.installer.is_none() => (found.update.clone(), found.asked),
+            _ => return,
+        };
+        if !self.wants(asked) {
+            return;
+        }
+        let version = update.version.clone();
+        self.say(
+            app,
+            Progress::Downloading {
+                version: version.clone(),
+            },
+        );
+        let mut download = pin!(update.download(|_, _| {}, || {}));
+        let mut unwanted = pin!(self.unwanted(asked));
+        let result = poll_fn(|cx| match download.as_mut().poll(cx) {
+            Poll::Ready(result) => Poll::Ready(Some(result)),
+            Poll::Pending => unwanted.as_mut().poll(cx).map(|()| None),
+        })
+        .await;
+        match result {
+            Some(Ok(installer)) => {
+                if let Some(found) = &mut *self.found.lock().unwrap() {
+                    found.installer = Some(installer);
+                }
                 self.say(app, Progress::Ready { version });
-                true
             }
-            Err(_) => {
-                if !ready {
-                    self.say(app, Progress::Failed);
+            Some(Err(_)) => {
+                self.note(false);
+                self.say(app, Progress::Broken { version });
+            }
+            None => self.say(app, Progress::Offered { version }),
+        }
+        self.settle(app);
+    }
+
+    /// Ends when the person no longer wants a version.
+    async fn unwanted(&self, asked: bool) {
+        loop {
+            let changed = self.changed.notified();
+            if !self.wants(asked) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// Follows a new choice. A version that nobody asked for does not stay downloaded.
+    fn settle<R: Runtime>(&self, app: &AppHandle<R>) {
+        let choice = *self.choice.lock().unwrap();
+        let next = {
+            let mut found = self.found.lock().unwrap();
+            match (&mut *found, choice) {
+                (Some(one), Choice::Ask) if !one.asked => {
+                    one.installer = None;
+                    let version = one.update.version.clone();
+                    Progress::Offered { version }
                 }
-                false
+                (Some(one), Choice::Never) if !one.asked => {
+                    *found = None;
+                    Progress::Unknown
+                }
+                _ => return,
             }
+        };
+        self.say(app, next);
+    }
+
+    fn choose<R: Runtime>(&self, app: &AppHandle<R>, choice: Choice) {
+        let before = mem::replace(&mut *self.choice.lock().unwrap(), choice);
+        self.changed.notify_waiters();
+        // A download that runs now does this itself when it ends.
+        if let (true, Ok(_turn)) = (before != choice, self.turn.try_lock()) {
+            self.settle(app);
         }
     }
 
     /// Looks for a newer version by itself, if the person wants that and it is time.
-    async fn look_again<R: Runtime>(&self, app: &AppHandle<R>, source: &Source, last: &mut Option<(SystemTime, bool)>) {
-        let now = SystemTime::now();
-        if *self.choice.lock().unwrap() != Choice::Never && is_due(*last, now) {
-            *last = Some((now, self.check(app, source).await));
+    async fn look_again<R: Runtime>(&self, app: &AppHandle<R>, source: &Source) {
+        let due = is_due(*self.last.lock().unwrap(), SystemTime::now());
+        if due && *self.choice.lock().unwrap() != Choice::Never {
+            self.check(app, source).await;
         }
     }
 
     fn take_ready(&self) -> Option<(Update, Vec<u8>)> {
         let mut found = self.found.lock().unwrap();
-        match found.take() {
-            Some((update, Some(installer))) => Some((update, installer)),
-            other => {
-                *found = other;
-                None
-            }
-        }
+        let installer = found.as_mut()?.installer.take()?;
+        Some((found.take()?.update, installer))
     }
 }
 
@@ -225,9 +304,8 @@ fn is_due(last: Option<(SystemTime, bool)>, now: SystemTime) -> bool {
 
 async fn keep_checking(app: AppHandle, source: Source) {
     sleep(AFTER_START).await;
-    let mut last = None;
     loop {
-        app.state::<Updates>().look_again(&app, &source, &mut last).await;
+        app.state::<Updates>().look_again(&app, &source).await;
         sleep(TICK).await;
     }
 }
@@ -235,28 +313,31 @@ async fn keep_checking(app: AppHandle, source: Source) {
 /// Tells Heron what the person chose in Settings, when the window opens and after each change.
 #[tauri::command]
 pub fn choose_updates(app: AppHandle, updates: State<Updates>, choice: Choice) -> Progress {
-    *updates.choice.lock().unwrap() = choice;
-    if let Some(source) = Source::of(&app) {
-        if !updates.started.swap(true, Ordering::Relaxed) {
-            spawn(keep_checking(app.clone(), source));
-        }
-    }
-    // One that was offered before "Install automatically" was chosen. Does nothing without one.
-    if choice == Choice::Auto {
+    let Some(source) = Source::of(&app) else {
+        return Progress::Unable;
+    };
+    updates.choose(&app, choice);
+    if !updates.started.swap(true, Ordering::Relaxed) {
+        spawn(keep_checking(app.clone(), source));
+    } else if choice == Choice::Auto {
+        // One that was offered before. Does nothing without one.
         let app = app.clone();
-        spawn(async move { app.state::<Updates>().download(&app).await });
+        spawn(async move {
+            let updates = app.state::<Updates>();
+            let _turn = updates.turn.lock().await;
+            updates.fetch(&app).await;
+        });
     }
     updates.progress.lock().unwrap().clone()
 }
 
-/// The person asked, so this works with every choice. Returns `false` if this build cannot update itself.
+/// The person asked, so this works with every choice.
 #[tauri::command]
-pub async fn check_for_updates(app: AppHandle, updates: State<'_, Updates>) -> Result<bool, ()> {
-    let Some(source) = Source::of(&app) else {
-        return Ok(false);
-    };
-    updates.check(&app, &source).await;
-    Ok(true)
+pub async fn check_for_updates(app: AppHandle, updates: State<'_, Updates>) -> Result<(), ()> {
+    if let Some(source) = Source::of(&app) {
+        updates.check(&app, &source).await;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -265,21 +346,30 @@ pub async fn download_update(app: AppHandle, updates: State<'_, Updates>) -> Res
     Ok(())
 }
 
-/// Starts the installer, which starts the new version. It returns only if that did not work.
+/// Starts the installer, which starts the new version.
 #[tauri::command(async)]
 pub fn restart_to_update(app: AppHandle, updates: State<Updates>) {
     if let Some((update, installer)) = updates.take_ready() {
         let _ = update.restart_after_install(true).install(installer);
-        updates.say(&app, Progress::Failed);
+        // Only when the installer did not start. The updater has hidden the window and the tray icon by then, so this Heron starts again.
+        app.restart();
     }
 }
 
 /// Stops Heron, and lets an update that is ready install itself. When Windows shuts down, this does not run, so nothing is installed.
 pub fn quit(app: &AppHandle) {
-    if let Some((update, installer)) = app.state::<Updates>().take_ready() {
-        let _ = update.restart_after_install(false).install(installer);
+    let Some((update, installer)) = app.state::<Updates>().take_ready() else {
+        return app.exit(0);
+    };
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
     }
-    app.exit(0);
+    let app = app.clone();
+    // Windows can look at the installer for a while before it starts.
+    thread::spawn(move || {
+        let _ = update.restart_after_install(false).install(installer);
+        app.exit(0);
+    });
 }
 
 #[cfg(test)]
@@ -292,7 +382,7 @@ mod tests {
         io::{Read, Write},
         net::TcpListener,
         sync::Arc,
-        thread,
+        time::Instant,
     };
     use tauri::{
         async_runtime::block_on,
@@ -324,6 +414,11 @@ mod tests {
                     let path = request.split(' ').nth(1).unwrap_or("").to_string();
                     let answer = answers.lock().unwrap().iter().find(|(at, _)| *at == path).cloned();
                     log.lock().unwrap().push(request);
+                    if path == "/slow.exe" {
+                        // Its own thread, so that others are answered.
+                        thread::spawn(move || (thread::sleep(SLOW), stream));
+                        continue;
+                    }
                     let head = match &answer {
                         Some((_, body)) => match body.strip_prefix(b"to:") {
                             Some(to) => format!("302 Found\r\nLocation: {}", String::from_utf8_lossy(to)),
@@ -369,6 +464,8 @@ mod tests {
     }
 
     const INSTALLER: &[u8] = b"MZ made up";
+    /// How long the server takes for `/slow.exe`.
+    const SLOW: Duration = Duration::from_secs(20);
 
     fn app() -> App<MockRuntime> {
         let mut context = mock_context(noop_assets());
@@ -416,7 +513,7 @@ mod tests {
         ] {
             let updates = with(Choice::Ask);
             server.release(&keys, version, Some(version), server.at("/a.exe"));
-            assert!(block_on(updates.check(app.handle(), &source)));
+            block_on(updates.check(app.handle(), &source));
             let expected = if newer {
                 Progress::Offered {
                     version: version.into(),
@@ -441,20 +538,20 @@ mod tests {
         server.give("/a.exe", INSTALLER);
         server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/a.exe"));
         let updates = with(Choice::Auto);
-        assert!(block_on(updates.check(app.handle(), &source)));
+        block_on(updates.check(app.handle(), &source));
         let ready = Progress::Ready {
             version: "1.3.0".into(),
         };
         assert_eq!(progress(&updates), ready);
         // Once is enough.
-        assert!(block_on(updates.check(app.handle(), &source)));
+        block_on(updates.check(app.handle(), &source));
         assert_eq!((progress(&updates), server.count("/a.exe")), (ready.clone(), 1));
         // A failed check does not take it away, and a newer one takes its place.
         server.give("/latest.json", "nothing");
-        assert!(!block_on(updates.check(app.handle(), &source)));
+        block_on(updates.check(app.handle(), &source));
         assert_eq!(progress(&updates), ready);
         server.release(&keys, "1.4.0", Some("1.4.0"), server.at("/a.exe"));
-        assert!(block_on(updates.check(app.handle(), &source)));
+        block_on(updates.check(app.handle(), &source));
         let (update, installer) = updates.take_ready().unwrap();
         assert_eq!((update.version.as_str(), &installer[..]), ("1.4.0", INSTALLER));
         assert!(updates.take_ready().is_none());
@@ -462,7 +559,7 @@ mod tests {
         let updates = with(Choice::Ask);
         block_on(updates.check(app.handle(), &source));
         assert!(updates.take_ready().is_none());
-        assert!(block_on(updates.download(app.handle())));
+        block_on(updates.download(app.handle()));
         assert!(updates.take_ready().is_some());
     }
 
@@ -476,11 +573,19 @@ mod tests {
         server.give("/other.exe", INSTALLER);
         server.give("/moved.exe", format!("to:http://localhost:{}/a.exe", server.port));
         server.give("/moves.exe", format!("to:{}", server.at("/a.exe")));
+        let broken = Progress::Broken {
+            version: "1.3.0".into(),
+        };
         let fails = |downloads: usize| {
             let updates = with(Choice::Auto);
             server.asked.lock().unwrap().clear();
-            assert!(!block_on(updates.check(app.handle(), &source)));
-            assert_eq!(progress(&updates), Progress::Failed);
+            block_on(updates.check(app.handle(), &source));
+            let expected = if downloads == 0 {
+                Progress::Unchecked
+            } else {
+                broken.clone()
+            };
+            assert_eq!(progress(&updates), expected);
             assert!(updates.take_ready().is_none());
             assert_eq!(server.asked.lock().unwrap().len(), 1 + downloads);
         };
@@ -501,23 +606,100 @@ mod tests {
         // Passed on to an allowed one.
         server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/moves.exe"));
         let updates = with(Choice::Auto);
-        assert!(block_on(updates.check(app.handle(), &source)));
+        block_on(updates.check(app.handle(), &source));
         assert!(updates.take_ready().is_some());
     }
 
     #[test]
-    fn never_means_no_connection() {
+    fn never_means_no_connection_by_itself() {
         let (server, keys, app) = (Server::new(), KeyPair::generate_unencrypted_keypair().unwrap(), app());
         let source = source(&server, &keys);
         let asked = || server.asked.lock().unwrap().len();
-        let (updates, mut last) = (with(Choice::Never), None);
-        block_on(updates.look_again(app.handle(), &source, &mut last));
-        assert_eq!((asked(), last), (0, None));
+        let updates = with(Choice::Never);
+        block_on(updates.look_again(app.handle(), &source));
+        assert_eq!(asked(), 0);
         *updates.choice.lock().unwrap() = Choice::Auto;
         for _ in 0..2 {
-            block_on(updates.look_again(app.handle(), &source, &mut last));
+            block_on(updates.look_again(app.handle(), &source));
             assert_eq!(asked(), 1);
         }
+    }
+
+    #[test]
+    fn a_new_choice_counts_at_once() {
+        let (server, keys, app) = (Server::new(), KeyPair::generate_unencrypted_keypair().unwrap(), app());
+        let source = source(&server, &keys);
+        server.give("/a.exe", INSTALLER);
+        server.give("/slow.exe", INSTALLER);
+        let offered = |version: &str| Progress::Offered {
+            version: version.into(),
+        };
+        // Nobody asked for the one that is ready.
+        server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/a.exe"));
+        for (choice, then) in [(Choice::Never, Progress::Unknown), (Choice::Ask, offered("1.3.0"))] {
+            let updates = with(Choice::Auto);
+            block_on(updates.check(app.handle(), &source));
+            updates.choose(app.handle(), choice);
+            assert_eq!(progress(&updates), then);
+            assert!(updates.take_ready().is_none());
+        }
+        // One that the person asked for stays, and a later one is only offered.
+        let updates = with(Choice::Ask);
+        block_on(updates.check(app.handle(), &source));
+        block_on(updates.download(app.handle()));
+        updates.choose(app.handle(), Choice::Never);
+        assert!(matches!(progress(&updates), Progress::Ready { .. }));
+        server.asked.lock().unwrap().clear();
+        server.release(&keys, "1.4.0", Some("1.4.0"), server.at("/a.exe"));
+        block_on(updates.check(app.handle(), &source));
+        assert_eq!((progress(&updates), server.count("/a.exe")), (offered("1.4.0"), 0));
+        assert!(updates.take_ready().is_none());
+        // In the middle of a download that would take a long time.
+        server.release(&keys, "1.5.0", Some("1.5.0"), server.at("/slow.exe"));
+        for (choice, then) in [(Choice::Never, Progress::Unknown), (Choice::Ask, offered("1.5.0"))] {
+            let updates = with(Choice::Auto);
+            let start = Instant::now();
+            thread::scope(|scope| {
+                let handle = app.handle().clone();
+                let (updates, source) = (&updates, &source);
+                scope.spawn(move || block_on(updates.check(&handle, source)));
+                while !matches!(progress(updates), Progress::Downloading { .. }) {
+                    assert!(start.elapsed() < SLOW);
+                    thread::sleep(Duration::from_millis(5));
+                }
+                updates.choose(app.handle(), choice);
+            });
+            assert!(start.elapsed() < SLOW);
+            assert_eq!(progress(&updates), then);
+        }
+    }
+
+    #[test]
+    fn an_offer_stays_until_there_is_an_answer() {
+        let (server, keys, app) = (Server::new(), KeyPair::generate_unencrypted_keypair().unwrap(), app());
+        let source = source(&server, &keys);
+        server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/a.exe"));
+        let updates = with(Choice::Ask);
+        block_on(updates.check(app.handle(), &source));
+        let offered = progress(&updates);
+        let worked = || updates.last.lock().unwrap().unwrap().1;
+        server.give("/latest.json", "nothing");
+        block_on(updates.check(app.handle(), &source));
+        assert_eq!((progress(&updates), worked()), (offered, false));
+        // A download that fails is tried again soon, not a day later.
+        server.release(&keys, "1.3.0", Some("1.3.0"), server.at("/a.exe"));
+        block_on(updates.check(app.handle(), &source));
+        assert!(worked());
+        block_on(updates.download(app.handle()));
+        assert!(matches!(progress(&updates), Progress::Broken { .. }) && !worked());
+        server.give("/a.exe", INSTALLER);
+        block_on(updates.check(app.handle(), &source));
+        assert!(matches!(progress(&updates), Progress::Ready { .. }));
+        // The owner took it back.
+        server.release(&keys, "1.2.0", Some("1.2.0"), server.at("/a.exe"));
+        block_on(updates.check(app.handle(), &source));
+        assert_eq!(progress(&updates), Progress::Newest);
+        assert!(updates.take_ready().is_none());
     }
 
     #[test]
@@ -542,7 +724,7 @@ mod tests {
         assert!(!updater.to_string().contains("dangerous") && updater["allowDowngrades"].is_null());
         // Until the owner makes the key, no build looks for updates.
         assert_eq!(
-            Source::of(app().handle()).is_none(),
+            Source::from_settings(app().handle()).is_none(),
             updater["pubkey"].as_str().unwrap().is_empty()
         );
     }

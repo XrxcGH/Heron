@@ -40,8 +40,17 @@ jobs:
         id: version
         run: |
           version=$(node -p "require('./app/src-tauri/tauri.conf.json').version")
-          if gh api "repos/$GH_REPO/git/ref/tags/v$version" --silent; then echo "v$version exists already."; exit 1; fi
+          [ "$version" = "$(node -p "require('./package.json').version")" ] || { echo "package.json has another version."; exit 1; }
+          tags=$(gh api --paginate "repos/$GH_REPO/tags" --jq '.[].name')
+          node scripts/newer.mjs "$version" $tags
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      # GitHub makes a missing environment by itself, and then every branch could read the key.
+      - name: The key is protected
+        run: |
+          rules=$(gh api "repos/$GH_REPO/environments/release" --jq '[.protection_rules[].type] | join(" ")')
+          branches=$(gh api "repos/$GH_REPO/environments/release/deployment-branch-policies" --jq '[.branch_policies[].name] | join(" ")')
+          [[ " $rules " == *" required_reviewers "* ]] || { echo "The release environment needs a reviewer."; exit 1; }
+          [ "$branches" = main ] || { echo "The release environment must allow only main."; exit 1; }
       - name: Find the runs of this commit
         id: runs
         run: |
@@ -119,7 +128,10 @@ jobs:
       - name: Check the signature with the key in the app, and write latest.json
         run: node scripts/latest.mjs files
       - name: Upload everything to a draft
-        run: gh release create "$TAG" files/* --draft --target "$GITHUB_SHA" --title "Heron ${TAG#v}" --generate-notes
+        run: |
+          # A draft of an earlier try would mix with this one.
+          [ -z "$(gh release list --json tagName --jq ".[] | select(.tagName == \"$TAG\")")" ] || { echo "Delete the draft of $TAG first."; exit 1; }
+          gh release create "$TAG" files/* --draft --target "$GITHUB_SHA" --title "Heron ${TAG#v}" --generate-notes
       # Copies of Heron look for latest.json as soon as the release is public, so nothing may be missing by then.
       - name: Check what GitHub has, then publish
         run: |

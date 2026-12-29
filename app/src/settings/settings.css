@@ -125,7 +125,6 @@
 .color:focus-visible {
   box-shadow: 0 0 0 5px var(--panel), 0 0 0 7px var(--accent);
 }
-.own-color,
 .updates {
   display: grid;
   justify-items: end;
@@ -141,6 +140,7 @@
 .updates-now p {
   margin: 0;
 }
+.own-color,
 .checks label {
   display: inline-flex;
   align-items: center;

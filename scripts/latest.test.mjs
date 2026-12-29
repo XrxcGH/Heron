@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import { compare } from './newer.mjs';
 import { latest, signatureProblems } from './latest.mjs';
 
 const folder = mkdtempSync(join(tmpdir(), 'heron-latest-'));
@@ -42,4 +43,15 @@ test('only an installer that Heron will accept is announced', () => {
 test('the address is one that Heron accepts', () => {
   const { platforms } = latest({ name: 'Heron_1.3.0_x64-setup.exe', signature: 'x', version: '1.3.0', date: '' });
   assert.equal(platforms['windows-x86_64'].url, 'https://github.com/XrxcGH/Heron/releases/download/v1.3.0/Heron_1.3.0_x64-setup.exe');
+});
+
+test('a version is newer only when Heron would take it', () => {
+  const order = ['0.1.0-alpha.1', '0.1.0-alpha.2', '0.1.0-alpha.10', '0.1.0-alpha.beta', '0.1.0-beta', '0.1.0', '0.1.1', '0.2.0', '0.10.0', '1.0.0'];
+  for (const [i, a] of order.entries()) for (const [j, b] of order.entries()) assert.equal(Math.sign(compare(a, `v${b}`)), Math.sign(i - j), `${a} ${b}`);
+});
+
+test('only the build of main looks for updates', () => {
+  // Without this, a released copy would never update again.
+  assert.match(readFileSync('.github/workflows/build.yml', 'utf8'), /HERON_UPDATES: \$\{\{ github\.event_name == 'push' && github\.ref == 'refs\/heads\/main' && 'on'/);
+  assert.match(readFileSync('app/src-tauri/src/updates.rs', 'utf8'), /option_env!\("HERON_UPDATES"\)\.filter\(\|on\| \*on == "on"\)/);
 });

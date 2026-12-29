@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
 import { App } from '../App';
-import { render, unmount } from '../test/render';
+import { render, settle, unmount } from '../test/render';
 import type { Progress } from './updates';
 
 const app = vi.hoisted(() => ({
   say: (_: unknown) => {},
   choose: vi.fn(async () => ({ is: 'unknown' })),
-  check: vi.fn(async () => true),
+  check: vi.fn(),
   download: vi.fn(),
   restart: vi.fn(),
 }));
@@ -43,16 +43,25 @@ async function ask() {
 }
 
 it('stays quiet until there is something to do', async () => {
-  for (const is of ['checking', 'newest', 'failed'] as const) {
-    say({ is });
-    await barSays('Sample mail');
+  for (const progress of [{ is: 'checking' }, { is: 'newest' }, { is: 'unchecked' }, { is: 'unable' }, { is: 'broken', version: '1.3.0' }] as const) {
+    say(progress);
+    await settle();
+    expect(bar().element().textContent).toContain('Sample mail');
   }
   say({ is: 'offered', version: '1.3.0' });
   await barSays('Heron 1.3.0 is available.');
   await bar().getByRole('button', { name: 'Download' }).click();
   expect(app.download).toHaveBeenCalledOnce();
+  // The button that was clicked stays, so that nobody loses their place.
+  say({ is: 'downloading', version: '1.3.0' });
+  await barSays('Heron 1.3.0 is downloading.');
+  expect(document.activeElement?.textContent).toBe('Please wait');
+  say({ is: 'broken', version: '1.3.0' });
+  await barSays('Heron 1.3.0 could not be downloaded.');
+  await bar().getByRole('button', { name: 'Try again' }).click();
+  expect(app.download).toHaveBeenCalledTimes(2);
   say({ is: 'ready', version: '1.3.0' });
-  await barSays('Heron 1.3.0 is ready. It installs when you quit.');
+  await barSays('Heron 1.3.0 is ready. Restart or quit Heron to install it.');
   expect(app.restart).not.toHaveBeenCalled();
   await bar().getByRole('button', { name: 'Restart to update' }).click();
   expect(app.restart).toHaveBeenCalledOnce();
@@ -65,12 +74,12 @@ it('answers a person who asked', async () => {
   await barSays('Looking for a newer Heron.');
   say({ is: 'newest' });
   await barSays('This is the newest Heron.');
-  say({ is: 'failed' });
-  await barSays('try again.');
+  say({ is: 'unchecked' });
+  await barSays('Heron could not look for updates.');
 });
 
 it('says that a build cannot update itself', async () => {
-  app.check.mockResolvedValueOnce(false);
+  say({ is: 'unable' });
   await ask();
   await barSays('This build of Heron does not update itself.');
 });
@@ -83,8 +92,8 @@ it('passes the choice in Settings on, and shows there how it went', async () => 
   await vi.waitFor(() => expect(app.choose.mock.lastCall).toEqual(['ask']));
   await row.getByRole('radio', { name: 'Never check' }).click();
   await vi.waitFor(() => expect(app.choose.mock.lastCall).toEqual(['never']));
-  say({ is: 'failed' });
-  await expect.element(page.getByRole('main').getByText('The update did not work. Check your connection and try again.')).toBeVisible();
+  say({ is: 'unchecked' });
+  await expect.element(page.getByRole('main').getByText('Heron could not look for updates. Check your connection and try again.')).toBeVisible();
   await barSays('Sample mail');
   await page.getByRole('main').getByRole('button', { name: 'Check now' }).click();
   expect(app.check).toHaveBeenCalledOnce();
