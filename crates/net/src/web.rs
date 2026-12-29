@@ -20,9 +20,15 @@ fn roots() -> &'static RootCertStore {
 
 /// Those that can be read, in both forms that the libraries want.
 fn store() -> (Vec<CertificateDer<'static>>, RootCertStore) {
-    let mut store = RootCertStore::empty();
     let own = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned();
-    let all = own.chain(rustls_native_certs::load_native_certs().certs);
+    usable(own.chain(rustls_native_certs::load_native_certs().certs))
+}
+
+/// One that cannot be read must not cost the person the others.
+pub(crate) fn usable(
+    all: impl Iterator<Item = CertificateDer<'static>>,
+) -> (Vec<CertificateDer<'static>>, RootCertStore) {
+    let mut store = RootCertStore::empty();
     let usable = all.filter(|root| store.add(root.clone()).is_ok()).collect();
     (usable, store)
 }
@@ -58,7 +64,11 @@ pub(crate) async fn text(address: &Url, bytes: usize, time: Duration) -> Option<
 
 /// A client that stays on verified connections if the address starts with one, also after a redirect.
 fn client_for(address: &Url, limits: Limits) -> reqwest::Result<Client> {
-    pictures::client(limits, Arc::new(System), address.scheme() == "https")
+    pictures::client(
+        client().https_only(address.scheme() == "https"),
+        limits,
+        Arc::new(System),
+    )
 }
 
 async fn text_from(address: &Url, bytes: usize, time: Duration, public: fn(IpAddr) -> bool) -> Option<String> {
@@ -130,5 +140,16 @@ mod tests {
             let client = client_for(&Url::parse(start).unwrap(), limits).unwrap();
             assert_eq!(client.get(address.clone()).send().await.is_ok(), works, "{start}");
         }
+    }
+
+    #[test]
+    fn every_root_certificate_works_alone() {
+        let (roots, all) = store();
+        assert!(roots.len() >= webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() * 9 / 10);
+        assert!(all.len() == roots.len() && client().build().is_ok());
+        let one = roots[0].clone();
+        let broken = CertificateDer::from(vec![0x30, 3, 1, 1, 0]);
+        let (some, store) = usable([broken.clone(), one, broken].into_iter());
+        assert_eq!((some.len(), store.len()), (1, 1));
     }
 }

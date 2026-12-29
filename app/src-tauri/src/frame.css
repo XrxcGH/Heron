@@ -8,10 +8,16 @@ html {
 }
 body {
   margin: 0 !important;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
-img {
+/* Not in a table, where the picture gives its column the width. */
+:where(img:not(td img, th img)) {
   max-width: 100%;
+  object-fit: contain;
+}
+/* One that becomes narrower keeps the shape that the message gives it, also while it is not loaded. */
+:where(img[width][height]:not(td img, th img)) {
+  max-height: calc(100vw * attr(height type(<number>)) / attr(width type(<number>)));
 }
 a {
   color: var(--accent);
@@ -28,6 +34,11 @@ blockquote[type='cite'] {
 }
 .heron-text {
   white-space: pre-wrap;
+}
+/* Each line reads from its own side. */
+.heron-text,
+.heron-text blockquote {
+  unicode-bidi: plaintext;
 }
 .heron-quoted > summary {
   width: fit-content;

@@ -6,6 +6,7 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
     thread,
+    time::{Duration, Instant},
 };
 use tauri::{
     http::{Response, StatusCode},
@@ -28,7 +29,7 @@ const STYLE: &str = include_str!("frame.css");
 /// The only script that runs in the frame. It reports how tall the message is, and which link is in use.
 const SCRIPT: &str = include_str!("frame.js");
 /// The policy allows the script by this. A test prints the right one when the script changes.
-const SCRIPT_HASH: &str = "sha256-iX8IXFU26AKS9radvSAhSW+Q4JBeItd/0IKkZOWeg/U=";
+const SCRIPT_HASH: &str = "sha256-hKU+1+c222uD5jhCYsgmuPc45F43OYbCPgxcw4UH0WA=";
 /// The oldest one goes away when there are more, if the page forgot to say so.
 const MOST: usize = 1000;
 
@@ -53,6 +54,8 @@ pub struct Shown {
     links: Vec<Url>,
     /// Whether pictures from the internet are left out.
     waiting: bool,
+    /// It has no look of its own, so it follows the app.
+    plain: bool,
 }
 
 /// A link that opens only after a question, or not at all yet.
@@ -61,7 +64,12 @@ pub struct Question {
     address: Url,
     /// The other site that its text names.
     names: Option<String>,
+    /// It is not in any message that shows, so it never opens.
+    unknown: bool,
 }
+
+/// A second click within this time does nothing, so nothing can open a hundred pages.
+const BETWEEN_CLICKS: Duration = Duration::from_millis(300);
 
 type Inside = Box<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
 
@@ -78,6 +86,7 @@ struct Message {
 pub struct Frames {
     messages: Mutex<(u64, VecDeque<Arc<Message>>)>,
     web: heron_net::Pictures,
+    clicked: Mutex<Option<Instant>>,
     /// Opens an address in the default browser.
     browser: Box<dyn Fn(&Url) + Send + Sync>,
 }
@@ -90,6 +99,7 @@ impl Frames {
     fn with(browser: Box<dyn Fn(&Url) + Send + Sync>) -> Result<Frames, heron_net::Refused> {
         Ok(Frames {
             messages: Mutex::default(),
+            clicked: Mutex::default(),
             web: heron_net::Pictures::new()?,
             browser,
         })
@@ -104,7 +114,7 @@ impl Frames {
         let body = body(message);
         let base = format!("{PICTURES}{id}/");
         let cleaned = clean(
-            &body.html,
+            &body.texts,
             Pictures {
                 base: &base,
                 remote: pictures,
@@ -116,6 +126,7 @@ impl Frames {
             address: format!("{MAIL}{id}"),
             links: cleaned.links.iter().map(|link| link.address.clone()).collect(),
             waiting: cleaned.waiting,
+            plain: body.plain,
         };
         let message = Message {
             id,
@@ -142,6 +153,13 @@ impl Frames {
             }
             message.id != id
         });
+    }
+
+    /// Lets go of every message, because the page that showed them is gone.
+    pub fn clear(&self) {
+        for message in self.messages.lock().unwrap().1.drain(..) {
+            message.downloads.close();
+        }
     }
 
     fn find(&self, id: &str) -> Option<Arc<Message>> {
@@ -204,12 +222,31 @@ impl Frames {
         Some(Question {
             address: address.clone(),
             names: same.find_map(|link| link.names.clone()),
+            unknown: false,
         })
     }
 
-    /// Opens a link in the default browser, or returns what to ask first.
-    pub fn follow(&self, address: &Url) -> Option<Question> {
-        let question = self.link(address)?;
+    /// What to do after a click on a link.
+    pub fn click(&self, address: &Url) -> Option<Question> {
+        let now = Instant::now();
+        let mut last = self.clicked.lock().unwrap();
+        if last.is_some_and(|last| now - last < BETWEEN_CLICKS) {
+            return None;
+        }
+        *last = Some(now);
+        drop(last);
+        self.follow(address)
+    }
+
+    /// Opens a link in the default browser, or returns what to ask or say.
+    fn follow(&self, address: &Url) -> Option<Question> {
+        let Some(question) = self.link(address) else {
+            return Some(Question {
+                address: address.clone(),
+                names: None,
+                unknown: true,
+            });
+        };
         if question.names.is_some() || !on_the_web(address) {
             return Some(question);
         }
@@ -316,7 +353,7 @@ mod tests {
     }
 
     fn show(frames: &Frames, raw: &str, pictures: bool) -> Shown {
-        let gif = |id: &str| (id == "a@x").then(|| b"GIF89a\x01\0\x01\0".to_vec());
+        let gif = |id: &str| (id == "a@x").then(|| b"GIF89a\x01\0\x01\0\0\0\0;".to_vec());
         frames.show(&parse(raw.as_bytes()).stored, &look(), pictures, Box::new(gif))
     }
 
@@ -396,26 +433,27 @@ mod tests {
         let at = |address: &str| address.parse::<Url>().unwrap();
         let shown = show(
             &frames,
-            &html("<a href=https://bad.example/>bank.example</a><a href=mailto:ana@example.com>Ana</a>"),
+            &html("<a href=https://bad.example/>bank.example.net</a><a href=mailto:ana@example.com>Ana</a>"),
             true,
         );
         assert_eq!(shown.links.len(), 2);
         let question = |address: &str, names: Option<&str>| Question {
             address: at(address),
             names: names.map(str::to_string),
+            unknown: false,
         };
         assert_eq!(
             frames.follow(&at("https://bad.example/")),
-            Some(question("https://bad.example/", Some("bank.example")))
+            Some(question("https://bad.example/", Some("bank.example.net")))
         );
         assert_eq!(
             frames.follow(&at("mailto:ana@example.com")),
             Some(question("mailto:ana@example.com", None))
         );
-        // Nothing asks and nothing opens for an address that no message holds.
+        // An address that no message holds never opens, and the person hears why.
         for other in ["https://bad.example/x", "file:///c:/windows", "http://mail.localhost/1"] {
             assert!(
-                frames.link(&at(other)).is_none() && frames.follow(&at(other)).is_none(),
+                frames.link(&at(other)).is_none() && frames.follow(&at(other)).unwrap().unknown,
                 "{other}"
             );
         }
@@ -442,6 +480,56 @@ mod tests {
     }
 
     #[test]
+    fn a_misleading_link_asks_wherever_it_is_in_the_message() {
+        let frames = Frames::new().unwrap();
+        let all = "<a href=https://a.example/>Fine</a><a href=https://b.example/>x</a><a href=https://b.example/>bank.example.net</a>";
+        show(&frames, &html(all), true);
+        let names = |address: &str| frames.link(&address.parse().unwrap()).unwrap().names;
+        assert_eq!(names("https://a.example/"), None);
+        assert_eq!(names("https://b.example/").as_deref(), Some("bank.example.net"));
+    }
+
+    #[test]
+    fn a_second_click_at_once_does_nothing() {
+        let opened = Arc::new(Mutex::new(0));
+        let count = opened.clone();
+        let frames = Frames::with(Box::new(move |_| *count.lock().unwrap() += 1)).unwrap();
+        show(&frames, &html("<a href=https://example.com/a>Read more</a>"), true);
+        let address = "https://example.com/a".parse().unwrap();
+        for _ in 0..50 {
+            assert_eq!(frames.click(&address), None);
+        }
+        assert_eq!(*opened.lock().unwrap(), 1);
+        // A click that did nothing does not make the next one wait longer.
+        thread::sleep(BETWEEN_CLICKS / 2);
+        frames.click(&address);
+        thread::sleep(BETWEEN_CLICKS / 2);
+        frames.click(&address);
+        assert_eq!(*opened.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn downloads_stop_when_a_message_goes() {
+        let frames = Frames::new().unwrap();
+        let picture = html("<img src=https://example.com/a.png>");
+        let ways: [&dyn Fn(u64); 3] = [&|id| frames.hide(id), &|_| frames.clear(), &|_| {
+            (0..MOST).for_each(|_| drop(show(&frames, "x", true)))
+        }];
+        for (number, way) in ways.iter().enumerate() {
+            let shown = show(&frames, &picture, true);
+            let message = frames.find(&shown.id.to_string()).unwrap();
+            way(shown.id);
+            assert!(frames.find(&shown.id.to_string()).is_none(), "{number}");
+            let Picture::Remote(address) = &message.pictures[0] else {
+                panic!("the picture is not from the web");
+            };
+            // It says so before it uses the network.
+            let result = block_on(frames.web.fetch(address, &message.downloads));
+            assert_eq!(result, Err(heron_net::Refused::Closed), "{number}");
+        }
+    }
+
+    #[test]
     fn plain_text_follows_the_look_of_the_app_and_html_does_not() {
         let frames = Frames::new().unwrap();
         let plain = show(&frames, "Content-Type: text/plain\r\n\r\nHi", true);
@@ -451,8 +539,10 @@ mod tests {
         let own = show(&frames, &html("<body style='color:red\"><script>'>Hi"), true);
         assert!(
             page(&frames, &own).contains("<html data-theme=\"light\" style=\"\">")
+                && page(&frames, &own).contains("<body style=\"color:red&quot;")
                 && !page(&frames, &own).contains("\"><script>'")
         );
+        assert!(plain.plain && !own.plain);
         let mut bad = look();
         bad.accent = "#fff\"><b".into();
         assert_eq!(own_look(&bad), None);

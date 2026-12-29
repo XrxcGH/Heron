@@ -1,4 +1,6 @@
 // Puts the app into each state worth measuring. Everything is found by role and name, never by class.
+import { SETTINGS_KEY } from './limits.mjs';
+
 const settle = (page) =>
   page.evaluate(async () => {
     await document.fonts.ready;
@@ -10,6 +12,33 @@ const settle = (page) =>
 const LONG = 'Rindfleischetikettierungsueberwachungsaufgabenuebertragungsgesetz'.repeat(3);
 /** Text that breaks layouts: no spaces, right to left, stacked marks, emoji, and huge numbers. */
 const HARD = [LONG, 'مرحبا بالعالم، هذه رسالة طويلة جدا لاختبار الاتجاه من اليمين إلى اليسار', '👩‍👩‍👧‍👦🏳️‍🌈👍🏽'.repeat(12), 'Ấẵỗ gjpqy ÅÇĢ', '9,999,999,999'];
+
+const MISLEADING = { address: `https://${'accounts.'.repeat(6)}example.net/sign-in?from=mail`, names: 'bank.example.com', unknown: false };
+
+/** Stands in for the part of the app that cleans messages, which a plain browser does not have. Runs in the page, before the app. */
+function standIn(document_) {
+  if (window !== top) return;
+  const calls = [];
+  const heard = new Map();
+  let id = 0;
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+    transformCallback(call) {
+      calls.push(call);
+      return calls.length - 1;
+    },
+    async invoke(command, values) {
+      if (command === 'show_message') return { id: ++id, address: document_, links: ['https://example.net/plan'], waiting: !values.pictures, plain: false };
+      if (command === 'plugin:event|listen') heard.set(values.event, calls[values.handler]);
+      return 0;
+    },
+  };
+  window.__ask = (question) => heard.get('link')({ event: 'link', id: 0, payload: question });
+}
+
+/** A message in a frame says how tall it is, and which link is under the pointer. */
+const FRAME = `data:text/html,${encodeURIComponent('<!doctype html><html lang="en"><title>Message</title><body style="margin:0;font:14px/20px Arial"><p>Hello</p><script>parent.postMessage({ height: 300 }, "*"); parent.postMessage({ link: "https://example.net/plan" }, "*")</script>')}`;
 
 /** Runs `visit(name)` in each state. */
 export async function eachState(page, reload, visit) {
@@ -100,6 +129,30 @@ export async function eachState(page, reload, visit) {
   if (await find.count()) {
     await find.fill('zzqx');
     await state('settings: nothing found');
+  }
+  await frameStates(page, open, state);
+}
+
+/** The states that need a message in a frame. Always last, because the stand-in stays. */
+async function frameStates(page, open, state) {
+  await page.addInitScript(standIn, FRAME);
+  await page.evaluate((key) => localStorage.setItem(key, JSON.stringify({ ...JSON.parse(localStorage.getItem(key)), pictures: 'ask' })), SETTINGS_KEY);
+  await open();
+  await page.getByRole('tab', { name: /Newsletters/ }).click();
+  await page.getByRole('option', { name: /What to plant this month/ }).first().click();
+  await page.getByRole('button', { name: 'Show pictures' }).first().waitFor();
+  await page.locator('.link-address').first().waitFor();
+  await state('message in a frame');
+  for (const [name, question] of [
+    ['misleading link', MISLEADING],
+    ['mail address', { address: 'mailto:ana@example.com', names: null, unknown: false }],
+    ['link that cannot open', { address: 'https://odd.example.net/', names: null, unknown: true }],
+  ]) {
+    await page.evaluate((q) => window.__ask(q), question);
+    await page.getByRole('dialog').waitFor();
+    await state(`dialog: ${name}`);
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog').waitFor({ state: 'detached' });
   }
 }
 

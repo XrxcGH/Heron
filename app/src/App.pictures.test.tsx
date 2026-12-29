@@ -1,14 +1,15 @@
+import { act } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
-import type { Frames } from './reading/frames';
+import type { Frames, LinkQuestion } from './reading/frames';
 import { App } from './App';
 import { render, unmount } from './test/render';
 
 const frames = vi.hoisted(() => ({
-  show: vi.fn(async () => ({ id: 1, address: 'about:blank', links: [], waiting: false })),
+  show: vi.fn(async () => ({ id: 1, address: 'about:blank', links: [], waiting: false, plain: false })),
   hide: () => {},
-  open: () => {},
-  onQuestion: () => () => {},
+  open: vi.fn(),
+  onQuestion: vi.fn((_ask: (question: LinkQuestion) => void) => () => {}),
 }));
 vi.mock('./native', () => ({ frames, closeWindow: null, setWindowMode: () => {} }));
 // Every message has a look of its own.
@@ -43,4 +44,14 @@ it('loads pictures at once, except in Spam and when the person wants to be asked
   expect(await load('Inbox', 'show')).toBe(true);
   expect(await load('Inbox', 'ask')).toBe(false);
   expect(await load('Spam', 'show')).toBe(false);
+});
+
+it('opens a link after the question, and only then', async () => {
+  await render(<App />);
+  const ask = frames.onQuestion.mock.lastCall![0];
+  await act(async () => ask({ address: 'https://bad.example.net/login', names: 'bank.example.com', unknown: false }));
+  expect(frames.open).not.toHaveBeenCalled();
+  await page.getByRole('button', { name: 'Open bad.example.net' }).click();
+  expect(frames.open).toHaveBeenCalledExactlyOnceWith('https://bad.example.net/login');
+  expect(document.querySelector('dialog')).toBe(null);
 });

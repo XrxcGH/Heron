@@ -396,15 +396,28 @@
     // A click has to work on the whole face of a control: in the middle, and near each corner of the part that shows.
     // The open list of a search or choice box covers what is under it on purpose, and so does a menu or dialog.
     const lists = [...document.querySelectorAll('[role=combobox][aria-expanded=true][aria-controls]')].map((box) => document.getElementById(box.getAttribute('aria-controls'))?.parentElement).filter((list) => list && !list.querySelector('main'));
+    // What is open on top may cover the page, and not its own controls.
+    const onTop = (over, el) => {
+      const popup = over.closest(POPUP);
+      return (popup && !popup.contains(el)) || lists.some((list) => list.contains(over) && !list.contains(el));
+    };
+    // The edge between two panes can be caught a few pixels inside each one, but the line itself lies over nothing.
+    const besideEdge = (over, [x, y]) => {
+      const edge = over.closest('[role=separator]');
+      if (!edge) return false;
+      const r = rect(edge);
+      const away = Math.max(r.left - x, x - r.right, r.top - y, y - r.bottom);
+      return away > 0 && away <= 6;
+    };
     for (const el of targets) {
       const r = inter(rect(el), window_(el));
       if (r.right - r.left < 12 || r.bottom - r.top < 12 || cs(el).display === 'inline' || cs(el).pointerEvents === 'none') continue;
       const spots = [[(r.left + r.right) / 2, (r.top + r.bottom) / 2], ...[r.left + 5, r.right - 5].flatMap((x) => [r.top + 5, r.bottom - 5].map((y) => [x, y]))];
       const label = el.closest('label') ?? el.labels?.[0];
-      const over = spots.map(([x, y]) => document.elementFromPoint(x, y)).find((hit) => hit && !el.contains(hit) && !hit.contains(el) && !label?.contains(hit));
-      // The edge between two panes can be caught a few pixels inside each one.
-      if (over?.closest('[role=separator]')) continue;
-      if (over && !over.closest(POPUP) && !lists.some((list) => list.contains(over))) add('control-covered', el, `Part of this is under "${where(over)}", so a click there misses.`, el.innerText || el.getAttribute('aria-label') || '');
+      const over = spots
+        .map((spot) => [document.elementFromPoint(...spot), spot])
+        .find(([hit, spot]) => hit && !el.contains(hit) && !hit.contains(el) && !label?.contains(hit) && !besideEdge(hit, spot) && !onTop(hit, el))?.[0];
+      if (over) add('control-covered', el, `Part of this is under "${where(over)}", so a click there misses.`, el.innerText || el.getAttribute('aria-label') || '');
     }
     const disabled = (el) => el.closest(':disabled, [aria-disabled=true]');
     const readable = (el, color, size, weight, text) => {
