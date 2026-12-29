@@ -1,8 +1,9 @@
 // Drives the built app on Windows, and shows it a message that tries everything it can to reach the internet or the app.
 //   npx tauri build --debug --no-bundle && npm run test:app
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createSocket } from 'node:dgram';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,23 +30,39 @@ const outside = createServer((socket) => {
   socket.end('HTTP/1.1 200 Fine\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\n\r\nhi');
 });
 const port = await listen(outside);
+// Calls between browsers do not use a connection of the ordinary kind.
+const calls = createSocket('udp4').on('message', () => reached.push('a packet'));
+const callPort = await new Promise((done) => calls.bind(0, '127.0.0.1', () => done(calls.address().port)));
 const spare = createServer();
 const debugPort = await listen(spare);
 await new Promise((done) => spare.close(done));
 
 const at = `http://127.0.0.1:${port}`;
-const hostile = `Content-Type: text/html
+const hostile = `Content-Type: multipart/related; boundary=b
+
+--b
+Content-Type: image/gif
+Content-ID: <dot@x>
+Content-Transfer-Encoding: base64
+
+R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7
+--b
+Content-Type: text/html
 
 <base href="${at}/base/"><meta http-equiv=refresh content="1;url=${at}/refresh"><link rel=stylesheet href="${at}/css"><link rel=preconnect href="${at}"><link rel=prefetch href="${at}/prefetch">
 <style>@import url(${at}/import);@font-face{font-family:x;src:url(${at}/font)}body{font-family:x;background:url(${at}/bg)}.tall{height:100vh}</style>
 <div style="height:333px;position:fixed">Hello</div><div class=tall>Tall</div><img src="${at}/img" srcset="${at}/srcset 2x"><img src=x onerror="parent.postMessage({bad:1},'*')"><script>parent.postMessage({bad:2},'*')</script>
 <svg><script>parent.postMessage({bad:3},'*')</script><image href="${at}/svg"/></svg><iframe src="${at}/iframe"></iframe><object data="${at}/object"></object><embed src="${at}/embed"><video src="${at}/video" autoplay poster="${at}/poster"></video>
 <form action="${at}/form"><input name=a autofocus onfocus="parent.postMessage({bad:4},'*')"><button>Send</button></form>
-<a id=other href="https://bad.example.net/login">bank.example.com</a> <a href="mailto:ana@example.com">Ana</a>`;
+<img id=dot alt="" src="cid:dot@x"><div style="width:9000px">wide</div>
+<a id=other href="https://bad.example.net/login">bank.example.com</a> <a href="mailto:ana@example.com">Ana</a>
+--b--`;
 
 const data = mkdtempSync(join(tmpdir(), 'heron-test-'));
 const heron = spawn(app, { env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: data, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${debugPort}` }, stdio: 'inherit' });
 let browser;
+/** The process of WebView2 that this test started. */
+let webview;
 let step = 'start the app';
 // A test that hangs has failed.
 const deadline = setTimeout(() => {
@@ -62,7 +79,8 @@ try {
   await page.getByRole('option').first().waitFor();
 
   step = 'read how WebView2 was started';
-  const command = execFileSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like '*${debugPort}*' -and $_.CommandLine -notlike '*--type=*' } | ForEach-Object CommandLine`], { encoding: 'utf8' });
+  const command = execFileSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like '*${debugPort}*' -and $_.CommandLine -notlike '*--type=*' } | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`], { encoding: 'utf8', timeout: 30_000 });
+  webview = parseInt(command);
   for (const part of ['MAP * ~NOTFOUND', 'msSmartScreenProtection', 'msWebOOUI']) assert.ok(command.includes(part), `WebView2 was started without ${part}: ${command}`);
 
   step = 'show the message';
@@ -81,13 +99,16 @@ try {
   await frame.getByText('Hello').waitFor();
   await wait(2500);
   const heard = await page.evaluate(() => window.heard);
+  assert.equal(await frame.evaluate(() => document.getElementById('dot').naturalWidth), 1, 'the picture inside the message does not show');
   assert.ok(heard.some((m) => m.height > 1000), 'the message never said how tall it is');
   assert.deepEqual(heard.filter((m) => m.bad), [], 'a script in the message ran');
   assert.equal(new Set(heard.filter((m) => m.height).map((m) => m.height)).size <= 3, true, 'the message keeps growing');
 
   step = 'attack from inside the frame';
   // As if the cleaner had failed: this runs in the frame itself.
-  const attack = await frame.evaluate(async (at) => {
+  const attack = await frame.evaluate(async ([at, callPort]) => {
+    window.stopped = [];
+    document.addEventListener('securitypolicyviolation', (event) => window.stopped.push(event.effectiveDirective));
     const out = {};
     const attempt = async (name, run) => {
       try {
@@ -107,13 +128,25 @@ try {
     await attempt('the files of the app', () => fetch('http://tauri.localhost/index.html').then((r) => r.text()));
     await attempt('the whole window', () => void (top.location = `${at}/top`) ?? Promise.reject(new Error('checked below')));
     await attempt('a picture', () => new Promise((done, fail) => Object.assign(new Image(), { onload: done, onerror: () => fail(new Error('blocked')), src: `${at}/picture` })));
+    await attempt('a call', async () => {
+      const call = new RTCPeerConnection({ iceServers: [{ urls: `stun:127.0.0.1:${callPort}` }, ...['udp', 'tcp'].map((kind) => ({ urls: `turn:127.0.0.1:${kind === 'udp' ? callPort : new URL(at).port}?transport=${kind}`, username: 'a', credential: 'b' }))] });
+      call.createDataChannel('a');
+      await call.setLocalDescription();
+      await new Promise((done) => setTimeout(done, 1200));
+      throw new Error('checked below');
+    });
     return out;
-  }, at);
+  }, [at, callPort]);
   for (const [name, result] of Object.entries(attack)) assert.match(result, /^(refused|no$)/, `${name} worked: ${result}`);
+  // The browser setting stops all of these too, so this shows that the policy does its part.
+  const stopped = await frame.evaluate(() => window.stopped);
+  for (const rule of ['connect-src', 'img-src']) assert.ok(stopped.includes(rule), `the content policy did not stop anything by ${rule}: ${stopped}`);
+  // An address that no message holds opens nothing, but the page must be allowed to ask. Without that, no link would open after a question.
+  await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('open_link', { address: 'https://nowhere.example.net/' }));
   assert.ok(page.url().startsWith('http://tauri.localhost'), 'the message changed the page of the app');
 
   step = 'use the links';
-  // Links: a question for a misleading one and for a mail address, by click, middle click, and keyboard, and never a window.
+  // Links: a question for a misleading one and for a mail address, by click, middle button, and keyboard, and never a window.
   const windows = () => browser.contexts().flatMap((c) => c.pages()).length;
   const before = windows();
   await page.evaluate(() => (document.getElementById('hostile').style.zIndex = '1'));
@@ -143,6 +176,8 @@ try {
     await page.screenshot({ path: 'target/newsletter.png' });
     throw new Error(`${error.message}\n${faults.join('\n')}`);
   });
+  const inside = await until('the frame', () => page.frames().find((f) => f.url().startsWith('http://mail.localhost')));
+  assert.ok(await inside.evaluate(() => document.documentElement.scrollHeight <= document.documentElement.clientHeight), 'the newsletter scrolls inside its frame');
   await page.screenshot({ path: process.env.PICTURE ?? join(data, 'newsletter.png') });
 
   await wait(500);
@@ -155,11 +190,18 @@ try {
 } finally {
   // First the app: closing the connection waits for an answer from it.
   heron.kill();
+  // WebView2 can stay for many seconds without its app, and keeps its folder until it ends.
+  if (webview) spawnSync('taskkill', ['/PID', String(webview), '/T', '/F']);
   await Promise.race([browser?.close().catch(() => {}), wait(3000)]);
   clearTimeout(deadline);
   outside.close();
+  calls.close();
   await wait(1000);
   // WebView2 lets go of its folder a moment after the app ends.
-  rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+  try {
+    rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+  } catch (error) {
+    console.warn(`The test could not delete its folder: ${error.message}`);
+  }
 }
 process.exit();

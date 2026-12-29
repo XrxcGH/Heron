@@ -4,8 +4,9 @@ import script from '../../src-tauri/src/frame.js?raw';
 import style from '../../src-tauri/src/frame.css?raw';
 import tokens from '../theme/tokens.css?raw';
 import { render, settle, unmount } from '../test/render';
+import { Menu } from '../shell/Menu';
 import '../shell/shell.css';
-import { readReport, TALLEST, type Frames, type Shown } from './frames';
+import { readReport, shortAddress, TALLEST, type Frames, type Shown } from './frames';
 import { LinkDialog } from './LinkDialog';
 import { MessageFrame } from './MessageFrame';
 import { ReadingPane } from './ReadingPane';
@@ -14,7 +15,7 @@ import './reading.css';
 const LINK = 'https://example.org/a';
 /** What the app builds for a message, with the same script and styles. */
 const document_ = (html: string) =>
-  `data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html><html data-theme="light"><style>${tokens}${style}</style><body><div style="overflow:auto hidden">${html}</div><script>${script}</script></body></html>`)}`;
+  `data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html><html data-theme="light"><style>${tokens}${style}</style><body><heron-box style="display:block;overflow:auto hidden">${html}</heron-box><script>${script}</script></body></html>`)}`;
 
 function made(html: string, more: Partial<Shown> = {}) {
   let id = 0;
@@ -42,7 +43,8 @@ describe('what a frame may report', () => {
     expect(readReport({ height: 1e9 }, [])).toEqual({ height: TALLEST });
     expect(readReport({ link: LINK }, [LINK])).toEqual({ link: LINK });
     expect(readReport({ link: null }, [LINK])).toEqual({ link: null });
-    for (const bad of [null, 'x', 5, {}, { height: -1 }, { height: NaN }, { height: Infinity }, { height: '5' }, { link: 'https://example.com/other' }, { link: 5 }])
+    expect(readReport({ key: 'find' }, [])).toEqual({ key: 'find' });
+    for (const bad of [null, 'x', 5, {}, { height: -1 }, { height: NaN }, { height: Infinity }, { height: '5' }, { link: 'https://example.com/other' }, { link: 5 }, { key: 'Enter' }])
       expect(readReport(bad, [LINK])).toBe(null);
   });
 });
@@ -63,6 +65,46 @@ describe('a message in its frame', () => {
     await settle();
     expect(frame()!.offsetHeight).toBeLessThan(120);
     expect(document.documentElement.scrollWidth).toBe(800);
+  });
+
+  it('is as tall as a picture that is all there is, and that arrives late', async () => {
+    await draw(made('<img id="late" style="display:block"><script>setTimeout(() => (late.src = URL.createObjectURL(new Blob([`<svg xmlns="http://www.w3.org/2000/svg" width="80" height="60"/>`], { type: "image/svg+xml" }))), 300)</script>'));
+    await tall(60);
+  });
+
+  it('counts the space around the message, whatever its styles say', async () => {
+    await draw(made('<style>body{padding:20px 0;overflow:hidden}div{margin:16px 0;height:100px}</style><div></div>'));
+    await tall(172);
+    await draw(made('<style>body{width:3000px}</style><div style="height:100px"></div>'));
+    await vi.waitFor(() => expect(frame()!.offsetHeight).toBeLessThan(120));
+    await settle();
+    expect(frame()!.offsetHeight).toBeGreaterThanOrEqual(100);
+  });
+
+  it('passes on Escape and Ctrl+F, and no other key', async () => {
+    await draw(made('<button>Text</button>'));
+    await vi.waitFor(() => expect(frame()?.offsetHeight).toBeGreaterThan(10));
+    const keys: string[] = [];
+    const listen = (event: KeyboardEvent) => keys.push(`${event.ctrlKey ? 'Ctrl+' : ''}${event.key}`);
+    window.addEventListener('keydown', listen);
+    await userEvent.click(page.frameLocator(page.elementLocator(frame()!)).getByText('Text'));
+    await userEvent.keyboard('a{Escape}{Control>}f{/Control}');
+    await vi.waitFor(() => expect(keys).toEqual(['Escape', 'Ctrl+f']));
+    window.removeEventListener('keydown', listen);
+  });
+
+  it('shows the whole site of a long address', async () => {
+    const site = `https://accounts.example.com.${'a'.repeat(60)}.${'b'.repeat(60)}.${'c'.repeat(60)}.example.net`;
+    expect(shortAddress(`${site}/${'d'.repeat(5000)}`)).toBe(`${site}/${'d'.repeat(99)}\u2026`);
+    expect(shortAddress(LINK)).toBe(LINK);
+    await page.viewport(400, 600);
+    await draw(made(`<a href="${site}/">Sign in</a>`, { links: [`${site}/`] }));
+    await vi.waitFor(() => expect(frame()?.offsetHeight).toBeGreaterThan(10));
+    await page.frameLocator(page.elementLocator(frame()!)).getByText('Sign in').hover();
+    await vi.waitFor(() => expect(document.querySelector('.link-address')?.textContent).toBe(`${site}/`));
+    const box = document.querySelector('.link-address')!;
+    expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth);
+    expect(box.getBoundingClientRect().bottom).toBeLessThanOrEqual(600);
   });
 
   it('cannot reach the page', async () => {
@@ -134,11 +176,73 @@ describe('a message in its frame', () => {
 });
 
 describe('a conversation with a message in a frame', () => {
+  const ana = { name: 'Ana', address: 'ana@example.com' };
+  const message = (id: string) => ({ id, from: ana, to: [ana], date: 0, body: ['Hello'], raw: 'x', read: true });
+  const conversation = { id: 'c', accountId: 'a', folder: 'inbox', tab: 'people', subject: 'Hello', starred: false } as const;
+  const account = { name: 'Home', letter: 'H', className: 'pattern-1', style: {} };
+  const scroller = () => document.querySelector<HTMLElement>('.reading-scroll')!;
+  /** A message that takes the height it is told, like one whose pictures arrive late. */
+  const LATE = '<div id="late" style="height:300px"></div><script>addEventListener("message", (event) => { late.style.height = `${event.data}px`; late.dispatchEvent(new Event("load")); })</script>';
+  const grow = async (frame: HTMLIFrameElement, height: number) => {
+    frame.contentWindow!.postMessage(height, '*');
+    await vi.waitFor(() => expect(frame.offsetHeight).toBe(height));
+    await settle();
+  };
+  /** Two messages in a low pane, with both open. */
+  const two = async (askPictures = false) => {
+    await render(<div style={{ height: 300, display: 'grid' }}><ReadingPane account={account} conversation={{ ...conversation, messages: [message('1'), message('2')] }} unreadIds={['1']} frames={made(LATE)} askPictures={askPictures} /></div>);
+    await vi.waitFor(() => expect([...document.querySelectorAll('iframe')].map((one) => one.offsetHeight)).toEqual([300, 300]));
+    await settle();
+  };
+
+  it('stays where the person scrolled to over a message, when a message gets taller', async () => {
+    await two();
+    expect(scroller().scrollTop).toBeGreaterThan(100);
+    // What a wheel over a frame does: the page sees only that the messages moved.
+    scroller().scrollTop = 40;
+    await settle();
+    await grow(document.querySelectorAll('iframe')[1]!, 900);
+    expect(scroller().scrollTop).toBe(40);
+  });
+
+  it('stays where it is when the person opens the quoted text', async () => {
+    await two();
+    const last = document.querySelectorAll('iframe')[1]!;
+    await grow(last, 50);
+    const before = scroller().scrollTop;
+    last.focus();
+    await grow(last, 900);
+    expect(scroller().scrollTop).toBe(before);
+  });
+
+  it('still goes to the newest message when a message gets shorter or taller by itself', async () => {
+    await two();
+    const [first, last] = document.querySelectorAll('iframe');
+    await grow(first!, 20);
+    await grow(last!, 50);
+    await grow(last!, 900);
+    const article = last!.closest('article')!;
+    expect(Math.abs(article.getBoundingClientRect().top - scroller().getBoundingClientRect().top)).toBeLessThanOrEqual(2);
+  });
+
+  it('keeps the focus in the conversation after Show pictures', async () => {
+    await two(true);
+    page.getByRole('button', { name: 'Show pictures' }).first().element().focus();
+    await userEvent.keyboard('{Enter}');
+    await vi.waitFor(() => expect(page.getByRole('button', { name: 'Show pictures' }).elements()).toHaveLength(1));
+    expect(document.activeElement).toBe(scroller());
+  });
+
+  it('lets a menu close when the person clicks on it', async () => {
+    await render(<><Menu label="View" items={[{ label: 'One' }]} /><MessageFrame frames={made('<div style="height:300px">Text</div>')} raw="x" title="Message" askPictures={false} /></>);
+    await tall(300);
+    await page.getByRole('button', { name: 'View' }).click();
+    expect(document.querySelector('[role="menu"]')).not.toBe(null);
+    await userEvent.click(page.frameLocator(page.elementLocator(frame()!)).getByText('Text'), { position: { x: 200, y: 200 } });
+    await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).toBe(null));
+  });
+
   it('shows it, below an older message', async () => {
-    const ana = { name: 'Ana', address: 'ana@example.com' };
-    const message = (id: string) => ({ id, from: ana, to: [ana], date: 0, body: ['Hello'], raw: 'x', read: true });
-    const conversation = { id: 'c', accountId: 'a', folder: 'inbox', tab: 'people', subject: 'Hello', starred: false } as const;
-    const account = { name: 'Home', letter: 'H', className: 'pattern-1', style: {} };
     for (const messages of [[message('1')], [message('1'), message('2')]]) {
       await render(<ReadingPane key={messages.length} account={account} conversation={{ ...conversation, messages }} unreadIds={[]} frames={made('<div style="height:300px"></div>')} askPictures={false} />);
       await tall(300);
@@ -165,6 +269,25 @@ describe('the question about a link', () => {
     expect(open).not.toHaveBeenCalled();
     await page.getByRole('button', { name: 'Open bad.example.net' }).click();
     expect(open).toHaveBeenCalledExactlyOnceWith('https://bad.example.net/login');
+  });
+
+  it('fits in the dialog with a long site', async () => {
+    await page.viewport(400, 600);
+    const site = `${'a'.repeat(60)}.${'b'.repeat(60)}.example.net`;
+    await ask(`https://${site}/`, 'bank.example.com');
+    expect(document.querySelector('dialog')!.textContent).toContain(site);
+    const body = document.querySelector('dialog')!;
+    expect(body.scrollWidth).toBeLessThanOrEqual(body.clientWidth);
+    expect(page.getByRole('button', { name: 'Open this site' }).query()).not.toBe(null);
+  });
+
+  it('reads who a mail link is for, and offers nothing to copy when that is nobody', async () => {
+    await ask('mailto:?to=ana@example.com&subject=Hi', null);
+    expect(document.querySelector('.link-whole')!.textContent).toBe('ana@example.com');
+    await ask('mailto:?subject=Look&body=https://example.org', null);
+    expect(document.querySelector('dialog')!.textContent).toContain('without an address');
+    expect(page.getByRole('button', { name: 'Copy address' }).query()).toBe(null);
+    expect(document.activeElement?.textContent).toBe('Close');
   });
 
   it('copies a mail address', async () => {

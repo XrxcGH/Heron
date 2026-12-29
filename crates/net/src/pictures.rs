@@ -4,7 +4,7 @@ use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
     header::ACCEPT,
     redirect::Policy,
-    Client,
+    Certificate, Client,
 };
 use std::{
     error::Error,
@@ -13,13 +13,15 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{select, sync::Semaphore, time::timeout};
 use url::{Host, Url};
 
 const MOST_BYTES: usize = 20 << 20;
 const LONGEST: Duration = Duration::from_secs(20);
 const REDIRECTS: usize = 5;
 const AT_ONCE: usize = 8;
+/// So that a slow server in one message leaves turns for the pictures of another.
+const AT_ONCE_FOR_ONE: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picture {
@@ -50,6 +52,8 @@ pub enum Refused {
     TooLarge,
     #[error("the picture takes too long")]
     TooSlow,
+    #[error("the message is closed")]
+    Closed,
     #[error("the picture cannot be downloaded")]
     Failed,
 }
@@ -59,6 +63,29 @@ struct Limits {
     public: fn(IpAddr) -> bool,
     bytes: usize,
     time: Duration,
+}
+
+/// The downloads of one message.
+pub struct Batch {
+    turn: Semaphore,
+    /// Has no turns to give. It only tells when the message is closed.
+    open: Semaphore,
+}
+
+impl Default for Batch {
+    fn default() -> Batch {
+        Batch {
+            turn: Semaphore::new(AT_ONCE_FOR_ONE),
+            open: Semaphore::new(0),
+        }
+    }
+}
+
+impl Batch {
+    /// Stops the downloads that run, and those that wait.
+    pub fn close(&self) {
+        self.open.close();
+    }
 }
 
 pub struct Pictures {
@@ -79,7 +106,30 @@ impl Pictures {
     }
 
     fn with(limits: Limits, names: Arc<dyn Names>) -> Result<Pictures, Refused> {
-        let client = Client::builder()
+        let own = || webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter();
+        let computer = rustls_native_certs::load_native_certs().certs;
+        // One that cannot be read must not cost the person all pictures.
+        let client = Pictures::client(limits, names.clone(), own().chain(&computer))
+            .or_else(|_| Pictures::client(limits, names, own()))
+            .map_err(|_| Refused::Failed)?;
+        Ok(Pictures {
+            client,
+            limits,
+            turn: Semaphore::new(AT_ONCE),
+        })
+    }
+
+    fn client(
+        limits: Limits,
+        names: Arc<dyn Names>,
+        roots: impl Iterator<Item = impl AsRef<[u8]>>,
+    ) -> reqwest::Result<Client> {
+        let roots: Vec<_> = roots
+            .map(|root| Certificate::from_der(root.as_ref()))
+            .collect::<Result<_, _>>()?;
+        Client::builder()
+            // Windows would ask any address that a certificate names, also in a private network, while it checks the certificate.
+            .tls_certs_only(roots)
             // A proxy would look up the name itself, and Heron could not check where it leads.
             .no_proxy()
             .referer(false)
@@ -99,16 +149,19 @@ impl Pictures {
                 }
             }))
             .build()
-            .map_err(|_| Refused::Failed)?;
-        Ok(Pictures {
-            client,
-            limits,
-            turn: Semaphore::new(AT_ONCE),
-        })
     }
 
-    pub async fn fetch(&self, address: &Url) -> Result<Picture, Refused> {
+    pub async fn fetch(&self, address: &Url, batch: &Batch) -> Result<Picture, Refused> {
+        select! {
+            biased;
+            _ = batch.open.acquire() => Err(Refused::Closed),
+            picture = self.fetch_in_turn(address, batch) => picture,
+        }
+    }
+
+    async fn fetch_in_turn(&self, address: &Url, batch: &Batch) -> Result<Picture, Refused> {
         check(address, self.limits.public)?;
+        let _own = batch.turn.acquire().await.map_err(|_| Refused::Failed)?;
         let _turn = self.turn.acquire().await.map_err(|_| Refused::Failed)?;
         // For all of it, so a server that sends one byte at a time is cut off too.
         timeout(self.limits.time, self.download(address))
@@ -334,7 +387,7 @@ mod tests {
     }
 
     async fn get(pictures: &Pictures, address: String) -> Result<Picture, Refused> {
-        pictures.fetch(&Url::parse(&address).unwrap()).await
+        pictures.fetch(&Url::parse(&address).unwrap(), &Batch::default()).await
     }
 
     #[tokio::test]
@@ -477,6 +530,100 @@ mod tests {
         }
         let result = get(&pictures(&["127.0.0.1"]), "data:image/gif;base64,R0lGODlh".into()).await;
         assert_eq!(result, Err(Refused::Address));
+    }
+
+    // Windows would hold one thread while it asks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_certificate_cannot_make_windows_ask_an_address() {
+        let (router, asked) = server(answer("200 OK", b"x"), false).await;
+        let issuer = format!("http://127.0.0.1:{router}/restart");
+        // Authority Information Access (1.3.6.1.5.5.7.1.1): the issuer (1.3.6.1.5.5.7.48.2) is at this address.
+        let id = [6, 8, 0x2b, 6, 1, 5, 5, 7, 0x30, 2, 0x86, issuer.len() as u8];
+        let inner = [&id[..], issuer.as_bytes()].concat();
+        let list = [&[0x30, inner.len() as u8 + 2, 0x30, inner.len() as u8][..], &inner].concat();
+        let mut leaf = rcgen::CertificateParams::new(vec!["shop.example".into()]).unwrap();
+        leaf.custom_extensions = vec![rcgen::CustomExtension::from_oid_content(
+            &[1, 3, 6, 1, 5, 5, 7, 1, 1],
+            list,
+        )];
+        let [ca_key, key] = [(); 2].map(|_| rcgen::KeyPair::generate().unwrap());
+        let mut ca = rcgen::CertificateParams::new(vec![]).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca.distinguished_name
+            .push(rcgen::DnType::CommonName, "Heron test issuer");
+        let leaf = leaf.signed_by(&key, &rcgen::Issuer::new(ca, ca_key)).unwrap();
+        let config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf.der().clone()], key.serialize_der().try_into().unwrap())
+                .unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let came = Arc::new(AtomicUsize::new(0));
+        let count = came.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = tls.accept(stream).await;
+            }
+        });
+        let result = get(&pictures(&["127.0.0.1"]), format!("https://shop.example:{port}/a.gif")).await;
+        assert_eq!((result, came.load(Ordering::SeqCst)), (Err(Refused::Failed), 1));
+        assert_eq!(asked.lock().unwrap()[..], [""; 0]);
+    }
+
+    #[test]
+    fn a_proxy_is_never_asked() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let address = format!("http://{}", proxy.local_addr().unwrap());
+        // The variables count for a whole process, so another one runs the ordinary test.
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("a_picture_arrives")
+            .envs(["HTTP_PROXY", "http_proxy", "ALL_PROXY"].map(|name| (name, &address)))
+            .env_remove("NO_PROXY")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && said.contains("1 passed"), "{said}");
+        assert!(proxy.accept().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_closed_message_stops_its_downloads_and_leaves_turns_for_another() {
+        let (slow, asked) = server(vec![], true).await;
+        let (port, _) = server(answer("200 OK", GIF), false).await;
+        let mut all = pictures(&["127.0.0.1"]);
+        all.limits.time = Duration::from_secs(60);
+        let all = Arc::new(all);
+        let batch = Arc::new(Batch::default());
+        let address = Url::parse(&format!("http://shop.example:{slow}/")).unwrap();
+        let running: Vec<_> = (0..20)
+            .map(|_| {
+                let (all, batch, address) = (all.clone(), batch.clone(), address.clone());
+                tokio::spawn(async move { all.fetch(&address, &batch).await })
+            })
+            .collect();
+        while asked.lock().unwrap().len() < AT_ONCE_FOR_ONE {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // While the first message still waits for its server.
+        let other = timeout(
+            Duration::from_secs(5),
+            get(&all, format!("http://shop.example:{port}/")),
+        )
+        .await;
+        assert!(other.unwrap().is_ok());
+        batch.close();
+        for one in running {
+            let result = timeout(Duration::from_secs(5), one).await.unwrap().unwrap();
+            assert_eq!(result, Err(Refused::Closed));
+        }
+        assert_eq!(asked.lock().unwrap().len(), AT_ONCE_FOR_ONE);
+        assert_eq!(all.fetch(&address, &batch).await, Err(Refused::Closed));
     }
 
     #[test]

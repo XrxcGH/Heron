@@ -28,14 +28,21 @@ export interface Frames {
   onQuestion(ask: (question: LinkQuestion) => void): () => void;
 }
 
+/** An address to show in little room. The site is always whole, because its end says who it belongs to. */
+export function shortAddress(address: string): string {
+  const site = /^[a-z]+:\/\/[^/?#]*/.exec(address)?.[0].length ?? 0;
+  return address.length > site + 100 ? `${address.slice(0, site + 100)}\u2026` : address;
+}
+
 /** Taller than this, a message scrolls inside its frame. */
 export const TALLEST = 50_000;
 
 /** What a frame reported, or null if it is not something that a frame of ours says. */
-export function readReport(data: unknown, links: string[]): { height: number } | { link: string | null } | null {
+export function readReport(data: unknown, links: string[]): { height: number } | { link: string | null } | { key: 'back' | 'find' } | null {
   if (typeof data !== 'object' || data === null) return null;
-  const { height, link } = data as Record<string, unknown>;
+  const { height, link, key } = data as Record<string, unknown>;
   if (typeof height === 'number' && height >= 0 && height < Infinity) return { height: Math.min(Math.ceil(height), TALLEST) };
+  if (key === 'back' || key === 'find') return { key };
   if (link === null || (typeof link === 'string' && links.includes(link))) return { link };
   return null;
 }

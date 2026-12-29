@@ -224,6 +224,11 @@ blockquote {
   background: var(--panel);
   color: var(--text);
   font-size: var(--t-hint);
+  overflow-wrap: anywhere;
+}
+/* While a pane is dragged, so that it can be dropped on a message too. */
+[data-dragging] .message-frame {
+  pointer-events: none;
 }
 .link-sites dd,
 .link-whole {

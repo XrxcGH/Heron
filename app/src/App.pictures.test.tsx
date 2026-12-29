@@ -1,0 +1,46 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { page } from 'vitest/browser';
+import type { Frames } from './reading/frames';
+import { App } from './App';
+import { render, unmount } from './test/render';
+
+const frames = vi.hoisted(() => ({
+  show: vi.fn(async () => ({ id: 1, address: 'about:blank', links: [], waiting: false })),
+  hide: () => {},
+  open: () => {},
+  onQuestion: () => () => {},
+}));
+vi.mock('./native', () => ({ frames, closeWindow: null, setWindowMode: () => {} }));
+// Every message has a look of its own.
+vi.mock('./mail/sample', async (original) => {
+  const real = await original<typeof import('./mail/sample')>();
+  const sampleMail: typeof real.sampleMail = (...from) => {
+    const box = real.sampleMail(...from);
+    for (const message of box.conversations.flatMap((conversation) => conversation.messages)) message.raw = 'Hello';
+    return box;
+  };
+  return { ...real, sampleMail };
+});
+
+beforeEach(async () => {
+  localStorage.clear();
+  frames.show.mockClear();
+  await page.viewport(1280, 800);
+});
+afterEach(unmount);
+
+/** Opens a message of its own look in a folder, and says whether its pictures load at once. */
+async function load(folder: 'Inbox' | 'Spam', pictures: 'show' | 'ask') {
+  localStorage.setItem('heron.settings', JSON.stringify({ pictures }));
+  await render(<App />);
+  await page.getByRole('navigation').getByText(folder, { exact: true }).first().click();
+  await page.getByRole('option').first().click();
+  await vi.waitFor(() => expect(frames.show).toHaveBeenCalled());
+  return (frames.show.mock.lastCall as unknown as Parameters<Frames['show']>)[2];
+}
+
+it('loads pictures at once, except in Spam and when the person wants to be asked', async () => {
+  expect(await load('Inbox', 'show')).toBe(true);
+  expect(await load('Inbox', 'ask')).toBe(false);
+  expect(await load('Spam', 'show')).toBe(false);
+});

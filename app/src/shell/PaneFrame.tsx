@@ -49,7 +49,9 @@ export function PaneFrame({ id, title, menu, actions, onDropPane, children }: Pr
           onDragStart={(event) => {
             event.dataTransfer.setData(DRAG_TYPE, id);
             event.dataTransfer.effectAllowed = 'move';
+            document.documentElement.setAttribute('data-dragging', '');
           }}
+          onDragEnd={() => document.documentElement.removeAttribute('data-dragging')}
         >
           <Icon name="grip" />
         </span>

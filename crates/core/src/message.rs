@@ -601,7 +601,7 @@ fn hidden(c: char) -> bool {
 }
 
 /// Characters that nobody sees, and that names in some languages need.
-fn joiner(c: char) -> bool {
+pub(crate) fn joiner(c: char) -> bool {
     matches!(c, '\u{200c}' | '\u{200d}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{fff0}'..='\u{fffb}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0080}'..='\u{e0fff}')
 }
 

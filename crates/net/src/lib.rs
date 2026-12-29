@@ -2,4 +2,4 @@
 
 mod pictures;
 
-pub use pictures::{Picture, Pictures, Refused};
+pub use pictures::{Batch, Picture, Pictures, Refused};

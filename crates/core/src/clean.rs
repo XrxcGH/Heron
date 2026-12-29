@@ -2,7 +2,7 @@
 //!
 //! The frame that shows it blocks scripts and the network too. Neither one relies on the other.
 
-use crate::message::tidy;
+use crate::message::{joiner, tidy};
 use ammonia::{Builder, UrlRelative};
 use cssparser::{ParseError, Parser, ToCss, Token as Css};
 use html5ever::{
@@ -10,7 +10,7 @@ use html5ever::{
     tokenizer::{states::Rawtext, BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     fmt::Write,
     mem,
@@ -131,6 +131,11 @@ const ATTRIBUTES: &[&str] = &[
     "vspace",
     "width",
 ];
+/// These do not separate the text before them from the text after them.
+const INLINE: &[&str] = &[
+    "a", "abbr", "b", "bdi", "bdo", "big", "cite", "code", "del", "dfn", "em", "font", "i", "img", "ins", "kbd",
+    "mark", "q", "s", "samp", "small", "span", "strike", "strong", "sub", "sup", "time", "tt", "u", "var", "wbr",
+];
 const EMPTY: &[&str] = &["br", "col", "hr", "img", "wbr"];
 /// Words that end like a site, and are files.
 const FILES: &[&str] = &[
@@ -161,7 +166,7 @@ pub struct Pictures<'a> {
     pub remote: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Picture {
     Remote(Url),
     /// The content id of a part of the message.
@@ -196,7 +201,7 @@ struct Finder {
     base: String,
     remote: bool,
     found: Vec<Picture>,
-    numbers: HashMap<String, usize>,
+    numbers: HashMap<Picture, usize>,
     waiting: bool,
 }
 
@@ -218,11 +223,12 @@ impl Finder {
             },
         };
         let next = self.found.len();
-        let number = match self.numbers.get(address) {
+        // By what it leads to, because the same picture can be written in many ways.
+        let number = match self.numbers.get(&picture) {
             Some(number) => *number,
             None if next == MOST_PICTURES => return None,
             None => {
-                self.numbers.insert(address.to_string(), next);
+                self.numbers.insert(picture.clone(), next);
                 self.found.push(picture);
                 next
             }
@@ -275,25 +281,38 @@ pub fn clean(html: &str, pictures: Pictures) -> Cleaned {
     let inside = finder.clone();
     let find = move |address: &str| inside.lock().unwrap().replace(address);
     let (mut css, mut body) = (String::new(), String::new());
-    let mut in_style = false;
+    // The style element that is open: when it applies, and its text so far.
+    let mut style: Option<(String, String)> = None;
     let tokens = read(html, true);
     let plain = tangled(&tokens).then(|| text_of(&tokens));
     let html = plain.as_deref().unwrap_or(html);
-    for token in tokens {
+    for token in &tokens {
         match token {
-            Token::TagToken(tag) if &*tag.name == "style" => in_style = tag.kind == TagKind::StartTag,
-            Token::CharacterTokens(text) if in_style => css.push_str(&text),
+            Token::TagToken(tag) if &*tag.name == "style" => {
+                css.push_str(&style_element(style.take(), &find));
+                if tag.kind == TagKind::StartTag {
+                    style = Some((attribute(tag, "media").unwrap_or("").to_string(), String::new()));
+                }
+            }
+            Token::CharacterTokens(text) => {
+                if let Some((_, all)) = &mut style {
+                    all.push_str(text);
+                }
+            }
             Token::TagToken(tag) if &*tag.name == "body" && tag.kind == TagKind::StartTag && body.is_empty() => {
-                let color = attribute(&tag, "bgcolor").map(|color| format!("background-color:{color};"));
-                body = clean_css(
-                    &(color.unwrap_or_default() + attribute(&tag, "style").unwrap_or("")),
-                    &find,
-                );
+                for (name, property) in [("bgcolor", "background-color"), ("text", "color")] {
+                    if let Some(color) = attribute(tag, name) {
+                        // Browsers accept a color without its # here, and not in a style.
+                        let hex = [3, 6].contains(&color.len()) && color.bytes().all(|b| b.is_ascii_hexdigit());
+                        let _ = write!(body, "{property}:{}{color};", if hex { "#" } else { "" });
+                    }
+                }
+                body = clean_css(&(body + attribute(tag, "style").unwrap_or("")), &find);
             }
             _ => {}
         }
     }
-    let css = clean_css(&css, &find);
+    css.push_str(&style_element(style, &find));
     let safe = Builder::empty()
         .tags(TAGS.iter().copied().collect())
         .clean_content_tags(WITH_CONTENT.iter().copied().collect())
@@ -331,9 +350,26 @@ fn link(address: &str) -> Option<Url> {
     }
 }
 
+/// The cleaned text of a style element, which applies only when its `media` says so.
+fn style_element(style: Option<(String, String)>, find: &dyn Fn(&str) -> Option<String>) -> String {
+    let Some((media, css)) = style else {
+        return String::new();
+    };
+    let css = clean_css(&css, find);
+    if media.trim().is_empty() {
+        return css;
+    }
+    let media = clean_css(&format!("@media {media}"), find);
+    if media.contains(['{', '}', ';', '"']) {
+        return String::new();
+    }
+    format!("{media}{{{css}}}")
+}
+
 /// Splits HTML into tags and text. `raw` is for HTML from a message, where the content of some tags is not HTML.
 fn read(html: &str, raw: bool) -> Vec<Token> {
-    struct Sink(RefCell<Vec<Token>>, bool);
+    /// Inside a drawing or a formula, which the number counts, no tag has such content.
+    struct Sink(RefCell<Vec<Token>>, bool, Cell<usize>);
     impl TokenSink for Sink {
         type Handle = ();
         fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
@@ -342,7 +378,15 @@ fn read(html: &str, raw: bool) -> Vec<Token> {
                 let hidden = [
                     "style", "script", "xmp", "iframe", "noembed", "noframes", "title", "textarea",
                 ];
-                if self.1 && tag.kind == TagKind::StartTag && hidden.contains(&&*tag.name) {
+                let foreign = self.2.get();
+                if ["svg", "math"].contains(&&*tag.name) {
+                    self.2.set(match tag.kind {
+                        TagKind::StartTag if !tag.self_closing => foreign + 1,
+                        TagKind::StartTag => foreign,
+                        TagKind::EndTag => foreign.saturating_sub(1),
+                    });
+                }
+                if self.1 && foreign == 0 && tag.kind == TagKind::StartTag && hidden.contains(&&*tag.name) {
                     result = TokenSinkResult::RawData(Rawtext);
                 }
             }
@@ -356,7 +400,7 @@ fn read(html: &str, raw: bool) -> Vec<Token> {
         }
     }
     let input = BufferQueue::default();
-    let tokenizer = Tokenizer::new(Sink(RefCell::default(), raw), Default::default());
+    let tokenizer = Tokenizer::new(Sink(RefCell::default(), raw, Cell::default()), Default::default());
     input.push_back(StrTendril::from(html));
     let _ = tokenizer.feed(&input);
     tokenizer.end();
@@ -405,8 +449,15 @@ fn tangled(tokens: &[Token]) -> bool {
             .map(|(long, special)| long * special)
             .sum::<usize>();
         let name = &*tag.name;
-        if EMPTY.contains(&name) || CLOSED.contains(&name) {
+        // In a drawing or a formula, none of them closes another, and other tags can close themselves.
+        let foreign = ["svg", "math"]
+            .iter()
+            .any(|name| open.get(name).is_some_and(|count| *count > 0));
+        if EMPTY.contains(&name) || (!foreign && CLOSED.contains(&name)) {
             work += repeated;
+            continue;
+        }
+        if tag.self_closing && !TAGS.contains(&name) && (foreign || ["svg", "math"].contains(&name)) {
             continue;
         }
         let count = open.entry(name).or_default();
@@ -427,6 +478,17 @@ fn tangled(tokens: &[Token]) -> bool {
 /// Only the text, as HTML. The end of a very long one is left out.
 fn text_of(tokens: &[Token]) -> String {
     let (mut html, mut hidden, mut length) = (String::new(), false, 0);
+    // Plain text keeps its lines.
+    let lines = tokens
+        .iter()
+        .find_map(|token| match token {
+            Token::TagToken(tag) => Some(attribute(tag, "class") == Some("heron-text")),
+            _ => None,
+        })
+        .unwrap_or(false);
+    if lines {
+        html.push_str("<div class=\"heron-text\">");
+    }
     for token in tokens {
         match token {
             Token::TagToken(tag) if WITH_CONTENT.contains(&&*tag.name) => hidden = tag.kind == TagKind::StartTag,
@@ -442,6 +504,12 @@ fn text_of(tokens: &[Token]) -> String {
             }
             _ => {}
         }
+    }
+    if lines {
+        html.push_str("</div>");
+    }
+    if length == MOST_TEXT {
+        html.push_str("<p>The rest of this message is too long to show.</p>");
     }
     html
 }
@@ -460,9 +528,25 @@ fn finish(safe: &str) -> (String, Vec<Link>) {
     let (mut html, mut links) = (String::with_capacity(safe.len()), vec![]);
     // The link that is open, and its text so far.
     let mut open: Option<(Url, String)> = None;
+    // Inside a table, a link can hold another. Only the outer one is kept, so that all of the text counts for it.
+    let mut inner = 0;
     for (place, token) in tokens.iter().enumerate() {
         if quote.is_some_and(|(start, _)| start == place) {
             html.push_str("<details class=\"heron-quoted\"><summary>Quoted text</summary>");
+        }
+        if let (Token::TagToken(tag), Some((_, text))) = (token, &mut open) {
+            if &*tag.name == "a" && (tag.kind == TagKind::StartTag || inner > 0) {
+                inner = if tag.kind == TagKind::StartTag {
+                    inner + 1
+                } else {
+                    inner - 1
+                };
+                continue;
+            }
+            // A new line or box separates words.
+            if !INLINE.contains(&&*tag.name) {
+                text.push(' ');
+            }
         }
         match token {
             Token::TagToken(tag) if tag.kind == TagKind::StartTag => {
@@ -471,7 +555,6 @@ fn finish(safe: &str) -> (String, Vec<Link>) {
                     let _ = write!(html, " {}=\"{}\"", attribute.name.local, escape(&attribute.value));
                 }
                 if &*tag.name == "a" {
-                    close(&mut open, &mut links);
                     if let Some(url) = attribute(tag, "href").and_then(|address| Url::parse(address).ok()) {
                         open = Some((url, String::new()));
                         html.push_str(" target=\"_blank\" rel=\"noopener noreferrer\"");
@@ -531,17 +614,36 @@ fn escape(text: &str) -> String {
 fn other_site(address: &Url, text: &str) -> Option<String> {
     let bare = |host: &str| host.trim_end_matches('.').trim_start_matches("www.").to_lowercase();
     let goes_to: Vec<String> = match address.scheme() {
-        "mailto" => address
-            .path()
-            .split(',')
-            .filter_map(|to| Some(bare(to.rsplit_once('@')?.1)))
-            .collect(),
+        "mailto" => {
+            let more = address
+                .query_pairs()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("to"));
+            let people = more.map(|(_, to)| to.into_owned()).chain([percent(address.path())]);
+            people
+                .flat_map(|people| {
+                    let sites = people.split(',').filter_map(|to| Some(bare(to.rsplit_once('@')?.1)));
+                    sites.collect::<Vec<_>>()
+                })
+                .collect()
+        }
         _ => vec![bare(address.host_str()?)],
     };
-    let text = tidy(Some(text), usize::MAX);
+    // Without what nobody sees, and with an ordinary dot for each character that looks like one.
+    let text: String = text
+        .chars()
+        .filter(|c| !joiner(*c))
+        .map(|c| {
+            if "\u{2024}\u{3002}\u{ff0e}\u{ff61}".contains(c) {
+                '.'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let text = tidy(Some(&text), usize::MAX);
     text.split(|c: char| c.is_whitespace() || "<>()[]{}\"'“”‘’,;|".contains(c))
-        .find_map(|word| {
-            let named = site_in(word)?;
+        .flat_map(sites_in)
+        .find_map(|named| {
             let site = bare(&named);
             let same =
                 |to: &String| *to == site || to.ends_with(&format!(".{site}")) || site.ends_with(&format!(".{to}"));
@@ -549,12 +651,23 @@ fn other_site(address: &Url, text: &str) -> Option<String> {
         })
 }
 
-/// `example.com` in `https://example.com/a`, `example.com`, and `ana@example.com`.
-fn site_in(word: &str) -> Option<String> {
-    let after = word.split_once("//").map(|(_, after)| after);
-    let rest = after.unwrap_or(word).split(['/', '\\', '?', '#']).next()?;
+/// `example.com` in `https://example.com/a`, `example.com`, `Website:example.com`, and `ana@example.com`.
+fn sites_in(word: &str) -> Vec<String> {
+    let mut found = vec![];
+    for piece in word.split(':') {
+        found.extend(site_in(piece));
+        // What follows is the path of the address.
+        if piece.trim_start_matches('/').contains(['/', '\\', '?', '#']) {
+            break;
+        }
+    }
+    found
+}
+
+fn site_in(piece: &str) -> Option<String> {
+    let after = piece.split_once("//").map(|(_, after)| after);
+    let rest = after.unwrap_or(piece).split(['/', '\\', '?', '#']).next()?;
     let host = rest.rsplit('@').next()?.trim_matches(|c: char| !c.is_alphanumeric());
-    let host = host.split(':').next()?;
     let host = Url::parse(&format!("https://{host}")).ok()?.host_str()?.to_string();
     let last = host.rsplit_once('.')?.1;
     let is_name = last.len() > 1 && last.starts_with(|c: char| c.is_ascii_alphabetic());
@@ -591,6 +704,18 @@ fn quoted(tokens: &[Token]) -> Option<(usize, usize)> {
         };
     }
     let start = start?;
+    // Gmail puts answers between quotes in the same box as the quotes.
+    let (mut deep, mut closed) = (0, false);
+    for token in &tokens[start.0..=start.1] {
+        match token {
+            Token::TagToken(tag) if &*tag.name == "blockquote" => match tag.kind {
+                TagKind::StartTag => deep += 1,
+                TagKind::EndTag => (deep, closed) = (deep - 1, true),
+            },
+            token if closed && deep == 0 && !blank(token) => return None,
+            _ => {}
+        }
+    }
     // A forwarded message is what the sender wants to show.
     let text: String = tokens[start.0..=start.1]
         .iter()
@@ -619,33 +744,63 @@ fn is_quote(tag: &Tag) -> bool {
 /// Changes the addresses of pictures, and removes what could load anything else.
 fn clean_css(css: &str, find: &dyn Fn(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(css.len());
-    copy(&mut Parser::new(css), &mut out, find, 0);
-    // Nothing in it can end the `style` element or attribute.
-    out.replace("</", "<\\/").replace("<!--", "")
+    copy(&mut Parser::new(css), &mut out, find, &Inside::default());
+    // Nothing in it can end the `style` element or attribute. Nothing is taken out here, because that could join what is around it.
+    out.replace("</", "<\\/").replace("<!", "<\\!")
 }
 
-fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String>, depth: usize) {
-    // How much of `position:` was just read.
-    let mut position = 0;
+/// Where a piece of CSS is.
+#[derive(Clone, Default)]
+struct Inside {
+    depth: usize,
+    /// The property whose value this is, in small letters.
+    property: String,
+    /// In the condition of `@media`.
+    media: bool,
+}
+
+/// Stands where something was left out, so that what is before it and after it are not read as one word.
+const GAP: &str = "/**/";
+
+fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String>, inside: &Inside) {
+    let Inside { depth, media, .. } = *inside;
+    let mut property = inside.property.clone();
+    // A word that is a property if a colon follows.
+    let mut word = String::new();
+    let mut condition = media;
     loop {
         let start = css.position();
         let Ok(token) = css.next_including_whitespace_and_comments().cloned() else {
             return;
         };
-        let before = position;
-        position = match (&token, before) {
-            (Css::WhiteSpace(_) | Css::Comment(_), _) => before,
-            (Css::Ident(name), _) if name.eq_ignore_ascii_case("position") => 1,
-            (Css::Colon, 1) => 2,
-            _ => 0,
-        };
         let picture = |address: &str| find(address).map_or("none".to_string(), |url| format!("url(\"{url}\")"));
+        let before = match &token {
+            Css::WhiteSpace(_) | Css::Comment(_) => String::new(),
+            _ => mem::take(&mut word),
+        };
         let close = match &token {
-            Css::Comment(_) | Css::CDO | Css::CDC | Css::BadUrl(_) | Css::BadString(_) => continue,
+            Css::Comment(_)
+            | Css::CDO
+            | Css::CDC
+            | Css::BadUrl(_)
+            | Css::BadString(_)
+            | Css::CloseCurlyBracket
+            | Css::CloseParenthesis
+            | Css::CloseSquareBracket => {
+                out.push_str(GAP);
+                continue;
+            }
             Css::AtKeyword(name)
-                if ["import", "charset", "namespace", "font-face"]
-                    .iter()
-                    .any(|bad| name.eq_ignore_ascii_case(bad)) =>
+                if [
+                    "import",
+                    "charset",
+                    "namespace",
+                    "font-face",
+                    "counter-style",
+                    "property",
+                ]
+                .iter()
+                .any(|bad| name.eq_ignore_ascii_case(bad)) =>
             {
                 // Up to the semicolon or the end of the block.
                 while let Ok(token) = css.next() {
@@ -653,16 +808,70 @@ fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String
                         break;
                     }
                 }
+                out.push_str(GAP);
+                continue;
+            }
+            Css::AtKeyword(name) => {
+                condition = name.eq_ignore_ascii_case("media");
+                let _ = token.to_css(out);
+                continue;
+            }
+            Css::Semicolon => {
+                property.clear();
+                condition = false;
+                out.push(';');
+                continue;
+            }
+            Css::Colon => {
+                if property.is_empty() {
+                    property = before;
+                }
+                out.push(':');
+                continue;
+            }
+            // The frame is as tall as the message, so its own height cannot decide how the message looks. The screen can.
+            Css::Ident(name) if media && name.eq_ignore_ascii_case("orientation") => {
+                let mut upright = false;
+                while let Ok(token) = css.next() {
+                    upright |= matches!(token, Css::Ident(value) if value.eq_ignore_ascii_case("portrait"));
+                }
+                out.push_str(if upright { "max-width:0" } else { "min-width:0" });
+                return;
+            }
+            Css::Ident(name) if media => {
+                let name = name.to_ascii_lowercase();
+                let (side, feature) = ["min-", "max-"]
+                    .iter()
+                    .find_map(|side| Some((*side, name.strip_prefix(side)?)))
+                    .unwrap_or(("", &name));
+                if ["height", "aspect-ratio"].contains(&feature) {
+                    let _ = write!(out, "{side}device-{feature}");
+                } else {
+                    let _ = token.to_css(out);
+                }
                 continue;
             }
             // So that nothing lies on top of other text, or outside the message.
-            Css::Ident(name)
-                if before == 2
-                    && ["absolute", "fixed", "sticky"]
-                        .iter()
-                        .any(|value| name.eq_ignore_ascii_case(value)) =>
-            {
-                out.push_str("static");
+            Css::Ident(name) if property == "position" => {
+                let fine = ["static", "relative", "important"];
+                match fine.iter().any(|value| name.eq_ignore_ascii_case(value)) {
+                    true => drop(token.to_css(out)),
+                    false => out.push_str("static"),
+                }
+                continue;
+            }
+            Css::Ident(name) => {
+                word = name.to_ascii_lowercase();
+                let _ = token.to_css(out);
+                continue;
+            }
+            // Text that only the style shows could name another site in a link.
+            Css::QuotedString(text) if is_shown(&property) && text.contains(char::is_alphanumeric) => {
+                out.push_str("\"\"");
+                continue;
+            }
+            Css::QuotedString(_) => {
+                out.push_str(&token.to_css_string().replace('<', "\\3c "));
                 continue;
             }
             // The frame is as tall as the message. A message as tall as its frame would grow forever.
@@ -683,6 +892,10 @@ fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String
                     out.push_str(&picture(&address.unwrap_or_default()));
                     continue;
                 }
+                if property == "position" {
+                    out.push_str("static");
+                    continue;
+                }
                 if [
                     "image",
                     "image-set",
@@ -701,7 +914,11 @@ fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String
             }
             Css::ParenthesisBlock => ')',
             Css::SquareBracketBlock => ']',
-            Css::CurlyBracketBlock => '}',
+            Css::CurlyBracketBlock => {
+                property.clear();
+                condition = false;
+                '}'
+            }
             _ => {
                 // Written again, so that an unfinished text or escape at the end cannot swallow what follows.
                 let _ = token.to_css(out);
@@ -710,8 +927,13 @@ fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String
         };
         out.push_str(css.slice_from(start));
         if depth < DEEPEST {
+            let inside = Inside {
+                depth: depth + 1,
+                property: property.clone(),
+                media: condition,
+            };
             let _ = css.parse_nested_block(|css| {
-                copy(css, out, find, depth + 1);
+                copy(css, out, find, &inside);
                 Ok::<_, ParseError<()>>(())
             });
         }
@@ -719,17 +941,32 @@ fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String
     }
 }
 
+/// Whether text in the value of this property can show in the message.
+fn is_shown(property: &str) -> bool {
+    property.starts_with("--")
+        || property.contains("text-emphasis")
+        || [
+            "content",
+            "quotes",
+            "list-style",
+            "list-style-type",
+            "text-overflow",
+            "hyphenate-character",
+        ]
+        .contains(&property)
+}
+
 /// Whether a length depends on how tall the window is. One percent of an ordinary window is 8 pixels.
 fn of_the_window(unit: &str) -> bool {
     let unit = unit.to_ascii_lowercase();
     let unit = unit.strip_prefix(['s', 'l', 'd']).unwrap_or(&unit);
-    ["vh", "vb", "vi", "vmin", "vmax"].contains(&unit)
+    ["vh", "vb", "vi", "vmin", "vmax", "cqh", "cqb", "cqi", "cqmin", "cqmax"].contains(&unit)
 }
 
 /// Plain text as HTML, with its links and its quotes. Clean the result like any other HTML.
 pub fn text_to_html(text: &str) -> String {
     let mut html = String::from("<div class=\"heron-text\">");
-    let mut depth = 0;
+    let (mut depth, mut run) = (0, 0);
     for line in text.replace("\r\n", "\n").trim_end().split('\n') {
         let mut line = line.trim_end_matches('\r');
         let mut now = 0;
@@ -748,6 +985,12 @@ pub fn text_to_html(text: &str) -> String {
             depth -= 1;
         }
         for word in line.split_inclusive(char::is_whitespace) {
+            // A long text without any tag takes long to clean.
+            run += word.len();
+            if run > PIECE {
+                html.push_str("<wbr>");
+                run = word.len();
+            }
             html.push_str(&with_link(word));
         }
         html.push('\n');
@@ -950,6 +1193,9 @@ mod tests {
             "version 1.2.3",
             "10.30",
             "Sam &lt;sam@example.com&gt;",
+            "Sale ends soon.<br>Shop now",
+            "<div>Shop</div><div>example.com</div>",
+            "https://example.com/a:bank.example.net",
         ] {
             assert_eq!(names("https://www.example.com/x", text), None, "{text}");
         }
@@ -962,6 +1208,11 @@ mod tests {
             "ban\u{200b}k.example.net",
             "<img alt='bank.example.net'>",
             "help@bank.example.net",
+            "Website:bank.example.net",
+            "https://https://bank.example.net",
+            "https://bank.example.net:443/a",
+            "ban&zwnj;k.example.net",
+            "bank&#x2024;example&#x2024;net",
             "example.com and bank.example.net",
         ] {
             assert_eq!(
@@ -987,7 +1238,38 @@ mod tests {
             names("https://example.com/", "\u{435}xample.com").as_deref(),
             Some("xn--xample-2of.com")
         );
-        assert_eq!(names("mailto:ana@example.com", "ana@example.com"), None);
+        // In a table, a link can hold another. The text after it belongs to the outer one.
+        let nested = cleaned("<a href=https://bad.example/><table><tr><td><a href=https://ok.example/>x</a> bank.example.net</td></tr></table></a><a href=https://ok.example/>y</a>");
+        assert_eq!(nested.html.matches("<a ").count(), 2);
+        assert_eq!(
+            nested
+                .links
+                .iter()
+                .map(|link| link.names.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("bank.example.net"), None]
+        );
+        // Text that only the style shows.
+        for css in [
+            "a::before{content:'bank.example.net'}",
+            "a{--x:'bank.example.net'}",
+            "a{list-style:inside 'bank.example.net'}",
+            "@counter-style x{symbols:'bank.example.net'}",
+            "a{content:counter(b, 'bank.example.net')}",
+        ] {
+            assert!(!cleaned(&format!("<style>{css}</style>")).css.contains("bank"), "{css}");
+        }
+        assert_eq!(
+            cleaned("<style>a:hover[title='x y']{font-family:'Open Sans';content:'•'}</style>").css,
+            "a:hover[title=\"x y\"]{font-family:\"Open Sans\";content:\"•\"}"
+        );
+        for address in [
+            "mailto:ana@example.com",
+            "mailto:ana%40example.com",
+            "mailto:?to=ana@example.com",
+        ] {
+            assert_eq!(names(address, "ana@example.com"), None, "{address}");
+        }
         assert_eq!(
             names("mailto:ana@bad.example.net", "ana@example.com").as_deref(),
             Some("example.com")
@@ -997,11 +1279,89 @@ mod tests {
     #[test]
     fn a_message_stays_in_its_place_and_cannot_grow_with_its_frame() {
         let result = cleaned("<style>.fixed, .a { position : FIXED; height: 100vh; margin: -1.5dvh 2vw } @media print { b { position:/**/sticky!important } }</style><p style='position:absolute;top:0;min-height:50svh'>x</p><p style='position:relative'>x</p>");
-        assert_eq!(result.css, ".fixed, .a { position : static; height: 800px; margin: -12px 2vw } @media print { b { position:static!important } }");
+        assert_eq!(result.css, ".fixed, .a { position : static; height: 800px; margin: -12px 2vw } @media print { b { position:/**/static!important } }");
         assert_eq!(
             result.html,
             "<p style=\"position:static;top:0;min-height:400px\">x</p><p style=\"position:relative\">x</p>"
         );
+    }
+
+    #[test]
+    fn what_is_left_out_does_not_join_what_is_around_it() {
+        let css = |css: &str| cleaned(&format!("<style>{css}</style>"));
+        for from in [
+            "a{b:u/**/rl(//bad.example)} @im/**/port '//bad.example';",
+            "a{b:u<!--rl(//bad.example)}",
+            "a{b:u-->rl(//bad.example)}",
+            "a{b:u@import x;rl(//bad.example)}",
+            "a{b:u)rl(//bad.example)}",
+            "a{position:fix/**/ed}",
+            "a{b:/@import x;*c*/}",
+        ] {
+            let once = css(from).css;
+            let again = css(&once);
+            assert_eq!((&again.css, again.pictures.len()), (&once, 0), "{from}");
+            assert!(
+                !once.contains("url(") && !once.contains("@import") && !once.contains("fixed"),
+                "{once}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_depends_on_the_height_of_the_frame() {
+        let css = |css: &str| cleaned(&format!("<style>{css}</style>")).css;
+        for (from, to) in [
+            (
+                "@media (max-height:500px) and (min-width:9px){a{b:c}}",
+                "@media (max-device-height:500px) and (min-width:9px){a{b:c}}",
+            ),
+            (
+                "@media (4px < height) and (MIN-ASPECT-RATIO:1/1){}",
+                "@media (4px < device-height) and (min-device-aspect-ratio:1/1){}",
+            ),
+            (
+                "@media not ((orientation : landscape)){}",
+                "@media not ((min-width:0)){}",
+            ),
+            (
+                "@media (orientation:portrait){} a{height:1px}",
+                "@media (max-width:0){} a{height:1px}",
+            ),
+            ("a{height:101cqh;width:10cqmin}", "a{height:808px;width:80px}"),
+            (
+                "a{position:var(--x,fixed)} b{position:-webkit-sticky}",
+                "a{position:static} b{position:static}",
+            ),
+        ] {
+            assert_eq!(css(from), to);
+        }
+    }
+
+    #[test]
+    fn old_and_split_styles_apply_as_they_did() {
+        let result = cleaned("<style media='only screen and (max-width:480px)'>.c{d:e}</style><style>a{b:c</style><style media=print>f{g:h}</style><style media='x}y{'>i{}</style><body bgcolor=000 text='#ffffff'>x");
+        assert_eq!(
+            result.css,
+            "@media only screen and (max-width:480px){.c{d:e}}a{b:c}@media print{f{g:h}}"
+        );
+        assert_eq!(result.body, "background-color:#000;color:#ffffff;");
+    }
+
+    #[test]
+    fn the_same_picture_has_one_number() {
+        let result = cleaned("<img src=cid:ab@x><img src=cid:%61b@x><img src=cid:a%62%40x><img src=https://example.com/a><img src=//EXAMPLE.com/a>");
+        assert_eq!(result.pictures.len(), 2);
+    }
+
+    #[test]
+    fn long_plain_text_keeps_its_lines_and_links() {
+        let text = "{\"name\": \"value\", \"other\": \"thing\"},\n".repeat(9000) + "https://example.com/";
+        let result = cleaned(&text_to_html(&text));
+        assert!(result.html.starts_with("<div class=\"heron-text\">") && result.html.matches('\n').count() >= 9000);
+        assert_eq!(result.links.len(), 1);
+        let endless = cleaned(&text_to_html(&"\"".repeat(1_200_000)));
+        assert!(endless.html.ends_with("too long to show.</p>"));
     }
 
     #[test]
@@ -1017,6 +1377,8 @@ mod tests {
             cleaned(&format!("New{gmail}")).html,
             format!("New<div>{fold}{}</details></div>", &gmail[5..gmail.len() - 6])
         );
+        let inline = "Below<div class=\"gmail_quote\"><div>Ana wrote:</div><blockquote>One?</blockquote><div>Yes</div><blockquote>Two?</blockquote></div>";
+        assert_eq!(cleaned(inline).html, inline);
         // Answers between or after the quotes, nothing new, a forwarded message, and a quote that is part of the text.
         for open in [
             format!("<p>New</p>{quote}<p>Answer</p>"),
@@ -1064,6 +1426,9 @@ mod tests {
             "<".repeat(80_000),
             "&".repeat(120_000),
             "<style>".repeat(100_000),
+            format!("<svg>{}{}", "<td>".repeat(100_000), "</x>".repeat(100_000)),
+            format!("<svg><title>{}{}", "<div>".repeat(100_000), "</x>".repeat(100_000)),
+            format!("<math>{}{}", "<g>".repeat(100_000), "</x>".repeat(100_000)),
             format!("<p title='{}'>x", "&".repeat(1_000_000)),
             "x".repeat(2_000_000),
         ] {
@@ -1087,6 +1452,8 @@ mod tests {
             "/*",
             "<!-- a{} -->",
             "a{--x:url(//bad.example)}",
+            // What is left out must not join what is around it.
+            "a{b:'<<!--/style><script>bad()</script>'}",
         ] {
             let result = clean(
                 &format!("<style>{css}</style><p style=\"{}\">x", css.replace('"', "&quot;")),

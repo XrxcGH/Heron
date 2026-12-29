@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { readReport, type Frames, type Look, type Shown } from './frames';
+import { readReport, shortAddress, type Frames, type Look, type Shown } from './frames';
 
 type Props = {
   frames: Frames;
@@ -63,7 +63,9 @@ export function MessageFrame({ frames, raw, title, askPictures, onSize }: Props)
       if (!frame.current || event.source !== frame.current.contentWindow) return;
       const report = readReport(event.data, links);
       if (report && 'height' in report) setHeight(report.height);
-      else if (report) setLink(report.link);
+      else if (report && 'link' in report) setLink(report.link);
+      // As if it was pressed here, so that the rest of the app does not need to know about frames.
+      else if (report) frame.current.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, ...(report.key === 'back' ? { key: 'Escape' } : { key: 'f', ctrlKey: true }) }));
     };
     window.addEventListener('message', listen);
     return () => window.removeEventListener('message', listen);
@@ -81,7 +83,15 @@ export function MessageFrame({ frames, raw, title, askPictures, onSize }: Props)
       {shown?.waiting && (
         <div className="message-pictures">
           <p>Pictures from the internet are not shown. Loading them can tell the sender that you opened this message.</p>
-          <button type="button" className="btn" onClick={() => setAllowed(true)}>
+          <button
+            type="button"
+            className="btn"
+            onClick={(event) => {
+              // The button is about to go away.
+              event.currentTarget.closest<HTMLElement>('.reading-scroll')?.focus({ preventScroll: true });
+              setAllowed(true);
+            }}
+          >
             Show pictures
           </button>
         </div>
@@ -89,8 +99,8 @@ export function MessageFrame({ frames, raw, title, askPictures, onSize }: Props)
       {shown && <iframe key={shown.address} ref={frame} className="message-frame" title={title} src={shown.address} sandbox="allow-scripts allow-popups" referrerPolicy="no-referrer" style={{ height }} />}
       {link !== null && (
         // The screen reader says the link itself.
-        <div className="link-address cut" aria-hidden="true">
-          {link}
+        <div className="link-address" aria-hidden="true">
+          {shortAddress(link)}
         </div>
       )}
     </>

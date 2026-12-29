@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type UIEvent } from 'react';
 import { fullDate } from '../list/dates';
 import type { AccountMark } from '../mail/marks';
 import type { Conversation, Message } from '../mail/types';
@@ -27,6 +27,8 @@ export function ReadingPane({ account, conversation, unreadIds, frames, askPictu
 
   /** Whether the person has started to read. After that, nothing scrolls by itself. */
   const started = useRef(false);
+  /** Where the messages were scrolled to last. */
+  const place = useRef(0);
   const goToNewest = useCallback(() => {
     // A message can ask before the page has this element. The effect below then does it.
     if (started.current || !newest.current) return;
@@ -34,11 +36,26 @@ export function ReadingPane({ account, conversation, unreadIds, frames, askPictu
     const scroller = newest.current.parentElement!;
     const [box, message] = [scroller.getBoundingClientRect(), newest.current.getBoundingClientRect()];
     if (messages.length > 1) scroller.scrollTop += Math.max(0, Math.min(message.top - box.top, message.bottom - box.bottom));
+    place.current = scroller.scrollTop;
   }, [messages.length]);
   useLayoutEffect(goToNewest, [goToNewest]);
   const start = () => {
     started.current = true;
   };
+  // The wheel and clicks inside the frame of a message are not heard here. What they do is seen: the messages move up, or the frame
+  // takes the focus.
+  const onScroll = (event: UIEvent<HTMLElement>) => {
+    const { scrollTop } = event.currentTarget;
+    if (scrollTop < place.current - 1) start();
+    place.current = scrollTop;
+  };
+  useEffect(() => {
+    const leave = () => {
+      if (document.activeElement?.matches('.message-frame')) start();
+    };
+    window.addEventListener('blur', leave);
+    return () => window.removeEventListener('blur', leave);
+  }, []);
 
   function toggle(id: string) {
     const next = new Set(open);
@@ -57,7 +74,7 @@ export function ReadingPane({ account, conversation, unreadIds, frames, askPictu
           <span className="reading-account-name">{account.name}</span>
         </p>
       </div>
-      <div className="reading-scroll" tabIndex={0} role="region" aria-label="Conversation" data-ui-ok="scroll-in-scroll: in a very short pane, the subject and buttons scroll away too" onWheel={start} onKeyDown={start} onPointerDown={start}>
+      <div className="reading-scroll" tabIndex={0} role="region" aria-label="Conversation" data-ui-ok="scroll-in-scroll: in a very short pane, the subject and buttons scroll away too" onScroll={onScroll} onWheel={start} onKeyDown={start} onPointerDown={start}>
         {messages.map((message, index) => (
           <article key={message.id} ref={index === messages.length - 1 ? newest : null} className="message">
             <h4>

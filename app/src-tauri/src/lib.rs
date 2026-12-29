@@ -3,11 +3,11 @@ mod frame;
 use frame::Frames;
 use tauri::{webview::NewWindowResponse, Emitter, Manager, WebviewWindowBuilder};
 
-/// Tauri's own settings for WebView2, which these replace, and one more: no address outside the app can be reached. Pictures come
+/// Tauri's own settings for WebView2, which these replace, and two more: no address outside the app can be reached, also not for calls. Pictures come
 /// through Heron. The content policy alone is not enough, because WebView2 can open a connection for a tag that the policy blocks.
-const BROWSER: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --host-resolver-rules=\"MAP * ~NOTFOUND\"";
+const BROWSER: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --webrtc-ip-handling-policy=disable_non_proxied_udp --host-resolver-rules=\"MAP * ~NOTFOUND\"";
 /// While Heron is developed, the page comes from a server on this computer.
-const BROWSER_DEV: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --host-resolver-rules=\"MAP * ~NOTFOUND, EXCLUDE localhost\"";
+const BROWSER_DEV: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --webrtc-ip-handling-policy=disable_non_proxied_udp --host-resolver-rules=\"MAP * ~NOTFOUND, EXCLUDE localhost\"";
 
 /// Opens the main window and runs until it closes.
 pub fn run() {

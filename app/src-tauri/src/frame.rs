@@ -28,7 +28,7 @@ const STYLE: &str = include_str!("frame.css");
 /// The only script that runs in the frame. It reports how tall the message is, and which link is in use.
 const SCRIPT: &str = include_str!("frame.js");
 /// The policy allows the script by this. A test prints the right one when the script changes.
-const SCRIPT_HASH: &str = "sha256-Coc/lSDF6LZ67JVYzLKMYriBMqx7uS0vA4a2YMani08=";
+const SCRIPT_HASH: &str = "sha256-iX8IXFU26AKS9radvSAhSW+Q4JBeItd/0IKkZOWeg/U=";
 /// The oldest one goes away when there are more, if the page forgot to say so.
 const MOST: usize = 1000;
 
@@ -72,18 +72,26 @@ struct Message {
     links: Vec<Link>,
     /// The bytes of a picture inside the message, by its content id.
     inside: Inside,
+    downloads: heron_net::Batch,
 }
 
 pub struct Frames {
     messages: Mutex<(u64, VecDeque<Arc<Message>>)>,
     web: heron_net::Pictures,
+    /// Opens an address in the default browser.
+    browser: Box<dyn Fn(&Url) + Send + Sync>,
 }
 
 impl Frames {
     pub fn new() -> Result<Frames, heron_net::Refused> {
+        Frames::with(Box::new(open_in_browser))
+    }
+
+    fn with(browser: Box<dyn Fn(&Url) + Send + Sync>) -> Result<Frames, heron_net::Refused> {
         Ok(Frames {
             messages: Mutex::default(),
             web: heron_net::Pictures::new()?,
+            browser,
         })
     }
 
@@ -115,17 +123,25 @@ impl Frames {
             pictures: cleaned.pictures,
             links: cleaned.links,
             inside,
+            downloads: heron_net::Batch::default(),
         };
         let all = &mut self.messages.lock().unwrap().1;
         all.push_back(Arc::new(message));
         if all.len() > MOST {
-            all.pop_front();
+            if let Some(oldest) = all.pop_front() {
+                oldest.downloads.close();
+            }
         }
         shown
     }
 
     fn hide(&self, id: u64) {
-        self.messages.lock().unwrap().1.retain(|message| message.id != id);
+        self.messages.lock().unwrap().1.retain(|message| {
+            if message.id == id {
+                message.downloads.close();
+            }
+            message.id != id
+        });
     }
 
     fn find(&self, id: &str) -> Option<Arc<Message>> {
@@ -150,7 +166,7 @@ impl Frames {
             "http://tauri.localhost tauri://localhost"
         };
         let policy = format!(
-            "default-src 'none'; img-src {PICTURES}; style-src 'unsafe-inline'; script-src '{SCRIPT_HASH}'; form-action 'none'; base-uri 'none'; frame-ancestors {app}; sandbox allow-scripts allow-popups"
+            "default-src 'none'; img-src {PICTURES}; style-src 'unsafe-inline'; script-src '{SCRIPT_HASH}'; form-action 'none'; base-uri 'none'; webrtc 'block'; frame-ancestors {app}; sandbox allow-scripts allow-popups"
         );
         answer(
             "text/html; charset=utf-8",
@@ -167,7 +183,7 @@ impl Frames {
             Some((message, picture))
         });
         let picture = match found {
-            Some((_, Picture::Remote(address))) => self.web.fetch(&address).await.ok(),
+            Some((message, Picture::Remote(address))) => self.web.fetch(&address, &message.downloads).await.ok(),
             Some((message, Picture::Inside(id))) => (message.inside)(&id).and_then(heron_net::Picture::from_bytes),
             None => None,
         };
@@ -197,8 +213,15 @@ impl Frames {
         if question.names.is_some() || !on_the_web(address) {
             return Some(question);
         }
-        open_in_browser(address.clone());
+        (self.browser)(address);
         None
+    }
+
+    /// Opens a link after the person was asked. The address must still be in a message that shows.
+    fn open(&self, address: &Url) {
+        if on_the_web(address) && self.link(address).is_some() {
+            (self.browser)(address);
+        }
     }
 }
 
@@ -207,7 +230,8 @@ fn on_the_web(address: &Url) -> bool {
 }
 
 /// On a thread of its own, because Windows can take seconds to start a browser.
-fn open_in_browser(address: Url) {
+fn open_in_browser(address: &Url) {
+    let address = address.clone();
     thread::spawn(move || {
         let _ = open::that_detached(address.as_str());
     });
@@ -237,9 +261,10 @@ fn document(message: &Cleaned, look: Option<&Look>) -> String {
     let (theme, own) = look.and_then(own_look).unwrap_or(("light", String::new()));
     let Cleaned { html, css, body, .. } = message;
     let body = body.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
-    // The box holds what floats, scrolls what is too wide, and is exactly as tall as the message.
+    // The box holds what floats, and scrolls what is too wide. It has a name of its own, so that a style of the message for its own
+    // boxes does not change it.
     format!(
-        "<!doctype html><html data-theme=\"{theme}\" style=\"{own}\"><head><meta charset=\"utf-8\"><style>{TOKENS}{STYLE}</style><style>{css}</style><style>html,body{{height:auto!important;min-height:0!important}}</style></head><body style=\"{body}\"><div style=\"overflow:auto hidden\">{html}</div><script>{SCRIPT}</script></body></html>"
+        "<!doctype html><html data-theme=\"{theme}\" style=\"{own}\"><head><meta charset=\"utf-8\"><style>{TOKENS}{STYLE}</style><style>{css}</style><style>html,body{{display:block!important;height:auto!important;min-height:0!important;max-height:none!important}}</style></head><body style=\"{body}\"><heron-box style=\"display:block;overflow:auto hidden\">{html}</heron-box><script>{SCRIPT}</script></body></html>"
     )
 }
 
@@ -269,12 +294,9 @@ pub fn hide_message(frames: State<Frames>, id: u64) {
     frames.hide(id);
 }
 
-/// Opens a link after the person was asked. The address must still be in a message that shows.
 #[tauri::command]
 pub fn open_link(frames: State<Frames>, address: Url) {
-    if on_the_web(&address) && frames.link(&address).is_some() {
-        open_in_browser(address);
-    }
+    frames.open(&address);
 }
 
 #[cfg(test)]
@@ -282,6 +304,7 @@ mod tests {
     use super::*;
     use base64::{prelude::BASE64_STANDARD, Engine};
     use sha2::{Digest, Sha256};
+    use std::mem;
     use tauri::async_runtime::block_on;
 
     fn look() -> Look {
@@ -312,11 +335,15 @@ mod tests {
         let frames = Frames::new().unwrap();
         let shown = show(&frames, &html("<script>bad()</script>Hi"), true);
         let answer = frames.document(&format!("/{}", shown.id));
+        let app = if tauri::is_dev() {
+            "http://localhost:1430"
+        } else {
+            "http://tauri.localhost tauri://localhost"
+        };
         let policy = answer.headers()["Content-Security-Policy"].to_str().unwrap();
-        assert!(
-            policy.starts_with("default-src 'none'; ") && policy.contains(&hash) && !policy.contains("same-origin"),
-            "{policy}"
-        );
+        // All of it, so that nothing can be added or left out unnoticed. The app test cannot see it, because more than one thing stops
+        // a message there.
+        assert_eq!(policy, format!("default-src 'none'; img-src {PICTURES}; style-src 'unsafe-inline'; script-src '{hash}'; form-action 'none'; base-uri 'none'; webrtc 'block'; frame-ancestors {app}; sandbox allow-scripts allow-popups"));
         assert_eq!(answer.headers()["Cache-Control"], "no-store");
         assert!(!page(&frames, &shown).contains("bad()"));
     }
@@ -363,7 +390,9 @@ mod tests {
 
     #[test]
     fn a_link_asks_when_its_text_names_another_site() {
-        let frames = Frames::new().unwrap();
+        let opened = Arc::new(Mutex::new(vec![]));
+        let log = opened.clone();
+        let frames = Frames::with(Box::new(move |url| log.lock().unwrap().push(url.to_string()))).unwrap();
         let at = |address: &str| address.parse::<Url>().unwrap();
         let shown = show(
             &frames,
@@ -390,6 +419,23 @@ mod tests {
                 "{other}"
             );
         }
+        assert_eq!(opened.lock().unwrap()[..], [""; 0]);
+        // After the answer. A mail address, and one that no message holds, never open.
+        for address in [
+            "https://bad.example/",
+            "mailto:ana@example.com",
+            "https://bad.example/x",
+        ] {
+            frames.open(&at(address));
+        }
+        assert_eq!(mem::take(&mut *opened.lock().unwrap()), ["https://bad.example/"]);
+        // An ordinary link opens at once, and only once.
+        let plain = show(&frames, &html("<a href=https://example.com/a>Read more</a>"), true);
+        assert_eq!(frames.follow(&at("https://example.com/a")), None);
+        assert_eq!(mem::take(&mut *opened.lock().unwrap()), ["https://example.com/a"]);
+        frames.hide(plain.id);
+        frames.open(&at("https://example.com/a"));
+        assert_eq!(opened.lock().unwrap()[..], [""; 0]);
         // The same address without a misleading text, in another message.
         show(&frames, &html("<a href=https://bad.example/>Read more</a>"), true);
         assert!(frames.follow(&at("https://bad.example/")).unwrap().names.is_some());
