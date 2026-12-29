@@ -58,6 +58,30 @@ Content-Type: text/html
 <a id=other href="https://bad.example.net/login">bank.example.com</a> <a href="mailto:ana@example.com">Ana</a>
 --b--`;
 
+/** Connects to the page without Playwright, and notes its errors. Gives a function that runs another one in the page. */
+async function connect(faults) {
+  const pages = await (await fetch(`http://127.0.0.1:${debugPort}/json`)).json();
+  const socket = new WebSocket(pages.find((p) => p.url.startsWith('http://tauri.localhost')).webSocketDebuggerUrl);
+  await new Promise((done, fail) => Object.assign(socket, { onopen: done, onerror: fail }));
+  const waiting = new Map();
+  socket.onmessage = ({ data }) => {
+    const { id, result, method, params } = JSON.parse(data);
+    if (method === 'Runtime.exceptionThrown') faults.push(params.exceptionDetails.exception?.description ?? params.exceptionDetails.text);
+    waiting.get(id)?.(result);
+  };
+  socket.onclose = () => waiting.forEach((done) => done(null));
+  let last = 0;
+  socket.send(JSON.stringify({ id: ++last, method: 'Runtime.enable' }));
+  return async (run, value) => {
+    const id = ++last;
+    const answer = new Promise((done) => waiting.set(id, done));
+    socket.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression: `(${run})(${JSON.stringify(value)})`, awaitPromise: true, returnByValue: true } }));
+    const result = await answer;
+    if (!result || result.exceptionDetails) throw new Error(result?.exceptionDetails.exception?.description ?? 'The page is gone.');
+    return result.result.value;
+  };
+}
+
 const data = mkdtempSync(join(tmpdir(), 'heron-test-'));
 const heron = spawn(app, { env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: data, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${debugPort}` }, stdio: 'inherit' });
 let browser;
@@ -230,21 +254,81 @@ try {
         if ($process -eq ${heron.pid} -and "$title" -eq 'Heron') { ${then} }; $true }, [IntPtr]::Zero)`], { encoding: 'utf8', timeout: 30_000 }).trim();
   const shows = () => theWindow('[Console]::WriteLine([Test.Win]::IsWindowVisible($window))') === 'True';
   assert.ok(shows(), 'the window does not show at first');
+  const send = (message, value) => theWindow(`[void][Test.Win]::PostMessage($window, ${message}, [IntPtr]${value}, [IntPtr]::Zero)`);
   // The message that the close button sends.
-  theWindow('[void][Test.Win]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)');
+  const close = () => send(0x10, 0);
+  // Playwright keeps a page awake that nobody can see, so the rest goes without it.
+  assert.deepEqual(faults, [], 'the page of the app had an error');
+  await browser.close();
+  const ask = await connect(faults);
+  /** How many pictures the page draws in a second. */
+  const drawn = () =>
+    ask(async () => {
+      let count = 0;
+      const draw = () => (count++, (next = requestAnimationFrame(draw)));
+      let next = requestAnimationFrame(draw);
+      await new Promise((done) => setTimeout(done, 1000));
+      cancelAnimationFrame(next);
+      return count;
+    });
+  const words = () => ask(() => document.querySelector('dialog[open] h2')?.textContent === 'Heron keeps running');
+  const press = (name) => ask((name) => [...document.querySelectorAll('button, [role=menuitem]')].find((button) => button.textContent.trim() === name).click(), name);
+  const startAgain = async () => {
+    const second = spawnSync(app, { timeout: 20_000 });
+    assert.equal(second.status, 0, 'a second start did not end by itself');
+    await until('the window to come back', shows);
+    await until('the page to draw', async () => (await drawn()) > 5);
+  };
+  assert.ok((await drawn()) > 5, 'the page does not draw at first');
+  // Nobody can read the words between two quick clicks, so a later close has them.
+  theWindow('1..2 | ForEach-Object { [void][Test.Win]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }');
+  await until('the window to hide', () => !shows());
+  await startAgain();
+  if (!(await words())) close();
+  // The first time, Heron says that it keeps running.
+  await until('the words about the tray', words);
+  await wait(2500);
+  assert.ok(shows(), 'the window did not wait for the person');
+  await press('Close window');
   await until('the window to hide', () => !shows());
   assert.equal(heron.exitCode, null, 'closing the window stopped Heron');
+  await wait(500);
+  assert.equal(await drawn(), 0, 'the page draws while nobody can see it');
   step = 'start Heron again';
-  const second = spawnSync(app, { timeout: 20_000 });
-  assert.equal(second.status, 0, 'a second start did not end by itself');
-  await until('the window to come back', shows);
+  await startAgain();
+  step = 'minimize the window';
+  send(0x112, 0xf020);
+  await wait(500);
+  assert.equal(await drawn(), 0, 'the page of a minimized window draws');
+  send(0x112, 0xf120);
+  await until('the page to draw again', async () => (await drawn()) > 5);
+  assert.ok(await ask(() => document.hasFocus()), 'the page did not get focus back');
+  step = 'close the window again';
+  close();
+  await until('the window to hide', () => !shows());
+  assert.equal(await words(), false, 'Heron said twice that it keeps running');
+  await startAgain();
+  step = 'close the window while the page is busy';
+  await ask(() => {
+    localStorage.setItem('heron.settings', JSON.stringify({ trayExplained: false }));
+    setTimeout(() => location.reload(), 100);
+  });
+  await wait(1500);
+  await until('the page to load again', () => ask(() => document.querySelector('[role=option]') !== null));
+  await ask(() => void setTimeout(() => { for (const end = Date.now() + 15_000; Date.now() < end; ); }));
+  close();
+  await until('the window to hide', () => !shows());
+  // The person sees the words after coming back, although they came too late.
+  await startAgain();
+  assert.ok(await words(), 'nobody told the person about the tray');
 
   await wait(500);
   assert.deepEqual(reached, [], 'the message reached the network');
   assert.deepEqual(faults, [], 'the page of the app had an error');
   step = 'quit from the menu';
-  await page.getByRole('button', { name: 'File' }).click();
-  await page.getByRole('menuitem', { name: 'Quit' }).click().catch(() => {});
+  await press('File');
+  await until('the menu', () => ask(() => document.querySelector('[role=menu]') !== null));
+  await press('Quit').catch(() => {});
   await until('Heron to stop', () => heron.exitCode !== null);
   assert.equal(heron.exitCode, 0);
   console.log(`The app kept the message in. Tried from inside: ${Object.keys(attack).join(', ')}.`);

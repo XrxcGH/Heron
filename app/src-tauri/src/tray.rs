@@ -1,12 +1,18 @@
 //! Keeps Heron in the tray after its window closes.
 
 use crate::updates;
+use std::{
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    time::Duration,
+};
 use tauri::{
+    async_runtime::spawn,
     image::Image,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    App, AppHandle, Manager, Window, WindowEvent,
+    App, AppHandle, Emitter, Manager, Runtime, State, WebviewWindow, Window, WindowEvent,
 };
+use tokio::time::sleep;
 
 const ICON: Image<'static> = tauri::include_image!("icons/32x32.png");
 const ID: &str = "tray";
@@ -28,27 +34,157 @@ const DIGITS: [[u8; 7]; 11] = [
 const PLUS: usize = 10;
 /// Windows shows the icon at half its size on most screens, so each dot is two pixels wide.
 const DOT: usize = 2;
+/// How long the page has to show its words about the tray. After that the window closes without them.
+const ANSWER_TIME: Duration = Duration::from_secs(2);
+/// How long to wait before the count is drawn again, for example while Windows starts its taskbar.
+const AGAIN: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub struct Tray {
+    /// The last count, also when the icon could not show it.
+    count: AtomicU32,
+    /// Whether the count is waiting to be drawn again.
+    waits: AtomicBool,
+    /// Whether the page wants to tell the person about the tray before the window closes.
+    explains: AtomicBool,
+    /// Whether the page was asked to do that, and has not yet.
+    asked: AtomicBool,
+    /// Whether the page was told that nobody sees it.
+    asleep: AtomicBool,
+}
+
+/// What the close button does.
+#[derive(Debug, PartialEq, Eq)]
+enum Close {
+    Quit,
+    Explain,
+    Hide,
+}
+
+impl Tray {
+    fn close(&self, has_icon: bool) -> Close {
+        // Without a tray icon, nobody could bring the window back.
+        if !has_icon {
+            return Close::Quit;
+        }
+        // Only once, so that a second click always closes the window.
+        let explains = self.explains.swap(false, Ordering::Relaxed);
+        self.asked.store(explains, Ordering::Relaxed);
+        if explains {
+            Close::Explain
+        } else {
+            Close::Hide
+        }
+    }
+
+    /// Draws the count. Says whether to try again later, which one caller does for all.
+    fn draw(&self, draw: impl Fn(u32) -> bool) -> bool {
+        let count = self.count.load(Ordering::Relaxed);
+        // The count can change while an older one is drawn.
+        let drawn = draw(count) && self.count.load(Ordering::Relaxed) == count;
+        !drawn && !self.waits.swap(true, Ordering::Relaxed)
+    }
+
+    async fn draw_later(&self, draw: impl Fn(u32) -> bool) {
+        loop {
+            sleep(AGAIN).await;
+            self.waits.store(false, Ordering::Relaxed);
+            if !self.draw(&draw) {
+                return;
+            }
+        }
+    }
+
+    /// Opens the window from wherever it is. The page draws first, so that the window does not show an old picture.
+    fn open(&self, window: &impl Screen) {
+        self.wake(window);
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.focus();
+    }
+
+    /// The page stops drawing after the window is gone, and hears events as before.
+    fn hide(&self, window: &impl Screen) -> tauri::Result<()> {
+        window.hide()?;
+        self.sleep(window);
+        Ok(())
+    }
+
+    fn wake(&self, window: &impl Screen) -> bool {
+        let slept = self.asleep.swap(false, Ordering::Relaxed);
+        if slept {
+            let _ = window.draw_page(true);
+        }
+        slept
+    }
+
+    fn sleep(&self, window: &impl Screen) {
+        if !self.asleep.swap(true, Ordering::Relaxed) {
+            let _ = window.draw_page(false);
+        }
+    }
+
+    /// Nobody sees a minimized window either.
+    fn resized(&self, window: &impl Screen, minimized: bool) {
+        if minimized {
+            self.sleep(window);
+        } else if window.is_visible() && self.wake(window) {
+            // Windows gave the window focus while the page could not take it.
+            let _ = window.focus_page();
+        }
+    }
+}
+
+/// The main window. Tests use their own.
+trait Screen {
+    /// Whether WebView2 draws the page. This hides or shows the part of the window that holds the page too.
+    fn draw_page(&self, draws: bool) -> tauri::Result<()>;
+    fn focus_page(&self) -> tauri::Result<()>;
+    fn is_visible(&self) -> bool;
+    fn show(&self) -> tauri::Result<()>;
+    fn hide(&self) -> tauri::Result<()>;
+    fn unminimize(&self) -> tauri::Result<()>;
+    fn focus(&self) -> tauri::Result<()>;
+}
+
+impl<R: Runtime> Screen for WebviewWindow<R> {
+    fn draw_page(&self, draws: bool) -> tauri::Result<()> {
+        let page = self.as_ref();
+        if draws {
+            page.show()
+        } else {
+            page.hide()
+        }
+    }
+    fn focus_page(&self) -> tauri::Result<()> {
+        self.as_ref().set_focus()
+    }
+    fn is_visible(&self) -> bool {
+        self.is_visible().unwrap_or(true)
+    }
+    fn show(&self) -> tauri::Result<()> {
+        self.show()
+    }
+    fn hide(&self) -> tauri::Result<()> {
+        self.hide()
+    }
+    fn unminimize(&self) -> tauri::Result<()> {
+        self.unminimize()
+    }
+    fn focus(&self) -> tauri::Result<()> {
+        self.set_focus()
+    }
+}
 
 pub fn add(app: &App) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "open", "Open Heron", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     TrayIconBuilder::with_id(ID)
         .icon(ICON)
         .tooltip("Heron")
-        .menu(&Menu::with_items(app, &[&open, &quit])?)
+        .menu(&menu(app)?)
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "open" => show(app),
-            "quit" => updates::quit(app),
-            _ => {}
-        })
+        .on_menu_event(|app, event| choose(event.id().as_ref(), || show(app), || updates::quit(app)))
         .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
+            if opens(&event) {
                 show(tray.app_handle());
             }
         })
@@ -56,24 +192,112 @@ pub fn add(app: &App) -> tauri::Result<()> {
     Ok(())
 }
 
+fn menu<R: Runtime>(app: &impl Manager<R>) -> tauri::Result<Menu<R>> {
+    let open = MenuItem::with_id(app, "open", "Open Heron", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    Menu::with_items(app, &[&open, &quit])
+}
+
+fn choose(item: &str, open: impl FnOnce(), quit: impl FnOnce()) {
+    match item {
+        "open" => open(),
+        "quit" => quit(),
+        _ => {}
+    }
+}
+
+/// The right button opens the menu.
+fn opens(event: &TrayIconEvent) -> bool {
+    matches!(
+        event,
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        }
+    )
+}
+
 /// Brings the window back, wherever it is.
 pub fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+        app.state::<Tray>().open(&window);
     }
+}
+
+/// Hides the window and says whether that worked.
+pub fn hide(app: &AppHandle) -> bool {
+    let window = app.get_webview_window("main");
+    window.is_some_and(|window| app.state::<Tray>().hide(&window).is_ok())
 }
 
 /// Closing the window only hides it, so mail keeps arriving.
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
-    if let WindowEvent::CloseRequested { api, .. } = event {
-        // Without a tray icon, nobody could bring the window back.
-        api.prevent_close();
-        if window.app_handle().tray_by_id(ID).is_none() || window.hide().is_err() {
-            updates::quit(window.app_handle());
+    let app = window.app_handle();
+    match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            close(app);
+        }
+        WindowEvent::Resized(_) => {
+            if let Some(main) = app.get_webview_window("main") {
+                let minimized = window.is_minimized().unwrap_or(false);
+                app.state::<Tray>().resized(&main, minimized);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn close(app: &AppHandle) {
+    match app.state::<Tray>().close(app.tray_by_id(ID).is_some()) {
+        Close::Quit => updates::quit(app),
+        Close::Explain => explain(app.clone()),
+        Close::Hide => {
+            if !hide(app) {
+                updates::quit(app);
+            }
         }
     }
+}
+
+/// Asks the page to tell the person about the tray, and closes the window if the page does not answer.
+fn explain(app: AppHandle) {
+    // The taskbar can close a minimized window, and nobody would see the words there.
+    let window = app.get_webview_window("main");
+    if window.is_some_and(|window| window.is_minimized().unwrap_or(false)) {
+        show(&app);
+    }
+    let _ = app.emit_to("main", "closing", ());
+    spawn(close_without_answer(app, close));
+}
+
+async fn close_without_answer<R: Runtime>(app: AppHandle<R>, close: impl FnOnce(&AppHandle<R>) + Send + 'static) {
+    sleep(ANSWER_TIME).await;
+    let handle = app.clone();
+    // The main thread also opens the window. On another one, the window could open while it is only half hidden, and stay blank.
+    let _ = app.run_on_main_thread(move || {
+        if handle.state::<Tray>().asked.load(Ordering::Relaxed) {
+            close(&handle);
+        }
+    });
+}
+
+/// The page says whether it wants to tell the person about the tray before the window closes.
+#[tauri::command]
+pub fn explain_tray(tray: State<Tray>, explains: bool) {
+    tray.explains.store(explains, Ordering::Relaxed);
+}
+
+/// The page shows its words, so the window waits for the person.
+#[tauri::command]
+pub fn tray_explained(tray: State<Tray>) {
+    tray.asked.store(false, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub fn close_window(app: AppHandle) {
+    close(&app);
 }
 
 #[tauri::command]
@@ -83,10 +307,18 @@ pub fn quit(app: AppHandle) {
 
 /// Shows how many conversations in the inboxes are unread.
 #[tauri::command]
-pub fn set_unread(app: AppHandle, count: u32) {
-    if let Some(tray) = app.tray_by_id(ID) {
-        let _ = tray.set_icon(Some(icon(count)));
-        let _ = tray.set_tooltip(Some(tooltip(count)));
+pub fn set_unread(app: AppHandle, tray: State<Tray>, count: u32) {
+    tray.count.store(count, Ordering::Relaxed);
+    let handle = app.clone();
+    let draw = move |count| {
+        // Fails while Windows has no taskbar.
+        handle.tray_by_id(ID).is_none_or(|tray| {
+            let drawn = tray.set_icon(Some(icon(count)));
+            drawn.and_then(|()| tray.set_tooltip(Some(tooltip(count)))).is_ok()
+        })
+    };
+    if tray.draw(&draw) {
+        spawn(async move { app.state::<Tray>().draw_later(draw).await });
     }
 }
 
@@ -131,6 +363,212 @@ fn icon(count: u32) -> Image<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        mem,
+        sync::mpsc::channel,
+        thread,
+    };
+    use tauri::{
+        test::{mock_builder, mock_context, noop_assets},
+        RunEvent, WebviewWindowBuilder,
+    };
+
+    /// A window that notes what it was told, in order.
+    struct Noted {
+        told: RefCell<Vec<&'static str>>,
+        visible: Cell<bool>,
+        stuck: bool,
+    }
+
+    impl Noted {
+        fn new() -> Noted {
+            Noted {
+                told: RefCell::default(),
+                visible: Cell::new(true),
+                stuck: false,
+            }
+        }
+        fn note(&self, what: &'static str) -> tauri::Result<()> {
+            self.told.borrow_mut().push(what);
+            Ok(())
+        }
+        fn told(&self) -> Vec<&'static str> {
+            mem::take(&mut self.told.borrow_mut())
+        }
+    }
+
+    impl Screen for Noted {
+        fn draw_page(&self, draws: bool) -> tauri::Result<()> {
+            self.note(if draws { "draw" } else { "stop drawing" })
+        }
+        fn focus_page(&self) -> tauri::Result<()> {
+            self.note("focus page")
+        }
+        fn is_visible(&self) -> bool {
+            self.visible.get()
+        }
+        fn show(&self) -> tauri::Result<()> {
+            self.visible.set(true);
+            self.note("show")
+        }
+        fn hide(&self) -> tauri::Result<()> {
+            if self.stuck {
+                return Err(tauri::Error::WindowNotFound);
+            }
+            self.visible.set(false);
+            self.note("hide")
+        }
+        fn unminimize(&self) -> tauri::Result<()> {
+            self.note("unminimize")
+        }
+        fn focus(&self) -> tauri::Result<()> {
+            self.note("focus")
+        }
+    }
+
+    #[test]
+    fn the_page_draws_only_while_the_window_shows() {
+        let (tray, window) = (Tray::default(), Noted::new());
+        tray.hide(&window).unwrap();
+        assert_eq!(window.told(), ["hide", "stop drawing"]);
+        // Windows can still change the size of a hidden window.
+        tray.resized(&window, false);
+        tray.resized(&window, true);
+        assert!(window.told().is_empty());
+        tray.open(&window);
+        assert_eq!(window.told(), ["draw", "show", "unminimize", "focus"]);
+        // The same for a minimized window, and once is enough while the person changes the size.
+        tray.resized(&window, true);
+        assert_eq!(window.told(), ["stop drawing"]);
+        tray.resized(&window, false);
+        tray.resized(&window, false);
+        assert_eq!(window.told(), ["draw", "focus page"]);
+        tray.resized(&window, true);
+        tray.open(&window);
+        assert_eq!(window.told(), ["stop drawing", "draw", "show", "unminimize", "focus"]);
+        // A window that stays must not lose its page.
+        let stuck = Noted {
+            stuck: true,
+            ..Noted::new()
+        };
+        assert!(tray.hide(&stuck).is_err());
+        assert!(stuck.told().is_empty());
+    }
+
+    #[test]
+    fn only_the_first_close_explains_the_tray() {
+        let tray = Tray::default();
+        assert_eq!(tray.close(true), Close::Hide);
+        tray.explains.store(true, Ordering::Relaxed);
+        assert_eq!(tray.close(false), Close::Quit);
+        assert_eq!(tray.close(true), Close::Explain);
+        assert!(tray.asked.load(Ordering::Relaxed));
+        // A page that does not answer cannot keep the window open, and the wait for its answer is over.
+        assert_eq!(tray.close(true), Close::Hide);
+        assert!(!tray.asked.load(Ordering::Relaxed));
+    }
+
+    /// Closes the window of an app whose page was asked, and says which threads closed it.
+    fn closed_on(asked: bool) -> Vec<thread::ThreadId> {
+        let app = mock_builder()
+            .manage(Tray::default())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        app.state::<Tray>().asked.store(asked, Ordering::Relaxed);
+        let (says, closed) = channel();
+        app.run_return(move |app, event| {
+            if let RunEvent::Ready = event {
+                let (app, says) = (app.clone(), says.clone());
+                thread::spawn(move || {
+                    let time = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .start_paused(true)
+                        .build()
+                        .unwrap();
+                    let close = move |_: &AppHandle<_>| says.send(thread::current().id()).unwrap();
+                    time.block_on(close_without_answer(app.clone(), close));
+                    // The app stops with its last window.
+                    app.get_webview_window("main").unwrap().destroy().unwrap();
+                });
+            }
+        });
+        closed.try_iter().collect()
+    }
+
+    #[test]
+    fn a_page_that_does_not_answer_is_closed_on_the_main_thread() {
+        assert_eq!(closed_on(true), [thread::current().id()]);
+        assert!(closed_on(false).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_count_shows_once_there_is_a_taskbar() {
+        let (tray, taskbar, shown) = (Tray::default(), Cell::new(false), Cell::new(None));
+        let draw = |count| {
+            if taskbar.get() {
+                shown.set(Some(count));
+            }
+            taskbar.get()
+        };
+        tray.count.store(5, Ordering::Relaxed);
+        assert!(tray.draw(draw), "nobody tries again");
+        tray.count.store(6, Ordering::Relaxed);
+        assert!(!tray.draw(draw), "two try again");
+        let explorer = async {
+            sleep(AGAIN * 3).await;
+            assert_eq!(shown.get(), None);
+            taskbar.set(true);
+        };
+        tokio::join!(tray.draw_later(draw), explorer);
+        assert_eq!(shown.get(), Some(6));
+        // It works again after that.
+        taskbar.set(false);
+        assert!(tray.draw(draw));
+    }
+
+    #[test]
+    fn a_count_that_changes_while_it_is_drawn_is_drawn_again() {
+        let tray = Tray::default();
+        let changes = |_| {
+            tray.count.store(7, Ordering::Relaxed);
+            true
+        };
+        assert!(tray.draw(changes));
+    }
+
+    #[test]
+    fn the_menu_opens_and_quits() {
+        let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+        let items = menu(app.handle()).unwrap().items().unwrap();
+        let said: Vec<_> = items
+            .iter()
+            .map(|item| {
+                let done = Cell::new("nothing");
+                choose(item.id().as_ref(), || done.set("open"), || done.set("quit"));
+                (item.as_menuitem().unwrap().text().unwrap(), done.get())
+            })
+            .collect();
+        assert_eq!(said, [("Open Heron".into(), "open"), ("Quit".into(), "quit")]);
+    }
+
+    #[test]
+    fn a_left_click_opens_the_window() {
+        let click = |button, button_state| TrayIconEvent::Click {
+            id: ID.into(),
+            position: Default::default(),
+            rect: Default::default(),
+            button,
+            button_state,
+        };
+        assert!(opens(&click(MouseButton::Left, MouseButtonState::Up)));
+        // Only once for each click, and not when the menu opens.
+        assert!(!opens(&click(MouseButton::Left, MouseButtonState::Down)));
+        assert!(!opens(&click(MouseButton::Right, MouseButtonState::Up)));
+    }
 
     /// The lower right part of an icon, one character for each dot.
     fn drawn(count: u32) -> Vec<String> {

@@ -1,5 +1,6 @@
 //! Keeps Heron up to date from its releases on GitHub. The window asks for each step, and cannot choose where an update comes from.
 
+use crate::tray;
 use heron_net::updates::{is_from_github, is_release, list, update_client};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -502,9 +503,7 @@ pub fn restart_to_update(app: AppHandle, updates: State<Updates>) {
 /// Stops Heron, and lets an update that is ready install itself. When Windows shuts down, this does not run, so nothing is installed.
 pub fn quit(app: &AppHandle) {
     let hide = || {
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.hide();
-        }
+        tray::hide(app);
     };
     let handle = app.clone();
     app.state::<Updates>()
