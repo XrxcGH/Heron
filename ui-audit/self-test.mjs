@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { chromium } from 'playwright';
-import { missingTokens, styleProblems } from './check-source.mjs';
+import { missingTokens, styleProblems, wordsIn } from './check-source.mjs';
 import { ITEMS } from './checklist.mjs';
 import { LIMITS } from './limits.mjs';
 import { gateProblems } from './release-gate.mjs';
@@ -104,6 +104,11 @@ test('source rules catch raw values and pass tokens', () => {
   assert.deepEqual(styleProblems('.row{forced-color-adjust:none;background:Highlight;color:HighlightText}', false), []);
   assert.equal(styleProblems(':root{--accent:#2563eb}', true).length, 1);
   assert.deepEqual(missingTokens(":root[data-theme='light']{--a:1;--b:2}:root[data-theme='dark']{--a:1}"), ['--b is set in only one of light and dark.']);
+});
+
+test('comments and interface text are found in code', () => {
+  const code = "import a from 'Some Module name';\n// First part,\nconst size = 4; // px\n/** Says hello. */\nexport const X = () => <p title=\"Open the file\">{/* Inside. */}Good morning</p>;\n// eslint-disable-next-line rule\n";
+  assert.deepEqual(wordsIn('x.tsx', code), [[2, 'First part,', 'prose'], [3, 'px', 'note'], [4, 'Says hello.', 'prose'], [5, 'Open the file', 'label'], [5, 'Inside.', 'note'], [5, 'Good morning', 'label']]);
 });
 
 test('the release gate wants every rule checked for this very app', () => {

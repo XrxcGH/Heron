@@ -573,6 +573,19 @@ async function search(words: string) {
   await settle();
   await settle();
 }
+/** Checks that no part of a row in Gmail-style view covers another. */
+function expectApart(row: HTMLElement) {
+  const parts = ['.row-from', '.row-count', '.row-subject', '.row-snippet'].map((at) => row.querySelector(at)).filter((part) => part !== null);
+  // The marks can be wider than the box around them, so each is measured.
+  const marks = [...row.querySelectorAll('.row-marks > :not(.sr-only)')];
+  const boxes = [...parts, ...marks].map((part) => part.getBoundingClientRect());
+  const edge = row.getBoundingClientRect().right;
+  boxes.forEach((a, index) => {
+    expect(a.right).toBeLessThanOrEqual(edge);
+    for (const b of boxes.slice(index + 1)) expect(a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1, row.textContent!).toBe(true);
+  });
+  expect(row.querySelector<HTMLElement>('.row-subject')!.offsetWidth).toBeGreaterThan(80);
+}
 async function resize(width: number, height = 800) {
   await page.viewport(width, height);
   await settle();
@@ -841,15 +854,61 @@ describe('small windows', () => {
     store({ textSize, layout: { view: 'single' } });
     await page.viewport(width, 700);
     await render(<App />);
-    for (const row of rows()) {
-      const boxes = ['.row-from', '.row-count', '.row-subject', '.row-snippet', '.row-marks'].map((at) => row.querySelector(at)?.getBoundingClientRect()).filter((box) => box !== undefined);
-      const edge = row.getBoundingClientRect().right;
-      boxes.forEach((a, index) => {
-        expect(a.right).toBeLessThanOrEqual(edge);
-        for (const b of boxes.slice(index + 1)) expect(a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1, row.textContent!).toBe(true);
-      });
-      expect(row.querySelector<HTMLElement>('.row-subject')!.offsetWidth).toBeGreaterThan(80);
+    for (const row of rows()) expectApart(row);
+  });
+
+  it('draws nothing over the preview when every mark shows and the date has a year', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(2027, 0, 5, 12) });
+    try {
+      store({ layout: { view: 'single' } });
+      await page.viewport(985, 700);
+      await render(<App />);
+      let full = 0;
+      for (let top = 0; top < list().scrollHeight; top += list().clientHeight) {
+        list().scrollTop = top;
+        await settle();
+        for (const row of rows()) {
+          expectApart(row);
+          if (row.querySelector('.row-star') && /Has attachment.*, 2026/.test(row.textContent!)) full++;
+        }
+      }
+      expect(document.querySelector('.message-list.wide')).not.toBeNull();
+      expect(full).toBeGreaterThan(0);
+    } finally {
+      vi.useRealTimers();
     }
+  });
+
+  it.each(['Lunch on Friday?', 'Draft of the annual report'])('shows the subject and the message in the smallest window and pane: %s', async (words) => {
+    store({ layout: { reading: 'bottom', sizes: { nav: 224, reading: 550, readingHeight: 240 } } });
+    await page.viewport(480, 480);
+    await render(<App />);
+    rows().find((r) => r.textContent!.includes(words))!.click();
+    await settle();
+    const box = document.querySelector('.reading')!.getBoundingClientRect();
+    const text = document.createRange();
+    text.selectNodeContents([...document.querySelectorAll('.message:last-child .message-body p:not(.message-to)')][0]!);
+    const line = text.getClientRects()[0]!;
+    expect(line.bottom).toBeLessThanOrEqual(Math.min(box.bottom, document.querySelector('.reading-scroll')!.getBoundingClientRect().bottom));
+    expect(document.querySelector('.reading-subject')!.getBoundingClientRect().top).toBeGreaterThanOrEqual(box.top);
+  });
+
+  it.each(['hyperlegible', 'system', 'serif'].flatMap((font) => [90, 100, 125, 150].map((textSize) => [font, textSize] as const)))('cuts a subject between its lines in %s at %i percent', async (font, textSize) => {
+    store({ font, textSize });
+    await page.viewport(1280, 1100);
+    await render(<App />);
+    await document.fonts.ready;
+    rows()[0]!.click();
+    await settle();
+    const subject = document.querySelector<HTMLElement>('.reading-subject')!;
+    const style = getComputedStyle(subject);
+    const pen = document.createElement('canvas').getContext('2d')!;
+    pen.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    const { fontBoundingBoxAscent: up, fontBoundingBoxDescent: down, actualBoundingBoxAscent: tall, actualBoundingBoxDescent: tail } = pen.measureText('Édgjpqy');
+    const space = (parseFloat(style.lineHeight) - up - down) / 2;
+    // Tails end inside the last line, and the tallest letters of the next line start below the edge.
+    expect(space + down).toBeGreaterThanOrEqual(tail);
+    expect(space + up - tall).toBeGreaterThanOrEqual(parseFloat(style.paddingBottom));
   });
 
   it('shows a short subject whole in a narrow, short pane', async () => {

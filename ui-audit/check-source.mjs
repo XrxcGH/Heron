@@ -2,7 +2,7 @@
 // from the token file, and every tracked document, comment, and piece of interface text follows the writing rules.
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import ts from 'typescript';
+import { parseSync } from 'vite';
 import { problemsIn } from './writing.mjs';
 
 const TOKENS = 'app/src/theme/tokens.css';
@@ -61,25 +61,27 @@ export function missingTokens(css) {
   return [...looks.light.symmetricDifference(looks.dark)].map((name) => `${name} is set in only one of light and dark.`);
 }
 
-/** Comments and interface text in a script, as [line, text, kind]. */
+/** Comments and interface text in a script, as [line, text, kind]. A `note` is a comment after code on the same line. */
 export function wordsIn(file, code) {
-  const source = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, /x$/.test(file) ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
-  const line = (at) => source.getLineAndCharacterOfPosition(at).line + 1;
+  const { program, comments, errors } = parseSync(file, code);
+  if (errors.length) throw new Error(`${file} could not be read: ${errors[0].message}`);
+  const line = (at) => code.slice(0, at).split('\n').length;
   const out = [];
-  const seen = new Set();
-  (function visit(node) {
-    for (const c of ts.getLeadingCommentRanges(code, node.pos) ?? []) {
-      if (seen.has(c.pos)) continue;
-      seen.add(c.pos);
-      const text = code.slice(c.pos, c.end).replace(/^\/\*\*?|\*\/$|^\/\/ ?/g, '').replace(/^\s*\* ?/gm, '').replace(/@(param|returns|type)[^\n]*/g, '').replace(/^ {2,}.*$/gm, '').replace(/^\s*\/\/ ?/gm, '').trim();
-      if (/^\/ </.test(text)) continue;
-      if (text) out.push([line(c.pos), text, 'prose']);
-    }
-    if (ts.isJsxText(node) && /\p{L}{2}/u.test(node.text)) out.push([line(node.getStart()), node.text.replace(/\s+/g, ' ').trim(), 'label']);
-    if (ts.isStringLiteral(node) && !ts.isImportDeclaration(node.parent) && /^\p{Lu}.* \p{L}/u.test(node.text)) out.push([line(node.getStart()), node.text, 'label']);
-    ts.forEachChild(node, visit);
-  })(source);
-  return out;
+  for (const c of comments) {
+    const text = code.slice(c.start, c.end).replace(/^\/\*\*?|\*\/$|^\/\/ ?/g, '').replace(/^\s*\* ?/gm, '').replace(/@(param|returns|type)[^\n]*/g, '').replace(/^ {2,}.*$/gm, '').replace(/^\s*\/\/ ?/gm, '').trim();
+    // Instructions to tools are not sentences.
+    if (!text || /^(\/ <|eslint-)/.test(text)) continue;
+    const alone = !code.slice(code.lastIndexOf('\n', c.start - 1) + 1, c.start).trim();
+    out.push([line(c.start), text, alone ? 'prose' : 'note', c.start]);
+  }
+  (function visit(node, parent) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) return node.forEach((item) => visit(item, parent));
+    if (node.type === 'JSXText' && /\p{L}{2}/u.test(node.value)) out.push([line(node.start), node.value.replace(/\s+/g, ' ').trim(), 'label', node.start]);
+    if (node.type === 'Literal' && typeof node.value === 'string' && parent?.type !== 'ImportDeclaration' && /^\p{Lu}.* \p{L}/u.test(node.value)) out.push([line(node.start), node.value, 'label', node.start]);
+    for (const [key, value] of Object.entries(node)) if (key !== 'type') visit(value, node);
+  })(program);
+  return out.sort((a, b) => a[3] - b[3]).map((item) => item.slice(0, 3));
 }
 
 /** Joins comment lines that follow each other, so a sentence is read whole. */

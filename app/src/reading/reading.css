@@ -29,7 +29,7 @@
 .reading-heading .btn {
   flex: none;
   /* Level with the first line of the subject. */
-  margin-block: calc((1.25 * var(--t-h2) - var(--control-h-sm)) / 2);
+  margin-block: calc((1.4 * var(--t-h2) - var(--control-h-sm)) / 2);
 }
 .reading-heading .btn .icon {
   translate: 0 var(--mark-drop);
@@ -38,12 +38,12 @@
   display: -webkit-box;
   max-width: 76ch;
   margin-bottom: var(--space-1);
-  /* Room for the tails of letters, which the limit on lines would cut. */
-  padding-bottom: var(--space-1);
   overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
   font-size: var(--t-h2);
+  /* Room for whole letters in every typeface, so the limit on lines cuts none and shows nothing of the next line. */
+  line-height: 1.4;
   font-weight: 700;
   overflow-wrap: anywhere;
 }
@@ -65,14 +65,20 @@
     display: block;
     min-width: 0;
     margin: 0;
-    padding: 0;
     overflow: clip visible;
     font-size: var(--t-h3);
+    line-height: 1.25;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
   .reading-title .reading-subject.whole {
     white-space: normal;
+  }
+}
+/* Here the actions take two rows. They go below the edge before the message does. */
+@container message (max-width: 26em) {
+  .reading-scroll {
+    min-height: 10em;
   }
 }
 /* The letter still shows which account it is. */

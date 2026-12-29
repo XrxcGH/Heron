@@ -60,7 +60,6 @@ export function MessageList(props: Props) {
     if (selected >= 0) virtual.scrollToIndex(selected, { align: 'auto' });
     else scroller.current?.scrollTo({ top: 0 });
     // Selecting a row scrolls on its own, below.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversations]);
 
   const lastHeight = useRef(height);
@@ -72,12 +71,10 @@ export function MessageList(props: Props) {
     if (selected >= 0) virtual.scrollToIndex(selected, { align: 'center' });
     // The row that was first in view stays first.
     else if (changed) scroller.current?.scrollTo({ top: first * height });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [height]);
 
   useEffect(() => {
     if (selected >= 0) virtual.scrollToIndex(selected, { align: 'auto' });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId]);
 
   function onKeyDown(event: KeyboardEvent) {

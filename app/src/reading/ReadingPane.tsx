@@ -21,7 +21,10 @@ export function ReadingPane({ account, conversation, unreadIds }: Props) {
   const newest = useRef<HTMLElement>(null);
 
   useLayoutEffect(() => {
-    if (messages.length > 1) newest.current?.scrollIntoView({ block: 'nearest' });
+    // Only the messages scroll. `scrollIntoView` would also scroll the subject away in a very short pane.
+    const scroller = newest.current!.parentElement!;
+    const [box, message] = [scroller.getBoundingClientRect(), newest.current!.getBoundingClientRect()];
+    if (messages.length > 1) scroller.scrollTop += Math.max(0, Math.min(message.top - box.top, message.bottom - box.bottom));
   }, [messages.length]);
 
   function toggle(id: string) {
