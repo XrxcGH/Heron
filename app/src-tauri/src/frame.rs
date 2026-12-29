@@ -29,7 +29,7 @@ const STYLE: &str = include_str!("frame.css");
 /// The only script that runs in the frame. It reports how tall the message is, and which link is in use.
 const SCRIPT: &str = include_str!("frame.js");
 /// The policy allows the script by this. A test prints the right one when the script changes.
-const SCRIPT_HASH: &str = "sha256-cOyBIctwzpYWao68THx4z8VMYcPM4fNT8plRrO5r36g=";
+const SCRIPT_HASH: &str = "sha256-hKU+1+c222uD5jhCYsgmuPc45F43OYbCPgxcw4UH0WA=";
 /// The oldest one goes away when there are more, if the page forgot to say so.
 const MOST: usize = 1000;
 
@@ -229,10 +229,12 @@ impl Frames {
     /// What to do after a click on a link.
     pub fn click(&self, address: &Url) -> Option<Question> {
         let now = Instant::now();
-        let last = self.clicked.lock().unwrap().replace(now);
+        let mut last = self.clicked.lock().unwrap();
         if last.is_some_and(|last| now - last < BETWEEN_CLICKS) {
             return None;
         }
+        *last = Some(now);
+        drop(last);
         self.follow(address)
     }
 
@@ -498,7 +500,10 @@ mod tests {
             assert_eq!(frames.click(&address), None);
         }
         assert_eq!(*opened.lock().unwrap(), 1);
-        thread::sleep(BETWEEN_CLICKS);
+        // A click that did nothing does not make the next one wait longer.
+        thread::sleep(BETWEEN_CLICKS / 2);
+        frames.click(&address);
+        thread::sleep(BETWEEN_CLICKS / 2);
         frames.click(&address);
         assert_eq!(*opened.lock().unwrap(), 2);
     }

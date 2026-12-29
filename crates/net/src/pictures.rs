@@ -18,8 +18,9 @@ use tokio::{select, sync::Semaphore, time::timeout};
 use url::{Host, Url};
 
 const MOST_BYTES: usize = 20 << 20;
-/// A small file can say that it is huge, and showing it takes four bytes for each pixel. This is as large as the photos of good cameras.
-const MOST_PIXELS: u64 = 50_000_000;
+/// A small file can say that it is huge, and showing it takes four bytes for each pixel. The photos of good cameras have
+/// up to 61 million.
+const MOST_PIXELS: u64 = 65_000_000;
 const LONGEST: Duration = Duration::from_secs(20);
 const REDIRECTS: usize = 5;
 const AT_ONCE: usize = 8;
@@ -291,10 +292,11 @@ fn source_for(ip: IpAddr) -> Option<IpAddr> {
     Some(socket.local_addr().ok()?.ip())
 }
 
-/// With the newer addresses, every computer at home has a public one, and all of them start with the same half.
+/// With the newer addresses, every computer at home has a public one, and all of them start the same. A home can get as
+/// much as everything after the first 56 bits, for networks of its own such as the one for guests.
 fn same_network(own: IpAddr, other: IpAddr) -> bool {
     match (own, other) {
-        (IpAddr::V6(own), IpAddr::V6(other)) => own.segments()[..4] == other.segments()[..4],
+        (IpAddr::V6(own), IpAddr::V6(other)) => own.octets()[..7] == other.octets()[..7],
         _ => own == other,
     }
 }
@@ -376,19 +378,18 @@ fn size(bytes: &[u8]) -> Option<(u32, u32)> {
         "image/jpeg" => {
             let mut at = 2;
             loop {
-                // Any number of these can stand before a part.
-                while bytes.get(at..at + 2) == Some(&[0xff, 0xff]) {
+                // As the browser does: anything can stand before a part, and it starts with the last of these before another number.
+                while *bytes.get(at)? != 0xff || matches!(bytes.get(at + 1)?, 0 | 0xff) {
                     at += 1;
                 }
-                (*bytes.get(at)? == 0xff).then_some(())?;
                 match *bytes.get(at + 1)? {
                     // The parts that say the size.
                     0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
                         return Some((small_first_high(at + 7)?, small_first_high(at + 5)?));
                     }
-                    0x01 | 0xd0..=0xd8 => at += 2,
-                    // The picture itself, without a size before it.
-                    0xd9 | 0xda => return None,
+                    0x01 | 0xd0..=0xd7 => at += 2,
+                    // The picture itself, without a size before it, or nothing that a browser knows.
+                    0x02..=0xbf | 0xd8..=0xda => return None,
                     _ => at += 2 + usize::try_from(small_first_high(at + 2)?).ok()?.max(2),
                 }
             }
@@ -409,14 +410,17 @@ fn size(bytes: &[u8]) -> Option<(u32, u32)> {
             let mut most = (0, 0);
             for one in 0..count {
                 let at = usize::try_from(large(6 + one * 16 + 12)?).ok()?;
-                let inside = bytes.get(at..)?;
+                // The browser skips one that is not in the file.
+                let Some(inside) = bytes.get(at..).filter(|inside| !inside.is_empty()) else {
+                    continue;
+                };
                 let (width, height) = match kind(inside) {
                     Some("image/png") => size(inside)?,
                     _ => bitmap(bytes, at)?,
                 };
                 most = (width.max(most.0), height.max(most.1));
             }
-            Some(most)
+            (most != (0, 0)).then_some(most)
         }
         _ => None,
     }
@@ -818,7 +822,8 @@ mod tests {
     fn the_own_network_is_not_public() {
         let same = |own: &str, other: &str| same_network(own.parse().unwrap(), other.parse().unwrap());
         assert!(same("2600:1:2:3::5", "2600:1:2:3:aaaa::9") && same("8.8.8.8", "8.8.8.8"));
-        assert!(!same("2600:1:2:3::5", "2600:1:2:4::5") && !same("8.8.8.8", "8.8.8.9"));
+        assert!(same("2600:1:2:3::5", "2600:1:2:4::1"));
+        assert!(!same("2600:1:2:3::5", "2600:1:2:103::5") && !same("8.8.8.8", "8.8.8.9"));
         // The computer that runs the test may have such an address, or not.
         for far in ["2001:4860:4860::8888", "8.8.8.8"] {
             if let Some(own) = source_for(far.parse().unwrap()) {
@@ -884,6 +889,14 @@ mod tests {
                 b"\xff\xd8\xff\xe0\0\x04ab\xff\xff\xc4\0\x02\xff\xc2\0\x0b\x08\x01\0\x02\0\x01".to_vec(),
                 Some((512, 256)),
             ),
+            (
+                // The browser goes on searching at a zero, and at anything else between the parts.
+                "jpeg with a false size in a note",
+                b"\xff\xd8\xff\0\0\x09\xff\xfe\0\x11aa\xff\xc0\0\x0b\x08\0\x01\0\x01\x01\x01\x11\0\0x\xff\xc0\0\x0b\x08\x3e\x80\x3e\x80\x01".to_vec(),
+                Some((huge, huge)),
+            ),
+            ("photo of 61 million", b"\xff\xd8\xff\xc0\0\x0b\x08\x18\xc0\x25\x20\x01".to_vec(), Some((9504, 6336))),
+            ("jpeg with a number that nobody uses", b"\xff\xd8\xff\x02\xff\xc0\0\x0b\x08\0\x01\0\x01\x01".to_vec(), None),
             ("jpeg without a size", b"\xff\xd8\xff\xda\0\x02".to_vec(), None),
             (
                 "webp",
@@ -914,10 +927,19 @@ mod tests {
                 Some((30, 40)),
             ),
             ("icon", icon(&bitmap(16, 32)), Some((16, 32))),
+            (
+                "icon with an entry that is not there",
+                [
+                    &b"\0\0\x01\0\x02\0\x10\x10\0\0\x01\0\x20\0\x0c\0\0\0\x26\0\0\0\x20\x20\0\0\x01\0\x20\0\x0c\0\0\0\x3f\x42\x0f\0"[..],
+                    &bitmap(16, 32),
+                ]
+                .concat(),
+                Some((16, 32)),
+            ),
             ("icon with a png", icon(&png(huge, huge)), Some((huge, huge))),
         ] {
             assert_eq!(size(&bytes), expected, "{name}");
-            let fits = expected.is_some_and(|(width, height)| width * height < 50_000_000);
+            let fits = expected.is_some_and(|(width, height)| width * height < 65_000_000);
             assert_eq!(Picture::from_bytes(bytes.clone()).is_some(), fits, "{name}");
             // One that is cut off is no picture, and stops nothing.
             for end in 0..bytes.len() {

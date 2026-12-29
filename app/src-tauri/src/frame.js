@@ -4,9 +4,12 @@ const box = document.querySelector('heron-box');
 // The whole page, with the space around the message and a scroll bar below it.
 const measure = () => {
   // Text can flow out of a part with a height of its own, and the box would cut it off.
+  const from = scrollY;
   box.style.minHeight = '';
   const more = box.scrollHeight - box.clientHeight;
   if (more > 0) box.style.minHeight = `${box.offsetHeight + more}px`;
+  // The page was shorter for a moment, and the browser may have moved it.
+  if (scrollY !== from) scrollTo(scrollX, from);
   tell({ height: Math.ceil(page.getBoundingClientRect().height) + innerHeight - page.clientHeight });
 };
 new ResizeObserver(measure).observe(page);

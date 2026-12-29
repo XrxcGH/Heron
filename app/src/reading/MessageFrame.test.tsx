@@ -194,17 +194,33 @@ describe('a message in its frame', () => {
     await tall(420);
   });
 
+  it('stays where the person scrolled to inside a very tall message', async () => {
+    const report = `<script>setTimeout(() => { scrollTo(0, 40000); document.querySelector('details').open = true; setTimeout(() => parent.postMessage({ at: scrollY }, '*'), 300); }, 300)</script>`;
+    const heard: { at?: number }[] = [];
+    const listen = (event: MessageEvent) => heard.push(event.data as { at?: number });
+    window.addEventListener('message', listen);
+    await draw(made(`<div style="height:50px"><div style="height:100000px"></div><details><summary>more</summary>text</details></div>${report}`));
+    const at = await vi.waitFor(() => heard.find((one) => one.at !== undefined)?.at ?? Promise.reject(new Error('no place yet')));
+    window.removeEventListener('message', listen);
+    expect(at).toBe(40000);
+  });
+
   it('keeps the shape of tables and pictures', async () => {
-    const picture = (width: number, height: number, more = '') => `<img ${more} width="${width}" height="${height}" src="data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"/>`)}">`;
+    const picture = (width: number, height: number, own = [width, height]) => `<img width="${width}" height="${height}" src="data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${own[0]}" height="${own[1]}"/>`)}">`;
     const sizes = `<script>addEventListener('load', () => parent.postMessage({ sizes: [...document.querySelectorAll('img, td')].map((one) => [Math.round(one.getBoundingClientRect().width), Math.round(one.getBoundingClientRect().height)]) }, '*'))</script>`;
     const heard: { sizes?: number[][] }[] = [];
     const listen = (event: MessageEvent) => heard.push(event.data as { sizes?: number[][] });
     window.addEventListener('message', listen);
-    await draw(made(`${picture(1600, 400)}<table cellpadding="0" cellspacing="0"><tr><td>${picture(600, 60)}</td><td>${'word '.repeat(200)}</td></tr></table>${sizes}`));
+    await draw(made(`${picture(1600, 400)}<table cellpadding="0" cellspacing="0"><tr><td>${picture(600, 60)}</td><td>${'word '.repeat(200)}</td></tr></table>${picture(600, 1, [1, 1])}${picture(1, 30, [1, 1])}${sizes}`));
     const found = await vi.waitFor(() => heard.find((one) => one.sizes)?.sizes ?? Promise.reject(new Error('no sizes yet')));
     window.removeEventListener('message', listen);
     expect(found[0]).toEqual([800, 200]);
     expect(found[2]).toEqual([600, 60]);
+    // A dot that is drawn as a line or a space.
+    expect(found.slice(4)).toEqual([
+      [600, 1],
+      [1, 30],
+    ]);
   });
 
   it('writes addresses as the cleaner does, so that every link is found again', () => {

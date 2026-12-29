@@ -13,7 +13,11 @@ body {
 /* Not in a table, where the picture gives its column the width. */
 :where(img:not(td img, th img)) {
   max-width: 100%;
-  height: auto;
+  object-fit: contain;
+}
+/* One that becomes narrower keeps the shape that the message gives it, also while it is not loaded. */
+:where(img[width][height]:not(td img, th img)) {
+  max-height: calc(100vw * attr(height type(<number>)) / attr(width type(<number>)));
 }
 a {
   color: var(--accent);

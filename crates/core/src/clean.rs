@@ -2,7 +2,10 @@
 //!
 //! The frame that shows it blocks scripts and the network too. Neither one relies on the other.
 
-use crate::message::{joiner, tidy};
+use crate::{
+    growth::too_much,
+    message::{joiner, tidy},
+};
 use ammonia::{Builder, UrlRelative};
 use cssparser::{ParseError, Parser, ToCss, Token as Css};
 use html5ever::{
@@ -15,7 +18,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
     mem,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 use url::{Host, Url};
 
@@ -27,7 +30,6 @@ const TAGS: &[&str] = &[
     "aside",
     "b",
     "bdi",
-    "bdo",
     "big",
     "blockquote",
     "br",
@@ -68,7 +70,6 @@ const TAGS: &[&str] = &[
     "p",
     "pre",
     "q",
-    "rp",
     "rt",
     "ruby",
     "s",
@@ -134,8 +135,8 @@ const ATTRIBUTES: &[&str] = &[
 ];
 /// These do not separate the text before them from the text after them.
 const INLINE: &[&str] = &[
-    "a", "abbr", "b", "bdi", "bdo", "big", "cite", "code", "del", "dfn", "em", "font", "i", "img", "ins", "kbd",
-    "mark", "q", "s", "samp", "small", "span", "strike", "strong", "sub", "sup", "time", "tt", "u", "var", "wbr",
+    "a", "abbr", "b", "bdi", "big", "cite", "code", "del", "dfn", "em", "font", "i", "img", "ins", "kbd", "mark", "q",
+    "s", "samp", "small", "span", "strike", "strong", "sub", "sup", "time", "tt", "u", "var", "wbr",
 ];
 const EMPTY: &[&str] = &["br", "col", "hr", "img", "wbr"];
 /// Ends that people read as a site, also without `https://` or `www.` before the name. The ends of countries count too.
@@ -143,20 +144,32 @@ const SITES: &[&str] = &[
     "app",
     "bank",
     "biz",
+    "blog",
     "cloud",
+    "club",
     "com",
     "dev",
     "edu",
+    "email",
+    "google",
     "gov",
     "info",
     "insurance",
     "int",
+    "jobs",
+    "life",
+    "link",
+    "live",
     "mil",
     "mobi",
     "net",
     "online",
     "org",
+    "page",
+    "shop",
     "site",
+    "store",
+    "support",
     "tech",
     "travel",
     "website",
@@ -169,7 +182,19 @@ const COUNTRIES: &str = "ac ad ae af ag ai al am ao aq ar as at au aw ax az ba b
     lr ls lt lu lv ly ma mc me mg mh mk mn mo mp mq mr ms mt mu mv mw mx my mz na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk \
     pl pm pn pr pt pw qa re ro ru rw sa sb sc sd se sg si sk sl sm sn sr ss st su sv sx sy sz tc td tg th tj tk tl tm tn to tr tt tv tw \
     tz ua ug uk us uy uz va vc ve vg vi vn vu wf ws ye yt za zm zw";
-/// How many ways to join the pieces of a link are tried.
+/// These look like a site, and people write them about programs.
+const NO_SITES: &[&str] = &[
+    "ado.net",
+    "asp.net",
+    "configure.ac",
+    "makefile.am",
+    "makefile.in",
+    "socket.io",
+    "vb.net",
+];
+/// The name of a site is never longer.
+const LONGEST_NAME: usize = 255;
+/// How many ways to join the pieces of all links are tried.
 const MOST_JOINS: usize = 20_000;
 /// How many pieces one name can be made of, or hide.
 const MOST_PIECES: usize = 10;
@@ -179,9 +204,8 @@ const DOTS: &str = "\u{387}\u{660}\u{6f0}\u{701}\u{702}\u{2024}\u{2027}\u{2e33}\
 const MOST_ATTRIBUTES: usize = 500;
 /// Deeper brackets than this are an attack.
 const DEEPEST: usize = 32;
-/// Browsers show about 500 levels.
-const DEEPEST_TAGS: usize = 500;
-const MOST_REPEATED: usize = 500_000;
+/// Nothing but a border stands between two of these.
+const CELLS: &[&str] = &["td", "th"];
 /// A longer address in plain text does not become a link.
 const LONGEST_ADDRESS: usize = 2000;
 /// How many bytes the library may read again while it writes the text. This takes about a second.
@@ -348,7 +372,7 @@ fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>) -> Cleaned {
     // The style element that is open: when it applies, and its text so far.
     let mut style: Option<(String, String)> = None;
     let tokens = read(html, true);
-    let plain = tangled(&tokens).then(|| text_of(&tokens));
+    let plain = tangled(html, &tokens).then(|| text_of(&tokens));
     let html = plain.as_deref().unwrap_or(html);
     for token in &tokens {
         if let Token::TagToken(tag) = token {
@@ -387,7 +411,8 @@ fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>) -> Cleaned {
     let css = closed(&css);
     let safe = Builder::empty()
         .tags(TAGS.iter().copied().collect())
-        .clean_content_tags(WITH_CONTENT.iter().copied().collect())
+        // Browsers show nothing of `rp` either.
+        .clean_content_tags(WITH_CONTENT.iter().copied().chain(["rp"]).collect())
         .generic_attributes(ATTRIBUTES.iter().copied().collect())
         .tag_attributes(HashMap::from([("a", ["href"].into()), ("img", ["src"].into())]))
         .url_schemes(["http", "https", "mailto", "cid"].into())
@@ -420,13 +445,18 @@ pub(crate) fn shows_nothing(html: &str) -> bool {
     let mut hidden = false;
     !read(&fewer_attributes(html), true).iter().any(|token| match token {
         Token::TagToken(tag) if WITH_CONTENT.contains(&&*tag.name) => {
-            hidden = tag.kind == TagKind::StartTag && !tag.self_closing;
+            hidden = hides(tag) && !tag.self_closing;
             false
         }
         Token::TagToken(tag) => ["img", "input", "hr"].contains(&&*tag.name) || attribute(tag, "background").is_some(),
         Token::CharacterTokens(text) => !hidden && !tidy(Some(text), 1).is_empty(),
         _ => false,
     })
+}
+
+/// Whether the text after this tag of `WITH_CONTENT` belongs to it. An `embed` has no end.
+fn hides(tag: &Tag) -> bool {
+    tag.kind == TagKind::StartTag && &*tag.name != "embed"
 }
 
 /// The HTML, with what follows in a tag that has too many attributes left out. Every place that could be the start of a tag is looked
@@ -448,7 +478,9 @@ fn fewer_attributes(html: &str) -> Cow<'_, str> {
         }
         if let Some(cut) = tag.cut {
             kept.push_str(&html[from..cut]);
-            (from, at) = (tag.end, tag.end);
+            // The end of a comment stays, in case this is in one.
+            from = tag.end - if html[cut..tag.end].ends_with("--") { 2 } else { 0 };
+            at = tag.end;
         }
     }
     if from == 0 {
@@ -594,19 +626,8 @@ fn read(html: &str, raw: bool) -> Vec<Token> {
     tokenizer.sink.0.into_inner()
 }
 
-/// Whether the message would take minutes to clean. The time grows with the square of how deep its tags are, and of how long a text
-/// with many special characters is.
-fn tangled(tokens: &[Token]) -> bool {
-    // Each of these that is still open is made again inside every new paragraph.
-    const REPEATED: &[&str] = &[
-        "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
-    ];
-    let mut open: HashMap<&str, usize> = HashMap::new();
-    // The tags that are open, as the browser would have them.
-    let mut stack: Vec<&str> = vec![];
-    let (mut repeated, mut work) = (0, 0);
-    // The length and the special characters of the text so far, up to the next tag.
-    let (mut text, mut reread) = ((0, 0), 0);
+/// Whether the message would take minutes to clean. The time grows with the square of how long a text with many special characters is.
+fn tangled(html: &str, tokens: &[Token]) -> bool {
     let measure = |text: &str| {
         (
             text.len(),
@@ -615,86 +636,24 @@ fn tangled(tokens: &[Token]) -> bool {
                 .count(),
         )
     };
+    // The length and the special characters of the text so far, up to the next tag.
+    let (mut text, mut reread) = ((0, 0), 0);
     for token in tokens {
-        let tag = match token {
-            Token::TagToken(tag) => tag,
+        match token {
+            Token::TagToken(tag) => {
+                reread += text.0 * text.1;
+                text = (0, 0);
+                let values = tag.attrs.iter().map(|attribute| measure(&attribute.value));
+                reread += values.map(|(long, special)| long * special).sum::<usize>();
+            }
             Token::CharacterTokens(more) => {
                 let more = measure(more);
                 text = (text.0 + more.0, text.1 + more.1);
-                continue;
             }
-            _ => continue,
-        };
-        reread += text.0 * text.1;
-        text = (0, 0);
-        reread += tag
-            .attrs
-            .iter()
-            .map(|attribute| measure(&attribute.value))
-            .map(|(long, special)| long * special)
-            .sum::<usize>();
-        let name = &*tag.name;
-        // In a drawing or a formula, none of them closes another, and other tags can close themselves.
-        let foreign = ["svg", "math"]
-            .iter()
-            .any(|name| open.get(name).is_some_and(|count| *count > 0));
-        if EMPTY.contains(&name) {
-            work += repeated;
-            continue;
-        }
-        if tag.self_closing && !TAGS.contains(&name) && (foreign || ["svg", "math"].contains(&name)) {
-            continue;
-        }
-        let count = open.entry(name).or_default();
-        let again = usize::from(REPEATED.contains(&name));
-        if tag.kind == TagKind::StartTag {
-            if !foreign {
-                close_before(&mut stack, name);
-            }
-            stack.push(name);
-            (*count, repeated) = (*count + 1, repeated + again);
-        } else {
-            if *count > 0 {
-                (*count, repeated) = (*count - 1, repeated - again);
-            }
-            if let Some(place) = stack.iter().rposition(|open| *open == name) {
-                let inline = |name: &&str| INLINE.contains(name);
-                if again > 0 {
-                    stack.remove(place);
-                } else if foreign || !inline(&name) || stack[place..].iter().all(inline) {
-                    stack.truncate(place);
-                }
-                // Otherwise the browser ignores the end, because a box inside is still open.
-            }
-        }
-        work += repeated;
-        if stack.len() > DEEPEST_TAGS || work > MOST_REPEATED {
-            return true;
+            _ => {}
         }
     }
-    work > MOST_REPEATED || reread + text.0 * text.1 > MOST_REREAD
-}
-
-/// Closes what a new tag closes without saying so, such as the paragraph before a new one.
-fn close_before(stack: &mut Vec<&str>, name: &str) {
-    let (closes, up_to): (&[&str], &[&str]) = match name {
-        "p" => (&["p"], &["table", "td", "th", "caption"]),
-        "li" => (&["li"], &["ul", "ol", "table"]),
-        "dd" | "dt" => (&["dd", "dt"], &["dl", "table"]),
-        "option" => (&["option"], &["select"]),
-        "td" | "th" => (&["td", "th"], &["table"]),
-        "tr" => (&["td", "th", "tr"], &["table"]),
-        "tbody" | "thead" | "tfoot" => (&["td", "th", "tr", "tbody", "thead", "tfoot"], &["table"]),
-        "html" | "head" | "body" => (&["html", "head", "body"], &[]),
-        _ => return,
-    };
-    let start = stack
-        .iter()
-        .rposition(|open| up_to.contains(open))
-        .map_or(0, |place| place + 1);
-    if let Some(place) = stack[start..].iter().position(|open| closes.contains(open)) {
-        stack.truncate(start + place);
-    }
+    reread + text.0 * text.1 > MOST_REREAD || too_much(html)
 }
 
 /// Only the text, as HTML. The end of a very long one is left out.
@@ -713,7 +672,7 @@ fn text_of(tokens: &[Token]) -> String {
     }
     for token in tokens {
         match token {
-            Token::TagToken(tag) if WITH_CONTENT.contains(&&*tag.name) => hidden = tag.kind == TagKind::StartTag,
+            Token::TagToken(tag) if WITH_CONTENT.contains(&&*tag.name) => hidden = hides(tag),
             Token::TagToken(_) if !html.ends_with(' ') => html.push(' '),
             Token::CharacterTokens(text) if !hidden => {
                 for c in text.chars().take(MOST_TEXT - length) {
@@ -752,11 +711,20 @@ fn finish(safe: &str, styled: bool) -> (String, Vec<Link>) {
     let (mut html, mut links) = (String::with_capacity(safe.len()), vec![]);
     // The link that is open, and its text so far.
     let mut open: Option<(Url, Said)> = None;
+    // Where each link leads, and the word that is being read, which can go from one link to the next.
+    let (mut leads, mut word) = (vec![], Word::default());
+    let mut tried = 0;
     // Inside a table, a link can hold another. Only the outer one is kept, so that all of the text counts for it.
     let mut inner = 0;
     for (place, token) in tokens.iter().enumerate() {
         if quote.is_some_and(|(start, _)| start == place) {
             html.push_str("<details class=\"heron-quoted\"><summary>Quoted text</summary>");
+        }
+        match token {
+            Token::TagToken(tag) if &*tag.name == "img" && attribute(tag, "alt").is_none_or(str::is_empty) => {}
+            Token::TagToken(tag) if !INLINE.contains(&&*tag.name) || &*tag.name == "img" => word.end(&mut leads),
+            Token::CharacterTokens(text) => word.read(text, open.is_some().then_some(links.len()), &mut leads),
+            _ => {}
         }
         if let (Token::TagToken(tag), Some((_, text))) = (token, &mut open) {
             if &*tag.name == "a" && (tag.kind == TagKind::StartTag || inner > 0) {
@@ -778,11 +746,17 @@ fn finish(safe: &str, styled: bool) -> (String, Vec<Link>) {
                     .attrs
                     .iter()
                     .filter(|attribute| link || &*attribute.name.local != "href")
+                    // The number of an item can be written in letters, and letters can name a site.
+                    .filter(|attribute| open.is_none() || !["start", "value"].contains(&&*attribute.name.local))
                 {
                     let _ = write!(html, " {}=\"{}\"", attribute.name.local, escape(&attribute.value));
                 }
                 if &*tag.name == "a" && link {
                     if let Some(url) = attribute(tag, "href").and_then(|address| Url::parse(address).ok()) {
+                        leads.push(Lead {
+                            to: Target::of(&url),
+                            names: None,
+                        });
                         open = Some((url, Said::default()));
                         html.push_str(" target=\"_blank\" rel=\"noopener noreferrer\"");
                     }
@@ -791,7 +765,7 @@ fn finish(safe: &str, styled: bool) -> (String, Vec<Link>) {
             }
             Token::TagToken(tag) => {
                 if &*tag.name == "a" {
-                    close(&mut open, &mut links);
+                    close(&mut open, &mut links, &leads, &mut tried);
                 }
                 let _ = write!(html, "</{}>", tag.name);
             }
@@ -807,8 +781,71 @@ fn finish(safe: &str, styled: bool) -> (String, Vec<Link>) {
             html.push_str("</details>");
         }
     }
-    close(&mut open, &mut links);
+    close(&mut open, &mut links, &leads, &mut tried);
+    word.end(&mut leads);
+    for (link, lead) in links.iter_mut().zip(leads) {
+        link.names = link.names.take().or(lead.names);
+    }
     (html, links)
+}
+
+/// Where a link leads, and the site that the word around it names.
+struct Lead {
+    to: Target,
+    names: Option<String>,
+}
+
+/// A word that is still being read, in parts, each with the number of the link that it is in.
+#[derive(Default)]
+struct Word {
+    parts: Vec<(Option<usize>, String)>,
+    length: usize,
+}
+
+impl Word {
+    fn read(&mut self, text: &str, link: Option<usize>, leads: &mut [Lead]) {
+        for c in text.chars().filter(|c| !joiner(*c)) {
+            if between_words(c) {
+                self.end(leads);
+                continue;
+            }
+            self.length += 1;
+            if self.length > 2 * LONGEST_NAME {
+                continue;
+            }
+            if self.parts.last().is_none_or(|(inside, _)| *inside != link) {
+                self.parts.push((link, String::new()));
+            }
+            if let Some((_, part)) = self.parts.last_mut() {
+                part.push(ordinary_dot(c));
+            }
+        }
+    }
+
+    /// Two links side by side look like one, and so do a link and the text beside it.
+    fn end(&mut self, leads: &mut [Lead]) {
+        // The start of a very long one is enough.
+        let Word { parts, .. } = mem::take(self);
+        if parts.len() < 2 {
+            return;
+        }
+        let whole: String = parts.iter().map(|(_, part)| &**part).collect();
+        for number in parts.iter().filter_map(|(link, _)| *link) {
+            let lead = &mut leads[number];
+            let Some(site) = lead.to.other(&whole) else { continue };
+            // What the word says without this link is not said by the link.
+            let mut rest = parts.split(|(link, _)| *link == Some(number));
+            let without = |parts: &[(Option<usize>, String)]| parts.iter().map(|(_, part)| &**part).collect::<String>();
+            let named = |parts| {
+                lead.to
+                    .other(&without(parts))
+                    .is_some_and(|other| site.ends_with(&other))
+            };
+            if !rest.any(named) {
+                lead.names = Some(site);
+            }
+        }
+    }
 }
 
 /// The text of a link, in the ways in which a person could see it.
@@ -830,6 +867,8 @@ struct Piece {
     text: String,
     /// Whether a style can hide this text, and nothing around it.
     can_hide: bool,
+    /// Whether it starts on a new line or in a new box, unless a style changes that.
+    apart: bool,
 }
 
 impl Said {
@@ -845,10 +884,11 @@ impl Said {
         &mut self.pieces.last_mut().unwrap().text
     }
 
-    fn next_piece(&mut self) {
+    fn next_piece(&mut self, apart: bool) {
         self.pieces.push(Piece {
             text: String::new(),
             can_hide: self.hidden > 0,
+            apart,
         });
     }
 
@@ -865,8 +905,9 @@ impl Said {
                 self.pieces.push(Piece {
                     text: alt.to_string(),
                     can_hide: true,
+                    apart: true,
                 });
-                self.next_piece();
+                self.next_piece(true);
             }
             return;
         }
@@ -887,8 +928,8 @@ impl Said {
         if !inline {
             self.spaced.push(' ');
         }
-        if edge {
-            self.next_piece();
+        if edge || CELLS.contains(&name) {
+            self.next_piece(!inline);
         } else if !inline {
             self.piece().push(' ');
         }
@@ -923,9 +964,9 @@ fn empty_links(tokens: &[Token]) -> HashSet<usize> {
     empty
 }
 
-fn close(open: &mut Option<(Url, Said)>, links: &mut Vec<Link>) {
+fn close(open: &mut Option<(Url, Said)>, links: &mut Vec<Link>, leads: &[Lead], tried: &mut usize) {
     if let Some((address, said)) = open.take() {
-        let names = other_site(&address, &said);
+        let names = other_site(&leads[links.len()].to, &said, tried);
         links.push(Link { address, names });
     }
 }
@@ -939,64 +980,96 @@ fn escape(text: &str) -> String {
             '>' => safe.push_str("&gt;"),
             '"' => safe.push_str("&quot;"),
             '\u{a0}' => safe.push_str("&nbsp;"),
+            // They show text backward, so it could read as something else than it says.
+            '\u{202d}' | '\u{202e}' => {}
             c => safe.push(c),
         }
     }
     safe
 }
 
-/// The site that the text of a link names, if the address leads to another one.
-fn other_site(address: &Url, said: &Said) -> Option<String> {
-    let bare = |host: &str| host.trim_end_matches('.').trim_start_matches("www.").to_lowercase();
-    let goes_to: HashSet<String> = match address.scheme() {
-        "mailto" => {
-            let more = address
-                .query_pairs()
-                .filter(|(name, _)| name.eq_ignore_ascii_case("to"));
-            let people = more.map(|(_, to)| to.into_owned()).chain([percent(address.path())]);
-            people
-                .flat_map(|people| {
-                    let sites = people.split(',').filter_map(|to| Some(bare(to.rsplit_once('@')?.1)));
-                    // No name is longer.
-                    sites.filter(|site| site.len() < 256).collect::<Vec<_>>()
-                })
-                .collect()
-        }
-        _ => [bare(address.host_str()?)].into(),
-    };
-    // `example.com` is the same site as `shop.example.com`, in both directions.
-    let parents: HashSet<&str> = goes_to.iter().flat_map(|site| with_parents(site)).collect();
-    let other = |word: &str| {
+/// The sites that a link leads to.
+struct Target {
+    sites: HashSet<String>,
+    /// With what comes after each dot in them.
+    parents: HashSet<String>,
+}
+
+impl Target {
+    fn of(address: &Url) -> Target {
+        let sites: HashSet<String> = match address.scheme() {
+            "mailto" => {
+                let more = address
+                    .query_pairs()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("to"));
+                let people = more.map(|(_, to)| to.into_owned()).chain([percent(address.path())]);
+                people
+                    .flat_map(|people| {
+                        let sites = people.split(',').filter_map(|to| Some(bare(to.rsplit_once('@')?.1)));
+                        sites.filter(|site| site.len() <= LONGEST_NAME).collect::<Vec<_>>()
+                    })
+                    .collect()
+            }
+            _ => address.host_str().map(bare).into_iter().collect(),
+        };
+        let parents = sites
+            .iter()
+            .flat_map(|site| with_parents(site))
+            .map(String::from)
+            .collect();
+        Target { sites, parents }
+    }
+
+    /// The first site in a word that is another one. `example.com` is the same as `shop.example.com`, in both directions.
+    fn other(&self, word: &str) -> Option<String> {
         sites_in(word).into_iter().find(|named| {
             let site = bare(named);
-            !parents.contains(&*site) && !with_parents(&site).any(|parent| goes_to.contains(parent))
+            !self.parents.contains(&site) && !with_parents(&site).any(|parent| self.sites.contains(parent))
         })
-    };
+    }
+}
+
+fn bare(host: &str) -> String {
+    let host = host.trim_end_matches('.').to_lowercase();
+    let short = host.strip_prefix("www.").filter(|short| short.contains('.'));
+    short.map(String::from).unwrap_or(host)
+}
+
+fn ordinary_dot(c: char) -> char {
+    if DOTS.contains(c) {
+        '.'
+    } else {
+        c
+    }
+}
+
+/// The site that the text of a link names, if the address leads to another one.
+fn other_site(to: &Target, said: &Said, tried: &mut usize) -> Option<String> {
     // Without what nobody sees, and with an ordinary dot for each character that looks like one.
     let plain = |text: &str| {
-        let text: String = text
-            .chars()
-            .filter(|c| !joiner(*c))
-            .map(|c| if DOTS.contains(c) { '.' } else { c })
-            .collect();
+        let text: String = text.chars().filter(|c| !joiner(*c)).map(ordinary_dot).collect();
         tidy(Some(&text), usize::MAX)
     };
     // `tidy` takes away the spaces at the ends, and they separate words.
     let space = |at: Option<char>| if at.is_some_and(char::is_whitespace) { " " } else { "" };
-    let pieces = said.pieces.iter().map(|Piece { text, can_hide }| Piece {
-        text: format!(
-            "{}{}{}",
-            space(text.chars().next()),
-            plain(text),
-            space(text.chars().last())
-        ),
-        can_hide: *can_hide,
-    });
-    let pieces: Vec<Piece> = pieces.filter(|piece| !piece.text.is_empty()).collect();
+    let mut pieces: Vec<Piece> = vec![];
+    let mut was_apart = false;
+    for Piece { text, can_hide, apart } in &said.pieces {
+        was_apart |= apart;
+        let (first, last) = (space(text.chars().next()), space(text.chars().last()));
+        let text = format!("{first}{}{last}", plain(text));
+        if !text.is_empty() {
+            pieces.push(Piece {
+                text,
+                can_hide: *can_hide,
+                apart: mem::take(&mut was_apart),
+            });
+        }
+    }
     plain(&said.spaced)
         .split(between_words)
-        .find_map(other)
-        .or_else(|| join_pieces(&pieces, other))
+        .find_map(|word| to.other(word))
+        .or_else(|| join_pieces(&pieces, to, tried))
 }
 
 fn between_words(c: char) -> bool {
@@ -1004,60 +1077,139 @@ fn between_words(c: char) -> bool {
 }
 
 /// The other site that the pieces name, if a style hides some of them.
-fn join_pieces(pieces: &[Piece], other: impl Fn(&str) -> Option<String>) -> Option<String> {
+fn join_pieces(pieces: &[Piece], to: &Target, tried: &mut usize) -> Option<String> {
     let has_dot = |word: &str| word.trim_matches('.').contains('.');
     // Nobody writes a link like this. What it shows is not known, so the person decides.
     let unknown = || {
-        let all: String = pieces.iter().map(|piece| &*piece.text).collect();
+        let all: String = could_name(pieces).then(|| pieces.iter().map(|piece| &*piece.text).collect())?;
         let word = all.split(between_words).find(|word| has_dot(word))?;
         Some(word.chars().take(100).collect())
     };
-    let mut tried = 0;
-    let mut before_can_hide = true;
+    // Whether a word can start with this piece: the one before it can be hidden, or its last word has ended.
+    let mut can_start = true;
     for (start, piece) in pieces.iter().enumerate() {
         let last = piece.text.rsplit(between_words).next().unwrap_or("");
-        let starts_a_word = before_can_hide || last.len() < piece.text.len();
-        before_can_hide = piece.can_hide;
+        let starts_a_word = can_start || last.len() < piece.text.len();
+        can_start = piece.can_hide || last.is_empty();
         if last.is_empty() || !starts_a_word {
             continue;
         }
-        let mut ways = vec![(start + 1, last.to_string())];
-        while let Some((next, word)) = ways.pop() {
-            tried += 1;
-            if tried > MOST_JOINS {
+        let mut ways = vec![(
+            start + 1,
+            last[last.ceil_char_boundary(last.len().saturating_sub(LONGEST_NAME))..].to_string(),
+            false,
+        )];
+        while let Some((next, word, apart)) = ways.pop() {
+            *tried += 1;
+            if *tried > MOST_JOINS {
                 return unknown();
             }
             // Where the word ends, if this piece does not go on.
             let ended = match pieces.get(next) {
                 None => word,
-                Some(Piece { text, can_hide }) => {
-                    let first = text.split(between_words).next().unwrap_or("");
-                    let whole = first.len() == text.len();
+                Some(piece) => {
+                    let first = piece.text.split(between_words).next().unwrap_or("");
+                    let short = &first[..first.floor_char_boundary(LONGEST_NAME)];
+                    let whole = short.len() == piece.text.len() && word.len() <= LONGEST_NAME;
+                    let apart = apart || piece.apart;
                     if next > start + MOST_PIECES {
                         // The rest of the word can hold anything.
-                        if let Some(unknown) = unknown().filter(|_| whole) {
-                            return Some(unknown);
+                        if whole {
+                            return unknown();
                         }
                         word
                     } else {
-                        if *can_hide {
-                            ways.push((next + 1, word.clone()));
+                        if piece.can_hide {
+                            ways.push((next + 1, word.clone(), apart));
                         }
-                        let word = word + first;
-                        if whole {
-                            ways.push((next + 1, word));
-                            continue;
+                        if apart && new_sentence(&word, first) {
+                            word
+                        } else {
+                            let word = word + short;
+                            if whole {
+                                ways.push((next + 1, word, apart));
+                                continue;
+                            }
+                            word
                         }
-                        word
                     }
                 }
             };
-            if let Some(site) = Some(ended).filter(|word| has_dot(word)).and_then(|word| other(&word)) {
+            if let Some(site) = Some(ended)
+                .filter(|word| has_dot(word))
+                .and_then(|word| to.other(&word))
+            {
                 return Some(site);
             }
         }
     }
     None
+}
+
+/// `Meet Anna.` and `In stores now`, and not `Bank.` and `Com`.
+fn new_sentence(before: &str, next: &str) -> bool {
+    let word = next
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    before.ends_with('.')
+        && next.starts_with(char::is_uppercase)
+        && !["com", "net", "org", "edu", "gov"].contains(&&*word)
+}
+
+/// Whether the pieces of a word can make the end of a site after a dot, if any of them can be hidden.
+fn could_name(pieces: &[Piece]) -> bool {
+    /// More work than this is an attack.
+    const MOST_STEPS: usize = 200_000;
+    // Each start of an end that the pieces so far can say.
+    let mut starts: HashSet<String> = HashSet::new();
+    let mut steps = 0;
+    for piece in pieces {
+        for (number, word) in piece.text.split(between_words).enumerate() {
+            if number > 0 {
+                starts.clear();
+            }
+            if word.is_empty() {
+                continue;
+            }
+            steps += starts.len() + 1;
+            if steps > MOST_STEPS {
+                return true;
+            }
+            let word = word.to_lowercase();
+            let letters = word.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+            let mut next = if piece.can_hide { starts.clone() } else { HashSet::new() };
+            for start in &starts {
+                let end = format!("{start}{letters}");
+                if !letters.is_empty() && is_an_end(&end) {
+                    return true;
+                }
+                if letters.len() == word.len() && ENDS.iter().any(|known| known.starts_with(&end)) {
+                    next.insert(end);
+                }
+            }
+            if let Some((before, end)) = word.rsplit_once('.') {
+                if !before.contains(char::is_alphanumeric) && is_an_end(end) {
+                    return true;
+                }
+                if ENDS.iter().any(|known| known.starts_with(end)) {
+                    next.insert(end.to_string());
+                }
+            }
+            starts = next;
+        }
+    }
+    false
+}
+
+static ENDS: LazyLock<Vec<&str>> = LazyLock::new(|| {
+    let countries = COUNTRIES.split_ascii_whitespace();
+    SITES.iter().copied().chain(countries).collect()
+});
+
+fn is_an_end(end: &str) -> bool {
+    ENDS.contains(&end)
 }
 
 /// `a.b.c`, `b.c`, and `c`.
@@ -1068,24 +1220,35 @@ fn with_parents(site: &str) -> impl Iterator<Item = &str> {
 /// `example.com` in `https://example.com/a`, `example.com`, `Website:example.com`, and `ana@example.com`.
 fn sites_in(word: &str) -> Vec<String> {
     let mut found = vec![];
+    // Browsers read a backslash as a slash.
+    let word = word.replace('\\', "/");
+    let signs = ['/', '?', '#'];
+    let mut scheme = false;
     for piece in word.split(':') {
-        let (whole, rest) = match piece.split_once("//") {
+        let (slashes, rest) = match piece.split_once("//") {
             Some((_, rest)) => (true, rest),
             None => (false, piece),
         };
-        let host = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+        // Browsers accept any number of slashes here, also none.
+        let whole = slashes || scheme;
+        let rest = rest.trim_start_matches(signs);
+        let host = rest.split(signs).next().unwrap_or("");
+        let lower = piece.to_ascii_lowercase();
+        scheme = lower.ends_with("http") || lower.ends_with("https");
         // What stands before the next piece, and whether it is the name in a mail address.
         let mut person = false;
-        for part in host.split_inclusive(|c| !in_a_name(c)) {
+        let parts = host.split_inclusive(|c| !in_a_name(c));
+        let count = parts.clone().count();
+        for (number, part) in parts.enumerate() {
             let name = part.trim_end_matches(|c| !in_a_name(c));
             let before = person;
-            person = part.ends_with('@') && !name.is_empty();
+            person = part.ends_with('@') && !name.is_empty() && number + 1 < count;
             if !person || whole {
                 found.extend(site(name, whole || before));
             }
         }
         // What follows is the path of the address.
-        if piece.trim_start_matches('/').contains(['/', '\\', '?', '#']) {
+        if rest.contains(signs) {
             break;
         }
     }
@@ -1112,12 +1275,12 @@ fn site(name: &str, sure: bool) -> Option<String> {
         let is_name = last.len() > 1 && last.starts_with(|c: char| c.is_ascii_alphabetic());
         return (is_name || last.parse::<u8>().is_ok()).then_some(host);
     }
-    let country = COUNTRIES.split_ascii_whitespace().any(|country| country == last);
     // `soon.It` is the end of a sentence, and `Bank.De` is not.
     let sentence = name.starts_with(char::is_lowercase)
         && written.starts_with(char::is_uppercase)
         && written.ends_with(char::is_lowercase);
-    (SITES.contains(&last) || last.starts_with("xn--") || (country && !sentence)).then_some(host)
+    let known = last.starts_with("xn--") || (is_an_end(last) && !sentence);
+    (known && !NO_SITES.contains(&&*host)).then_some(host)
 }
 
 /// Where the quoted text at the end starts and ends. Text after it, or nothing before it, keeps it open.
@@ -1150,13 +1313,15 @@ fn quoted(tokens: &[Token]) -> Option<(usize, usize)> {
     }
     let start = start?;
     let inside = &tokens[start.0..=start.1];
+    // All of it is the quote.
+    let yahoo = matches!(&inside[0], Token::TagToken(tag) if attribute(tag, "class").is_some_and(|class| class.contains("yahoo_quoted")));
     let words = |token: &Token| match token {
         Token::CharacterTokens(text) => Some(tidy(Some(text), 200)).filter(|text| !text.is_empty()),
         _ => None,
     };
     // Gmail puts answers in the same box as the quotes: between them, and between the line that says who wrote and the quote.
     let (mut deep, mut closed, mut last) = (0, false, None);
-    for token in inside {
+    for token in inside.iter().filter(|_| !yahoo) {
         match token {
             Token::TagToken(tag) if &*tag.name == "blockquote" => match tag.kind {
                 TagKind::StartTag => {
@@ -1173,7 +1338,15 @@ fn quoted(tokens: &[Token]) -> Option<(usize, usize)> {
         }
     }
     // A forwarded message is what the sender wants to show. It starts with who sent it, when, and to whom, each with a name in front.
-    let first: Vec<String> = inside.iter().filter_map(words).take(20).collect();
+    // What comes after another quote starts belongs to an older message.
+    let is_box = |token: &Token| matches!(token, Token::TagToken(tag) if &*tag.name == "blockquote" && tag.kind == TagKind::StartTag);
+    let head = inside[1..].iter().position(is_box);
+    let first: Vec<String> = inside[1..]
+        .iter()
+        .take(head.unwrap_or(usize::MAX))
+        .filter_map(words)
+        .take(20)
+        .collect();
     let named = first
         .iter()
         .filter(|line| line.len() < 40 && line.ends_with([':', '\u{ff1a}']))
@@ -1184,8 +1357,10 @@ fn quoted(tokens: &[Token]) -> Option<(usize, usize)> {
         .find_map(words)
         .unwrap_or_default()
         .to_lowercase();
-    let forwarded = named >= 3
-        || first.first().is_some_and(|line| line.starts_with("-----"))
+    // The line that says who wrote stands just before the quote. Yahoo has no quote after it, and it is more than a name such as "From:".
+    let line = if yahoo { first.first() } else { head.and(first.last()) };
+    let answered = line.is_some_and(|line| line.ends_with([':', '\u{ff1a}']) && (!yahoo || line.contains(' ')));
+    let forwarded = (!answered && (named >= 3 || first.first().is_some_and(|line| line.starts_with("-----"))))
         || [&before, &first.first().cloned().unwrap_or_default().to_lowercase()]
             .iter()
             .any(|line| line.starts_with("begin forwarded message"));
@@ -1214,7 +1389,7 @@ fn clean_css(css: &str, find: &dyn Fn(&str) -> Option<String>) -> String {
 
 /// Nothing in it can end the `style` element or attribute. Nothing is taken out here, because that could join what is around it.
 fn closed(css: &str) -> String {
-    css.replace("</", "<\\/").replace("<!", "<\\!")
+    css.replace("</", "< /").replace("<!", "< !")
 }
 
 /// The only value that a property may have, because any other one would hide the message, squeeze it, or show it for a dark window.
@@ -1224,9 +1399,20 @@ fn only(property: &str) -> Option<&'static str> {
         "contain" | "container" => "none",
         "container-type" => "normal",
         "content-visibility" => "visible",
-        "writing-mode" | "-webkit-writing-mode" => "horizontal-tb",
+        "writing-mode" | "-webkit-writing-mode" | "-epub-writing-mode" => "horizontal-tb",
         _ => return None,
     })
+}
+
+/// The values that a property may have, and the first of them for any other.
+fn some(property: &str) -> Option<&'static [&'static str]> {
+    match property {
+        // So that nothing lies on top of other text, or outside the message.
+        "position" => Some(&["static", "relative"]),
+        // The others show text backward, so it could read as something else than it says.
+        "unicode-bidi" => Some(&["isolate", "normal", "embed", "plaintext"]),
+        _ => None,
+    }
 }
 
 /// Where a piece of CSS is.
@@ -1278,6 +1464,7 @@ fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String
                     "charset",
                     "namespace",
                     "font-face",
+                    "function",
                     "counter-style",
                     "property",
                 ]
@@ -1340,12 +1527,12 @@ fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String
                 }
                 continue;
             }
-            // So that nothing lies on top of other text, or outside the message.
-            Css::Ident(name) if property == "position" => {
-                let fine = ["static", "relative", "important"];
-                match fine.iter().any(|value| name.eq_ignore_ascii_case(value)) {
+            Css::Ident(name) if some(&property).is_some() => {
+                let values = some(&property).unwrap_or_default();
+                let fine = values.iter().chain(&["important"]);
+                match fine.into_iter().any(|value| name.eq_ignore_ascii_case(value)) {
                     true => drop(token.to_css(out)),
-                    false => out.push_str("static"),
+                    false => out.push_str(values[0]),
                 }
                 continue;
             }
@@ -1364,7 +1551,8 @@ fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String
                 continue;
             }
             Css::QuotedString(_) => {
-                out.push_str(&token.to_css_string().replace('<', "\\3c "));
+                // Nothing in a text can be read as the start or the end of something else.
+                out.push_str(&token.to_css_string().replace('<', "\\3c ").replace('*', "\\2a "));
                 continue;
             }
             // The frame is as tall as the message. A message as tall as its frame would grow forever.
@@ -1385,7 +1573,7 @@ fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String
                     out.push_str(&picture(&address.unwrap_or_default()));
                     continue;
                 }
-                if let Some(value) = only(&property).or((property == "position").then_some("static")) {
+                if let Some(value) = only(&property).or(some(&property).map(|values| values[0])) {
                     out.push_str(value);
                     continue;
                 }
@@ -1431,6 +1619,16 @@ fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String
                 property.clear();
                 condition = false;
                 '}'
+            }
+            Css::Delim('<') => {
+                // What comes next could make it the start of a tag.
+                let next = css.try_parse(|css| match css.next_including_whitespace_and_comments() {
+                    Ok(Css::Delim('=')) => Ok("<="),
+                    Ok(Css::WhiteSpace(_)) => Ok("< "),
+                    _ => Err(()),
+                });
+                out.push_str(next.unwrap_or("< "));
+                continue;
             }
             _ => {
                 // Written again, so that an unfinished text or escape at the end cannot swallow what follows.
@@ -1606,6 +1804,196 @@ mod tests {
                 result.css
             );
             assert!(result.html.starts_with("<p>before</p>"), "{html}: {}", result.html);
+        }
+    }
+
+    #[test]
+    fn a_style_reads_the_same_when_it_is_cleaned_again() {
+        for css in [
+            "</**/* \"*/ {} #x{position:fixed;top:0} #x::after{content:'bank.com'} /*\"{}",
+            "<!---* \"*/ {} #x{position:fixed} /*\"{}",
+            "a:<;b:</**/* \"*/;position:fixed;color:red;c:/*\"",
+            "@media (width <= 600px) and (300px<width) { a { color: red } }",
+            "a { b: '/*' } c { position: fixed } d { b: '*/' }",
+        ] {
+            let once = clean_css(css, &|_| None);
+            assert_eq!(clean_css(&once, &|_| None), once, "{css}");
+        }
+        let media = clean_css(
+            "@media (width <= 600px) and (300px < width) { a { color: red } }",
+            &|_| None,
+        );
+        assert_eq!(
+            media,
+            "@media (width <= 600px) and (300px < width) { a { color: red } }"
+        );
+        for html in [
+            "<style></**/* \"*/ {} #x{position:fixed} /*\"{}</style>",
+            "<p style='a:</**/* \"*/;position:fixed;b:/*\"'>x</p>",
+            "<style>p{unicode-bidi:bidi-override;direction:rtl}</style>",
+            "<style>p{unicode-bidi:var(--x)}</style>",
+            "<style>p{-epub-writing-mode:vertical-rl}</style>",
+            "<style>@function --f(){result:'bank.com'} a::after{content:--f()}</style>",
+        ] {
+            let result = cleaned(html);
+            let all = result.css + &result.html;
+            for bad in ["*/;position", "override", "var(", "vertical", "bank.com"] {
+                assert!(!all.contains(bad), "{html}: {all}");
+            }
+            // A text may hold the start of a comment only in another form.
+            assert!(!all.replace(GAP, "").contains("/*"), "{html}: {all}");
+        }
+    }
+
+    #[test]
+    fn a_tag_without_an_end_hides_nothing() {
+        assert!(!shows_nothing("<p><embed src=a></p><p>Hello</p>"));
+        let deep = "<div>".repeat(600);
+        assert!(cleaned(&format!("{deep}<embed src=a><p>Hello")).html.contains("Hello"));
+        let words: String = (0..600).map(|n| format!(" w{n}")).collect();
+        let result = cleaned(&format!("<h1>Hi</h1><!-- note: x <b{words} --><p>Text</p>"));
+        assert_eq!(result.html, "<h1>Hi</h1><p>Text</p>");
+        // Browsers do not show this at all.
+        assert_eq!(
+            cleaned("<ruby>a<rp>(</rp><rt>b</rt></ruby>").html,
+            "<ruby>a<rt>b</rt></ruby>"
+        );
+    }
+
+    #[test]
+    fn cleaning_never_takes_long() {
+        let many = |start: &str, repeat: &str, count: usize, end: &str| format!("{start}{}{end}", repeat.repeat(count));
+        let link = "<a href=https://bad.example/>";
+        let letters = "a".repeat(1_000_000);
+        for (name, html) in [
+            ("items across boxes", many("", "<li><center>", 20_000, "")),
+            ("terms across boxes", many("", "<dd><center>x", 20_000, "")),
+            ("two kinds of items", many("", "<li><dt><span>", 20_000, "")),
+            ("a list in each paragraph", many("", "<p><ul>", 20_000, "")),
+            ("choices with boxes", many("", "<option><ul>", 20_000, "")),
+            ("cells outside a table", many("", "<li><td><dir>", 20_000, "")),
+            ("ends that do not reach", many("", "<div><table><td></div>", 20_000, "")),
+            ("columns in a drawing", many("<svg>", "<col></a>", 20_000, "")),
+            ("paragraphs across a marquee", many("", "<p><marquee>", 20_000, "")),
+            (
+                "a long name again and again",
+                many(&format!("<p><b title='{}'>x", "A".repeat(100_000)), "<p>x", 2000, ""),
+            ),
+            (
+                "a long word",
+                many(&format!("<style>a{{}}</style>{link}{letters}"), "<b>b</b>", 40, "</a>"),
+            ),
+            (
+                "many pieces",
+                many(&format!("<style>a{{}}</style>{link}"), "<b>x</b>", 40_000, "</a>"),
+            ),
+            (
+                "many pieces with dots",
+                many(&format!("<style>a{{}}</style>{link}"), "<b>x.c</b>", 40_000, "</a>"),
+            ),
+            (
+                "many links",
+                many(
+                    "<style>a{}</style>",
+                    &format!("{link}{}<b>zz</b></a> ", "<b>b.</b>".repeat(9)),
+                    2_000,
+                    "",
+                ),
+            ),
+            ("links without a space", many("", &format!("{link}b.</a>"), 20_000, "")),
+        ] {
+            let start = std::time::Instant::now();
+            let result = cleaned(&html);
+            // Slow, because this is not the finished app. It takes a tenth of this there.
+            assert!(start.elapsed().as_secs() < 25, "{name}: {:?}", start.elapsed());
+            assert!(result.html.len() < 60_000_000, "{name}: {}", result.html.len());
+        }
+        // A cell ends what is open in it.
+        let rows = "<tr><td><font face=arial>Name</td><td><font face=arial>12</td></tr>".repeat(2000);
+        assert!(cleaned(&format!("<h1>Report</h1><table>{rows}</table>"))
+            .html
+            .starts_with("<h1>"));
+    }
+
+    #[test]
+    fn links_that_touch_are_read_as_one() {
+        let names = |html: &str| {
+            cleaned(html)
+                .links
+                .into_iter()
+                .map(|link| link.names)
+                .collect::<Vec<_>>()
+        };
+        let bank = || Some("bank.com".to_string());
+        let link = |text: &str| format!("<a href=https://bad.example/>{text}</a>");
+        assert_eq!(names(&(link("bank") + &link(".com/login"))), [bank(), bank()]);
+        assert_eq!(
+            names(&format!("https://www.bank{}", link(".com/login"))),
+            [Some("www.bank.com".into())]
+        );
+        assert_eq!(names(&format!("{}.com now", link("bank"))), [bank()]);
+        // What stands beside the link says it alone, or a space or a line is between them.
+        for html in [
+            format!("bank.com:{}", link("details")),
+            format!("bank.com/{}", link("details")),
+            format!("{} .com", link("bank")),
+            format!("<p>{}</p><p>.com</p>", link("bank")),
+            format!("See {}.", link("the page")),
+            "<a href=https://bank.com/a>bank</a>.com".into(),
+        ] {
+            assert_eq!(names(&html), [None], "{html}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_written_another_way_is_noticed() {
+        let names = |text: &str| {
+            let html = format!("<a href=https://bad.example/>{text}</a>");
+            cleaned(&html).links[0].names.clone()
+        };
+        for text in [
+            r"https:\\bank.com",
+            "https:/bank.com/login",
+            "https:////bank.com",
+            "bank.com@",
+            "<table><tr><td>bank</td><td>.com</td></tr></table>",
+        ] {
+            assert_eq!(names(text).as_deref(), Some("bank.com"), "{text}");
+        }
+        assert_eq!(names("paypal.shop").as_deref(), Some("paypal.shop"));
+        // Text that would be drawn from right to left, and numbers that a list adds, are not kept.
+        for text in ["<bdo dir=rtl>moc.knab</bdo>", "\u{202e}moc.knab\u{202c}"] {
+            let html = cleaned(&format!("<a href=https://bad.example/>{text}</a>")).html;
+            assert!(!html.contains("bdo") && !html.contains('\u{202e}'), "{html}");
+        }
+        let html = cleaned("<a href=https://bad.example/><ol start=24><li value=7>x</li></ol></a>").html;
+        assert!(!html.contains("24") && !html.contains('7'), "{html}");
+        // An address that is only `www.` and an ending has no other name.
+        assert_eq!(cleaned("<a href=https://www.com/>www.com</a>").links[0].names, None);
+    }
+
+    #[test]
+    fn ordinary_cards_do_not_ask() {
+        let table = |cells: &str| {
+            cells
+                .split(' ')
+                .map(|cell| format!("<td>{cell}</td>"))
+                .collect::<String>()
+        };
+        for text in [
+            "<h3>Meet Anna.</h3><p>In this issue we talk</p>",
+            "<h3>Black Friday.</h3><p>It is here</p>",
+            "Hello Sam.<br>My name is Jo",
+            "<p>SALE ENDS SOON.</p><p>IN STORES</p>",
+            "<div>Your order from J.Crew.</div><div>Is on its way</div>",
+            "<img src=cid:x alt='Meet Sam.'>In stores now",
+            &table("Size M Color Blue Qty 2 Price $19.99 Total $39.98 Status Shipped ETA Friday"),
+            &table("BOARDING 10:20 GATE B12 SEAT 14A FROM LHR TO JFK FLIGHT BA117 CLASS Economy FARE $450.00"),
+            "ASP.NET Core 9",
+            "Bump socket.io from 4.7.1 to 4.7.2",
+        ] {
+            let html = format!("<style>.b{{color:red}}</style><a href=https://click.shop.example/x>{text}</a>");
+            assert_eq!(cleaned(&html).links[0].names, None, "{html}");
         }
     }
 
@@ -2253,6 +2641,15 @@ mod tests {
         assert!(!cleaned(new).html.contains("heron-quoted"));
         let reply = "Hi<div class=gmail_quote><div>On Monday, Ana &lt;<a href=mailto:ana@example.com>ana@example.com</a>&gt; wrote:<br></div><blockquote>Old</blockquote></div>";
         assert!(cleaned(reply).html.contains("heron-quoted"));
+        // Below the line that starts a reply, the old message may look like a forwarded one.
+        let outlook = "<div><b>From:</b> Ana</div><div><b>Sent:</b> May 1</div><div><b>To:</b> Ben</div><div><b>Subject:</b> Plan</div><div>Old</div>";
+        for reply in [
+            format!("Hi<div class=gmail_quote><div>On Monday, Ana wrote:</div><blockquote>{outlook}</blockquote></div>"),
+            format!("Hi<div class=protonmail_quote>On Monday, Ana wrote:<br><blockquote type=cite>{outlook}</blockquote></div>"),
+            format!("Hi<div class=yahoo_quoted><div>On Monday, Ana wrote:</div><div>{outlook}</div></div>"),
+        ] {
+            assert!(cleaned(&reply).html.contains("heron-quoted"), "{reply}");
+        }
     }
 
     #[test]
