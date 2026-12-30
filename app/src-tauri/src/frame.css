@@ -15,12 +15,20 @@ body {
   max-width: 100%;
   object-fit: contain;
 }
-/* One that becomes narrower keeps the shape that the message gives it, also while it is not loaded. Only where both sizes are numbers,
-   and no style gives the height. One that is very narrow is there to make space, and does not grow in height with its width. */
-:where(img[width][height]:not(td img, th img, [width*='%'], [height*='%'], [width*='p' i], [height*='p' i], [width*='*'], [height*='*'], [width=''], [height=''], [width='0'], [height='0'], [style^='height' i], [style*=';height' i], [style*=' height' i])) {
-  height: auto;
-  max-height: calc(1px * attr(height type(<number>)) + 1e6px * max(0, attr(width type(<number>)) - 10));
-  aspect-ratio: attr(width type(<number>)) / attr(height type(<number>));
+/* One that becomes narrower keeps the shape that the message gives it, also while it is not loaded. Only where both sizes are numbers. */
+:where(img[width][height]:not(td img, th img, [width*='%'], [height*='%'], [width*='p' i], [height*='p' i], [width*='*'], [height*='*'], [width=''], [height=''], [width='0'], [height='0'])) {
+  /* No style gives the height. One that is narrow is there to make space, and does not grow in height with its width. */
+  &:not(:where([style^='height' i], [style*=';height' i], [style*=' height' i])) {
+    height: auto;
+    max-height: calc(1px * attr(height type(<number>)) + 1e6px * max(0, attr(width type(<number>)) - 20));
+    aspect-ratio: attr(width type(<number>)) / attr(height type(<number>));
+  }
+  /* A style gives the height too, as in Outlook. That height counts until the window is narrower than the picture. Then its own shape is the
+     limit, or the shape that the attributes give while it is not loaded. A low one is a line or a space, whose style may give it another
+     height, and one with object-fit is cut on purpose. Known limit: object-fit in a style sheet is not seen here. */
+  &:where([style^='height' i], [style*=';height' i], [style*=' height' i]):not(:where([style*='object-fit' i])) {
+    max-height: calc-size(max-content, size + 1e6 * max(0px, 100vw - 1px * attr(width type(<number>))) + 1e6px * max(0, 10 - attr(height type(<number>))));
+  }
 }
 a {
   color: var(--accent);
