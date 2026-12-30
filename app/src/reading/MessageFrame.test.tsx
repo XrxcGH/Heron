@@ -205,11 +205,15 @@ describe('a message in its frame', () => {
     expect(at).toBe(40000);
   });
 
+  /** Says how large these are when the message has loaded. On a slow computer the frame can get its width after that. */
+  const saySizes = (what: string) =>
+    `<script>for (const event of ['load', 'resize']) addEventListener(event, () => { if (innerWidth && document.readyState === 'complete') parent.postMessage({ sizes: [...document.querySelectorAll('${what}')].map((one) => [Math.round(one.getBoundingClientRect().width), Math.round(one.getBoundingClientRect().height)]) }, '*') })</script>`;
+
   it('keeps the shape of tables and pictures', async () => {
     const picture = (width: number, height: number, own = [width, height]) => `<img width="${width}" height="${height}" src="data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${own[0]}" height="${own[1]}"/>`)}">`;
     const styled = (style: string, ...size: Parameters<typeof picture>) => picture(...size).replace('<img', `<img style="display:block;${style}"`);
     const more = [styled('width:100%', 1, 20, [1, 1]), styled('width:600px', 1, 10, [1, 1]), styled('min-width:300px', 1, 20, [1, 1]), styled('', 600, 0, [1, 1]), styled('', 0, 20, [1, 1]), styled('line-height:0', 1600, 800, [1600, 800]), styled('width:100%', 400, 200, [400, 200])].join('');
-    const sizes = `<script>addEventListener('load', () => parent.postMessage({ sizes: [...document.querySelectorAll('img, td')].map((one) => [Math.round(one.getBoundingClientRect().width), Math.round(one.getBoundingClientRect().height)]) }, '*'))</script>`;
+    const sizes = saySizes('img, td');
     const heard: { sizes?: number[][] }[] = [];
     const listen = (event: MessageEvent) => heard.push(event.data as { sizes?: number[][] });
     window.addEventListener('message', listen);
@@ -268,7 +272,7 @@ describe('a message in its frame', () => {
     const heard: { sizes?: number[][] }[] = [];
     const listen = (event: MessageEvent) => heard.push(event.data as { sizes?: number[][] });
     window.addEventListener('message', listen);
-    await draw(made(`<style>@media (max-width: 600px) { .fluid { width: 100% !important; height: auto !important } }</style>${cases.map(([html]) => html).join('')}<script>addEventListener('load', () => parent.postMessage({ sizes: [...document.images].map((one) => [Math.round(one.getBoundingClientRect().width), Math.round(one.getBoundingClientRect().height)]) }, '*'))</script>`));
+    await draw(made(`<style>@media (max-width: 600px) { .fluid { width: 100% !important; height: auto !important } }</style>${cases.map(([html]) => html).join('')}${saySizes('img')}`));
     const found = await vi.waitFor(() => heard.find((one) => one.sizes)?.sizes ?? Promise.reject(new Error('no sizes yet')));
     window.removeEventListener('message', listen);
     expect(found).toEqual(cases.map(([, size]) => size));
