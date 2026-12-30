@@ -59,6 +59,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: npx tauri build --ci -- --locked
+        env:
+          # Only the installer that a release can use looks for updates.
+          HERON_UPDATES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'on' || '' }}
       # The app runs as an administrator here, so WebView2 takes the port for the test only from a policy of the computer.
       - name: Open a port for the app test
         shell: pwsh
