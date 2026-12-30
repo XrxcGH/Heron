@@ -190,7 +190,7 @@ input:is([type='checkbox'], [type='color']) {
   .own-color.chosen input[type='color']:focus-visible {
     outline: 6px double CanvasText;
   }
-  /* These show a color that someone chose, or is choosing. */
+  /* ui-ok: contrast themes: these show a color that someone chose, or is choosing */
   .edge,
   .tile,
   .swatch,

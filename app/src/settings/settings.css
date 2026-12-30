@@ -197,6 +197,7 @@
 }
 .seg {
   display: inline-flex;
+  flex-wrap: wrap;
   padding: var(--space-half);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);

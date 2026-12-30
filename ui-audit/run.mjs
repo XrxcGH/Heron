@@ -47,7 +47,8 @@ async function openPage(combo, note) {
   });
   // Only once: a later reload keeps what the page itself saved.
   await context.addInitScript(([settings, key]) => {
-    if (sessionStorage.getItem('ui-audit')) return;
+    // Not in a message, which has no storage.
+    if (window !== top || location.protocol === 'data:' || sessionStorage.getItem('ui-audit')) return;
     sessionStorage.setItem('ui-audit', '1');
     localStorage.setItem(key, JSON.stringify(settings));
   }, [combo.settings, SETTINGS_KEY]);
@@ -91,7 +92,7 @@ async function audit(combo) {
         await page.evaluate(() => document.getElementById('ui-audit-marks')?.remove());
         for (const f of findings.slice(-mine.length)) f.shot = file;
       }
-      if (name === 'hard text') return;
+      if (name === 'hard text' || name === 'longer words') return;
       for (const item of await visibleWords(page)) words.set(`${item.kind}|${item.text}`, { ...item, state: name });
       if (['start', 'message open', 'settings', 'search: found'].includes(name) || name.startsWith('dialog')) {
         await page.evaluate(axe.source);

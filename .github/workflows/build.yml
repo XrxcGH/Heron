@@ -59,6 +59,17 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: npx tauri build --ci -- --locked
+      # The app runs as an administrator here, so WebView2 takes the port for the test only from a policy of the computer.
+      - name: Open a port for the app test
+        shell: pwsh
+        run: |
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item -Path $policy -Force | Out-Null
+          New-ItemProperty -Path $policy -Name heron.exe -Value '--remote-debugging-port=9333' | Out-Null
+      # Shows the finished app a message that tries to break out.
+      - run: npm run test:app -- target/release/heron.exe
+        env:
+          HERON_DEBUG_PORT: 9333
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-installer

@@ -4,6 +4,7 @@ export const SETTINGS_KEY = 'heron.settings';
 // The numbers the checks use. The UI checklist explains each one.
 export const LIMITS = {
   smallestText: 11, // px, before the user's text size setting
+  wholeBelow: 20, // px: smaller text looks blurry at sizes such as 13.5
   target: 24, // px, WCAG 2.2, 2.5.8
   contrastText: 4.5, // WCAG 2.2, 1.4.3
   contrastLarge: 3, // large text, and the edges of controls (1.4.11)

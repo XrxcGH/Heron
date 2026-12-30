@@ -21,8 +21,10 @@ import { accountMarks } from './mail/marks';
 import { conversationsIn, sampleMail, tabOf } from './mail/sample';
 import { FOLDERS, TABS, type Conversation, type FolderRef, type Tab } from './mail/types';
 import { folderKey, folderTitle, Navigation } from './nav/Navigation';
+import type { LinkQuestion } from './reading/frames';
+import { LinkDialog } from './reading/LinkDialog';
 import { ReadingPane } from './reading/ReadingPane';
-import { closeWindow, setWindowMode } from './native';
+import { closeWindow, frames, setWindowMode } from './native';
 import { ROWS, type RowId } from './settings/rows';
 import { DENSITIES, keepSame, loadSettings, MODES, saveSettings, watchSettings, type Settings } from './settings/settings';
 import { SettingsPage } from './settings/SettingsPage';
@@ -105,6 +107,8 @@ export function App() {
   const [readIds, setReadIds] = useState<ReadonlySet<string>>(new Set());
   const [page, setPage] = useState<'mail' | 'settings'>('mail');
   const [help, setHelp] = useState<HelpTopic | null>(null);
+  const [question, setQuestion] = useState<LinkQuestion | null>(null);
+  useEffect(() => frames?.onQuestion(setQuestion), []);
   const [size, pageRef] = useSize();
   /** The setting that Settings opens at. */
   const [row, setRow] = useState<{ row: RowId } | null>(null);
@@ -218,7 +222,7 @@ export function App() {
     if (event.ctrlKey && event.key.toLowerCase() === 'f') {
       event.preventDefault();
       document.getElementById('search')?.focus();
-    } else if (event.key === 'Escape' && !event.defaultPrevented && reading && page === 'mail' && help === null) backToList();
+    } else if (event.key === 'Escape' && !event.defaultPrevented && reading && page === 'mail' && help === null && question === null) backToList();
   }
 
   // Keys work even when nothing in the page has focus.
@@ -443,7 +447,7 @@ export function App() {
       'reading',
       single ? 'Message' : 'Reading',
       selected ? (
-        <ReadingPane key={selected.id} account={marks[selected.accountId]!} conversation={selected} unreadIds={opened?.id === selected.id ? opened.unreadIds : []} />
+        <ReadingPane key={selected.id} account={marks[selected.accountId]!} conversation={selected} unreadIds={opened?.id === selected.id ? opened.unreadIds : []} frames={frames} askPictures={settings.pictures === 'ask' || selected.folder === 'spam'} />
       ) : (
         <div className="pane-empty">
           <p>Choose a message to read it here.</p>
@@ -556,6 +560,7 @@ export function App() {
         <span>Sample mail. Heron is not connected to any account.</span>
         <span>{conversations.length.toLocaleString('en-US')} conversations</span>
       </footer>
+      {question && frames && <LinkDialog question={question} onOpen={frames.open} onClose={() => setQuestion(null)} />}
       {help && <HelpDialog topic={help} onClose={() => setHelp(null)} />}
     </div>
   );

@@ -42,8 +42,14 @@ export function Menu({ label, children, className = 'btn ghost', items, align = 
     const close = (event: PointerEvent) => {
       if (!root.current?.contains(event.target as Node)) setOpen(false);
     };
+    // A click on a message is not heard here, but it takes the focus.
+    const leave = () => setOpen(false);
     document.addEventListener('pointerdown', close);
-    return () => document.removeEventListener('pointerdown', close);
+    window.addEventListener('blur', leave);
+    return () => {
+      document.removeEventListener('pointerdown', close);
+      window.removeEventListener('blur', leave);
+    };
   }, [open]);
 
   function entries(): HTMLElement[] {

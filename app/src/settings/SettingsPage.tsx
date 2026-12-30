@@ -11,6 +11,7 @@ import {
   FONTS,
   HIDEABLE_TABS,
   MODES,
+  PICTURES,
   SAMPLE_SIZES,
   TEXT_SIZES,
   type AccountLook,
@@ -191,6 +192,18 @@ export function SettingsPage({ settings, accounts, marks, tabNames, onChange, on
                 { id: 'accountName' as const, name: 'Account name', on: settings.list.accountName },
               ]}
               onChange={(id, on) => onChange({ list: { ...settings.list, [id]: on } })}
+            />
+          ),
+        },
+        {
+          id: 'pictures',
+          control: (
+            <Choice
+              label="Pictures in messages"
+              options={PICTURES}
+              value={settings.pictures}
+              name={(option) => (option === 'show' ? 'Show' : 'Ask each time')}
+              onChange={(pictures) => onChange({ pictures })}
             />
           ),
         },

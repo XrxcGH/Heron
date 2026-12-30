@@ -1,0 +1,110 @@
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { readReport, shortAddress, type Frames, type Look, type Shown } from './frames';
+
+type Props = {
+  frames: Frames;
+  /** The whole message as it was sent. */
+  raw: string;
+  /** What a screen reader calls the frame. */
+  title: string;
+  /** Whether pictures from the internet wait for a click. */
+  askPictures: boolean;
+  /** After the message got taller or shorter. */
+  onSize?(): void;
+};
+
+/** The look of the app now, as text, so that equal looks are equal. */
+function readLook(): string {
+  const root = document.documentElement;
+  const value = (name: string) => getComputedStyle(root).getPropertyValue(name).trim();
+  const look: Look = { dark: root.getAttribute('data-theme') === 'dark', accent: value('--accent'), scale: Number(value('--text-scale')) || 1 };
+  return JSON.stringify(look);
+}
+
+function watchLook(changed: () => void): () => void {
+  const observer = new MutationObserver(changed);
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'style'] });
+  return () => observer.disconnect();
+}
+
+/** Shows a message exactly as tall as it is. Nothing in it can reach the app or the internet. */
+export function MessageFrame({ frames, raw, title, askPictures, onSize }: Props) {
+  const look = useSyncExternalStore(watchLook, readLook);
+  const [allowed, setAllowed] = useState(false);
+  const [shown, setShown] = useState<(Shown & { look: string }) | 'failed' | null>(null);
+  const [height, setHeight] = useState(0);
+  const [link, setLink] = useState<string | null>(null);
+  const frame = useRef<HTMLIFrameElement>(null);
+  const pictures = allowed || !askPictures;
+  // A message with its own colors stays as it is when the app changes, with its open quotes and its focus.
+  const used = shown && shown !== 'failed' && !shown.plain ? shown.look : look;
+
+  useEffect(() => {
+    let current = true;
+    let id: number | null = null;
+    frames.show(raw, JSON.parse(used) as Look, pictures).then(
+      (next) => {
+        if (!current) return frames.hide(next.id);
+        id = next.id;
+        setLink(null);
+        setShown({ ...next, look: used });
+      },
+      () => current && setShown('failed'),
+    );
+    return () => {
+      current = false;
+      if (id !== null) frames.hide(id);
+    };
+  }, [frames, raw, used, pictures]);
+
+  const links = shown && shown !== 'failed' ? shown.links : null;
+  useEffect(() => {
+    if (!links) return;
+    const listen = (event: MessageEvent) => {
+      // Other frames can send messages too, so only this one counts.
+      if (!frame.current || event.source !== frame.current.contentWindow) return;
+      const report = readReport(event.data, links);
+      if (report && 'height' in report) setHeight(report.height);
+      else if (report && 'link' in report) setLink(report.link);
+      // As if it was pressed here, so that the rest of the app does not need to know about frames.
+      else if (report) frame.current.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, ...(report.key === 'back' ? { key: 'Escape' } : { key: 'f', ctrlKey: true }) }));
+    };
+    window.addEventListener('message', listen);
+    return () => window.removeEventListener('message', listen);
+  }, [links]);
+
+  const sized = useRef(onSize);
+  useEffect(() => {
+    sized.current = onSize;
+  });
+  useLayoutEffect(() => sized.current?.(), [height]);
+
+  if (shown === 'failed') return <p role="alert">Heron could not show this message. Close it, and open it again.</p>;
+  return (
+    <>
+      {shown?.waiting && (
+        <div className="message-pictures">
+          <p>Pictures from the internet are not shown. Loading them can tell the sender that you opened this message.</p>
+          <button
+            type="button"
+            className="btn"
+            onClick={(event) => {
+              // The button is about to go away.
+              event.currentTarget.closest<HTMLElement>('.reading-scroll')?.focus({ preventScroll: true });
+              setAllowed(true);
+            }}
+          >
+            Show pictures
+          </button>
+        </div>
+      )}
+      {shown && <iframe key={shown.address} ref={frame} className="message-frame" title={title} src={shown.address} sandbox="allow-scripts allow-popups" referrerPolicy="no-referrer" style={{ height }} />}
+      {link !== null && (
+        // The screen reader says the link itself.
+        <div className="link-address" aria-hidden="true">
+          {shortAddress(link)}
+        </div>
+      )}
+    </>
+  );
+}

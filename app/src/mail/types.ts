@@ -16,6 +16,8 @@ export type Message = {
   to: Person[];
   date: number;
   body: string[];
+  /** The whole message as it was sent, when it has its own look. */
+  raw?: string;
   quoted?: string[];
   read: boolean;
   attachment?: { name: string; size: string };

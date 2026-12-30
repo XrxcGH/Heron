@@ -8,9 +8,14 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+ammonia = "4.2"
+cssparser = { version = "0.38", default-features = false }
+html5ever = "0.40"
 # With the older Chinese, Japanese, and Korean encodings.
 # Exact, because small releases have changed what is read. Read its changes before an update.
 mail-parser = { version = "=1.1.2", features = ["full_encoding"] }
+psl = "2"
+url = "2"
 
 [lints]
 workspace = true
