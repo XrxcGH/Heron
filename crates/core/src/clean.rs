@@ -935,7 +935,7 @@ fn finish(safe: &str, ways: Ways, tried: &mut Tried) -> (String, Vec<Link>) {
     let mut targets: HashMap<&str, Rc<Target>> = HashMap::new();
     // For each open tag, whether it shows its text apart from the text around it, which can change their order.
     let mut turned = vec![];
-    // Inside a table, a link can hold another. Only the outer one is kept, so that all of the text counts for it.
+    // Inside a table, a link can hold another. Only the outer one is kept, so that all the text counts for it.
     let mut inner = 0;
     for (place, token) in tokens.iter().enumerate() {
         if quote.is_some_and(|(start, _)| start == place) {
@@ -2102,6 +2102,8 @@ fn narrow(c: char) -> char {
         '\u{fe56}' => '?',
         '\u{fe5f}' => '#',
         '\u{fe6b}' => '@',
+        // A circle looks like the letter too.
+        '\u{25cb}' | '\u{25ef}' => '\u{3007}',
         _ => c,
     }
 }
@@ -2303,6 +2305,8 @@ const LOOKALIKES: &[&str] = &[
 fn only_words(name: &str, end: &str, host: &str) -> bool {
     /// Short forms have no more letters. With more, it can be a name that people know.
     const SHORT: usize = 3;
+    /// Ends of countries whose languages put such letters at the start of a word. `fr` is not here because of words like `fr\u{fc}h`.
+    const COMMON: [&str; 6] = ["at", "ch", "de", "eu", "it", "nl"];
     let script = |c: char| match c.to_lowercase().next().unwrap_or(c) {
         'a'..='z' | '\u{df}'..='\u{17f}' => Some('a'),
         '\u{390}' | '\u{3ac}'..='\u{3ce}' => Some('\u{3b1}'),
@@ -2363,6 +2367,14 @@ fn only_words(name: &str, end: &str, host: &str) -> bool {
     let lower = name.to_lowercase();
     let mut after = lower.split('.').skip(1).flat_map(|label| label.split(['-', '_']));
     let plain = |text: &str| text.chars().filter(char::is_ascii_alphabetic).collect::<String>();
+    // `dhl.de` and a word directly after it. In small letters, few words start with these and a letter with an accent.
+    let joined = |label: &str| {
+        let more = COMMON.iter().find_map(|end| label.strip_prefix(end));
+        more.is_some_and(|more| more.starts_with(|c: char| !c.is_ascii() && !accent(&c)))
+    };
+    if name.split('.').skip(1).any(joined) {
+        return false;
+    }
     !after.any(|text| {
         is_real(text)
             || is_real(&plain(text))
@@ -2384,7 +2396,7 @@ fn without_words_after(name: &str) -> Option<&str> {
     if !last.contains(beside_a_site) && last.parse::<u8>().is_err() {
         return Some(name);
     }
-    // A label that starts with a letter is the end of this name, whether or not it is a real one.
+    // A label that starts with a letter is the end of this name, even if it is not a real one.
     let mut over = false;
     name.rmatch_indices('.').take(MOST_DOTS).find_map(|(dot, _)| {
         let end = name[dot + 1..].split('.').next().unwrap_or("");
@@ -3158,7 +3170,7 @@ mod tests {
             let start = std::time::Instant::now();
             let result = cleaned(&html);
             // Slow, because this is not the finished app. It takes a tenth of this there.
-            assert!(start.elapsed().as_secs() < 25, "{name}: {:?}", start.elapsed());
+            assert!(start.elapsed().as_secs() < 20, "{name}: {:?}", start.elapsed());
             assert!(result.html.len() < 60_000_000, "{name}: {}", result.html.len());
         }
         // All texts of a message share what may be tried.
@@ -3178,7 +3190,7 @@ mod tests {
             remote: false,
         };
         clean(&texts, pictures);
-        assert!(start.elapsed().as_secs() < 25, "many texts: {:?}", start.elapsed());
+        assert!(start.elapsed().as_secs() < 10, "many texts: {:?}", start.elapsed());
         // A cell ends what is open in it.
         let rows = "<tr><td><font face=arial>Name</td><td><font face=arial>12</td></tr>".repeat(2000);
         assert!(cleaned(&format!("<h1>Report</h1><table>{rows}</table>"))
@@ -3657,7 +3669,7 @@ mod tests {
             let one = std::time::Instant::now();
             cleaned(&html);
             let start: String = html.chars().take(30).collect();
-            assert!(one.elapsed().as_secs() < 20, "{start}: {:?}", one.elapsed());
+            assert!(one.elapsed().as_secs() < 12, "{start}: {:?}", one.elapsed());
         }
         text_to_html(&">".repeat(500_000));
         text_to_html(&"www.".repeat(100_000));
@@ -4368,6 +4380,8 @@ mod tests {
             own("src/lib.rs/mod"),
             own("Json.NET-Schema"),
             own("Hello.\u{2009}In the shop"),
+            own("\u{25cb}shop.example"),
+            own("\u{25cb}Price: 9.99"),
             own("2.\u{516c}\u{53f8}\u{7b80}\u{4ecb}"),
             own("\u{4e00}.\u{7f51}\u{7ad9}\u{5efa}\u{8bbe}"),
             format!("<table><tr><td>Shop Inc.</td><td>{}</td></tr></table>", own("Support")),
@@ -4501,6 +4515,8 @@ mod tests {
             "paypal.c\u{665}m",
             "paypal.c\u{17e0}m",
             "paypal.c\u{3007}m",
+            "paypal.c\u{25cb}m",
+            "paypal.c\u{25ef}m",
             "paypal.c\u{5b4}om",
             "paypal.co\u{e34}m",
             "paypal.c\u{4e00}m",
@@ -4623,6 +4639,8 @@ mod tests {
             "\u{3c0}.\u{3c7}. \u{3b5}\u{3b4}\u{3ce}",
             "St.P\u{f6}lten",
             "St.Po\u{308}lten",
+            "Dr.De\u{e1}k",
+            "z.b.fr\u{fc}h",
             "Sr.Garc\u{ed}a",
             "\u{443}\u{43b}.\u{41b}\u{435}\u{43d}\u{438}\u{43d}\u{430}",
             "12.12.2026\u{433}.",
@@ -4662,6 +4680,8 @@ mod tests {
             "dhl.c\u{f3}m.l\u{f3}gin",
             "dhl.c\u{f3}ml\u{f3}gin",
             "dhl.\u{f0}rg",
+            "dhl.de\u{f6}ffnen",
+            "dhl.de\u{fc}ber/login",
             "\u{440}\u{430}\u{443}\u{440}\u{430}\u{406}.\u{441}\u{43e}\u{442}",
             "\u{434}\u{43c}.\u{441}\u{43e}\u{442}",
             "\u{441}\u{431}\u{435}\u{440}.\u{441}\u{43e}\u{43c}-\u{432}\u{445}\u{43e}\u{434}",
