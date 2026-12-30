@@ -1,4 +1,4 @@
-# Code of Conduct
+# Code of conduct
 
 This code applies in every Heron project space: the repository, issues, pull requests, and discussions.
 

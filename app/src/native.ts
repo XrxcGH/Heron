@@ -8,9 +8,12 @@ const appWindow = async () => (await import('@tauri-apps/api/window')).getCurren
 
 const invoke = async <T>(command: string, values: Record<string, unknown>): Promise<T> => (await import('@tauri-apps/api/core')).invoke<T>(command, values);
 
-/** Calls back for each event of the app. Returns how to stop. */
+/** Calls back for each event of the app. Once it listens, gives how to stop. */
+const hear = async <T>(name: string, heard: (value: T) => void) => (await import('@tauri-apps/api/event')).listen<T>(name, (event) => heard(event.payload));
+
+/** The same, and returns how to stop at once. */
 function onEvent<T>(name: string, heard: (value: T) => void): () => void {
-  const stop = import('@tauri-apps/api/event').then(({ listen }) => listen<T>(name, (event) => heard(event.payload)));
+  const stop = hear(name, heard);
   return () => void stop.then((end) => end());
 }
 
@@ -36,12 +39,19 @@ export const updates: Updates | null = inApp
 /** Stops Heron. Closing the window only hides it. */
 export const quit = inApp ? () => void invoke('quit', {}) : null;
 
+/** Ready once the page hears that the window closes. */
+let hearsClosing: Promise<unknown> = Promise.resolve();
+
 /** What happens when the window closes. */
 export const tray = inApp
   ? {
-      /** Says whether the page wants to show its words about the tray before the window closes. */
-      explains: (explains: boolean) => void invoke('explain_tray', { explains }),
-      onClosing: (ask: () => void) => onEvent<null>('closing', ask),
+      /** Says whether the page wants to show its words about the tray before the window closes. It waits until the page can be asked. */
+      explains: (explains: boolean) => void hearsClosing.then(() => invoke('explain_tray', { explains })),
+      onClosing: (ask: () => void) => {
+        const stop = hear<null>('closing', ask);
+        hearsClosing = stop;
+        return () => void stop.then((end) => end());
+      },
       /** The words show, so the window waits. Without this it closes by itself. */
       explained: () => void invoke('tray_explained', {}),
       close: () => void invoke('close_window', {}),

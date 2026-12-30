@@ -4,7 +4,7 @@ Thank you for helping. Heron is in early development, so expect things to move.
 
 ## Before you start
 
-- Read the [Code of Conduct](CODE_OF_CONDUCT.md).
+- Read the [code of conduct](CODE_OF_CONDUCT.md).
 - For anything larger than a small fix, open an issue first so we can agree on the approach.
 - Report security problems privately, as [SECURITY.md](SECURITY.md) says.
 
