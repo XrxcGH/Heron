@@ -37,7 +37,11 @@ function standIn(document_) {
       return 0;
     },
   };
-  window.__tell = (event, payload) => heard.get(event)({ event, id: 0, payload });
+  window.__tell = async (event, payload) => {
+    // The page starts to listen a moment after it shows.
+    for (const end = Date.now() + 10_000; !heard.has(event); await new Promise((done) => setTimeout(done, 20))) if (Date.now() > end) throw new Error(`The page never listened for "${event}".`);
+    heard.get(event)({ event, id: 0, payload });
+  };
 }
 
 /** A message in a frame says how tall it is, and which link is under the pointer. */
@@ -173,6 +177,10 @@ async function frameStates(page, open, state) {
     await page.keyboard.press('Escape');
     await page.getByRole('dialog').waitFor({ state: 'detached' });
   }
+  await open();
+  await page.evaluate(() => window.__tell('closing', null));
+  await page.getByRole('dialog', { name: 'Heron keeps running' }).waitFor();
+  await state('dialog: the first close');
   // An update, in the status bar and in Settings.
   await open();
   const update = (is) => page.evaluate((progress) => window.__tell('update', progress), { is, version: '10.20.30-beta.40' });

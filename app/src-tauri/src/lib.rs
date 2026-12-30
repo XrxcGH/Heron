@@ -21,6 +21,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| tray::show(app)))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::Updates::default())
+        .manage(tray::Tray::default())
         .manage(Frames::new().expect("Heron could not prepare its picture downloads"))
         .register_uri_scheme_protocol("mail", |app, request| {
             app.app_handle().state::<Frames>().document(request.uri().path())
@@ -36,6 +37,9 @@ pub fn run() {
             frame::show_message,
             frame::hide_message,
             frame::open_link,
+            tray::explain_tray,
+            tray::tray_explained,
+            tray::close_window,
             tray::quit,
             tray::set_unread,
             updates::choose_updates,

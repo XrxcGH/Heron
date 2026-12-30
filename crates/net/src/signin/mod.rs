@@ -409,31 +409,42 @@ mod tests {
     #[tokio::test]
     async fn a_sign_in_gives_tokens_and_keeps_its_secret() {
         let (made, forms) = google("200 OK", GIVEN).await;
-        let (result, asked) = run(&made, |back, state| async move {
-            assert_eq!((back.host_str(), back.scheme()), (Some("127.0.0.1"), "http"));
-            // A browser that opens a connection and does not use it.
-            let _idle = TcpStream::connect(("127.0.0.1", back.port().unwrap())).await;
-            // Other programs and pages can call the address too.
-            for target in [
-                "GET /favicon.ico",
-                "GET /?code=bad",
-                "GET /?code=bad&state=wrong",
-                "GET /?code=bad&state=",
-                "POST /?code=bad",
-                "what",
-            ] {
-                assert!(visit(&back, target).await.starts_with("HTTP/1.1 404"), "{target}");
+        let (send, mut pages) = mpsc::channel(1);
+        let (result, asked) = run(&made, |back, state| {
+            let send = send.clone();
+            async move {
+                assert_eq!((back.host_str(), back.scheme()), (Some("127.0.0.1"), "http"));
+                // A browser that opens a connection and does not use it.
+                let _idle = TcpStream::connect(("127.0.0.1", back.port().unwrap())).await;
+                // Other programs and pages can call the address too.
+                for target in [
+                    "GET /favicon.ico",
+                    "GET /?code=bad",
+                    "GET /?code=bad&state=wrong",
+                    "GET /?code=bad&state=",
+                    "POST /?code=bad",
+                    "what",
+                ] {
+                    assert!(visit(&back, target).await.starts_with("HTTP/1.1 404"), "{target}");
+                }
+                assert!(visit(&back, &format!("GET /other?state={state}&code=bad"))
+                    .await
+                    .starts_with("HTTP/1.1 404"));
+                let answer = visit(&back, &format!("GET /?state={state}&code=4%2Fgood&scope=x")).await;
+                send.send(answer).await.unwrap();
             }
-            assert!(visit(&back, &format!("GET /other?state={state}&code=bad"))
-                .await
-                .starts_with("HTTP/1.1 404"));
-            let answer = visit(&back, &format!("GET /?state={state}&code=4%2Fgood&scope=x")).await;
-            assert!(
-                answer.starts_with("HTTP/1.1 200") && !answer.contains("good") && !answer.contains(&state),
-                "{answer}"
-            );
         })
         .await;
+        // Checked here, because a panic in the browser would not count.
+        let answer = pages.recv().await.unwrap();
+        assert!(
+            answer.starts_with("HTTP/1.1 200") && !answer.contains("good") && !answer.contains(&asked["state"]),
+            "{answer}"
+        );
+        // The address of the page holds the code, so it is neither kept nor passed on.
+        for header in ["Cache-Control: no-store", "Referrer-Policy: no-referrer"] {
+            assert!(answer.contains(&format!("\r\n{header}\r\n")), "{answer}");
+        }
         let tokens = result.ok().unwrap();
         assert_eq!(
             (tokens.access.as_str(), tokens.refresh.as_str(), tokens.lasts.as_secs()),
@@ -495,6 +506,15 @@ mod tests {
         );
         assert_eq!(
             run(&made, answer("error=what")).await.0.err(),
+            Some(SignInError::Unexpected)
+        );
+        // A code does not count when an error comes with it.
+        assert_eq!(
+            run(&made, answer("code=x&error=access_denied")).await.0.err(),
+            Some(SignInError::Declined)
+        );
+        assert_eq!(
+            run(&made, answer("error=what&code=x")).await.0.err(),
             Some(SignInError::Unexpected)
         );
         let hasty = Google {

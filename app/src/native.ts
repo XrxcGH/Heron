@@ -36,6 +36,18 @@ export const updates: Updates | null = inApp
 /** Stops Heron. Closing the window only hides it. */
 export const quit = inApp ? () => void invoke('quit', {}) : null;
 
+/** What happens when the window closes. */
+export const tray = inApp
+  ? {
+      /** Says whether the page wants to show its words about the tray before the window closes. */
+      explains: (explains: boolean) => void invoke('explain_tray', { explains }),
+      onClosing: (ask: () => void) => onEvent<null>('closing', ask),
+      /** The words show, so the window waits. Without this it closes by itself. */
+      explained: () => void invoke('tray_explained', {}),
+      close: () => void invoke('close_window', {}),
+    }
+  : null;
+
 /** Shows on the tray icon how many conversations are unread. */
 export function setUnread(count: number): void {
   if (inApp) void invoke('set_unread', { count });

@@ -313,7 +313,7 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
                 type="button"
                 className="btn"
                 onClick={() => {
-                  onChange(DEFAULT_SETTINGS);
+                  onChange({ ...DEFAULT_SETTINGS, trayExplained: settings.trayExplained });
                   ask(false);
                 }}
               >

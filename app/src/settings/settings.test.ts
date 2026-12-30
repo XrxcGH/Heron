@@ -11,7 +11,7 @@ describe('parseSettings', () => {
     expect(parseSettings('{"mode":"dark","density":"huge"}')).toEqual({ ...D, mode: 'dark' });
   });
   it('drops a bad color, pattern, tab, and list choice', () => {
-    const raw = { accent: 'red', textSize: 7, accounts: { a: { color: '#112233', pattern: 9 }, b: { color: 'x', pattern: 1 } }, hiddenTabs: ['people', 'updates'], list: { preview: 'no', edges: false } };
+    const raw = { accent: 'red', textSize: 7, accounts: { a: { color: '#112233', pattern: 9 }, b: { color: 'x', pattern: 1 } }, hiddenTabs: ['people', 'updates'], list: { preview: 'no', edges: false }, trayExplained: 'yes' };
     expect(parseSettings(JSON.stringify(raw))).toEqual({ ...D, hiddenTabs: ['updates'], list: { ...D.list, edges: false } });
   });
   it('reads back what was saved', () => {
@@ -26,6 +26,7 @@ describe('parseSettings', () => {
       accounts: { home: { color: '#112233', pattern: 4 } },
       hiddenTabs: ['updates'],
       list: { preview: false, edges: true, accountName: false },
+      trayExplained: true,
     };
     expect(parseSettings(JSON.stringify(changed))).toEqual(changed);
   });

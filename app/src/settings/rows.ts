@@ -1,7 +1,7 @@
 import type { Settings } from './settings';
 
 /** One row of the Settings page. The search box in the window finds the same titles and words. */
-export type RowId = keyof Settings;
+export type RowId = Exclude<keyof Settings, 'trayExplained'>;
 
 export const ROWS: Record<RowId, { title: string; about: string; words: string }> = {
   mode: {

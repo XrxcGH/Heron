@@ -37,6 +37,8 @@ export type Settings = {
   updates: (typeof UPDATES)[number];
   layout: Layout;
   sampleSize: (typeof SAMPLE_SIZES)[number];
+  /** Whether the person was told that Heron keeps running in the tray. Not a choice, so Settings does not show it. */
+  trayExplained: boolean;
 };
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -53,6 +55,7 @@ export const DEFAULT_SETTINGS: Settings = {
   updates: 'auto',
   layout: DEFAULT_LAYOUT,
   sampleSize: 2_000,
+  trayExplained: false,
 };
 
 const KEY = 'heron.settings';
@@ -100,6 +103,7 @@ export function parseSettings(raw: string | null): Settings {
     updates: oneOf(UPDATES, v.updates, d.updates),
     layout: parseLayout(v.layout),
     sampleSize: oneOf(SAMPLE_SIZES, v.sampleSize, d.sampleSize),
+    trayExplained: v.trayExplained === true,
   };
 }
 
