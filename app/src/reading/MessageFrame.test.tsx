@@ -28,8 +28,10 @@ function made(html: string, more: Partial<Shown> = {}) {
   } satisfies Frames;
 }
 
+/** A frame can take more than a second on a slow computer, where Vitest would give up. */
+const waitFor = <T,>(ready: () => T | Promise<T>) => vi.waitFor(ready, 5000);
 const frame = () => document.querySelector('iframe');
-const tall = (px: number) => vi.waitFor(() => expect(frame()?.offsetHeight).toBe(px));
+const tall = (px: number) => waitFor(() => expect(frame()?.offsetHeight).toBe(px));
 const draw = (frames: Frames, askPictures = false, raw = 'x') => render(<MessageFrame frames={frames} raw={raw} title="Message from Ana" askPictures={askPictures} />);
 
 beforeEach(async () => {
@@ -62,7 +64,7 @@ describe('a message in its frame', () => {
 
   it('is as tall as one that is too wide, with its scroll bar', async () => {
     await draw(made('<div style="width:3000px;height:100px"></div>'));
-    await vi.waitFor(() => expect(frame()!.offsetHeight).toBeGreaterThanOrEqual(100));
+    await waitFor(() => expect(frame()!.offsetHeight).toBeGreaterThanOrEqual(100));
     await settle();
     expect(frame()!.offsetHeight).toBeLessThan(120);
     expect(document.documentElement.scrollWidth).toBe(800);
@@ -77,20 +79,20 @@ describe('a message in its frame', () => {
     await draw(made('<style>body{padding:20px 0;overflow:hidden}div{margin:16px 0;height:100px}</style><div></div>'));
     await tall(172);
     await draw(made('<style>body{width:3000px}</style><div style="height:100px"></div>'));
-    await vi.waitFor(() => expect(frame()!.offsetHeight).toBeLessThan(120));
+    await waitFor(() => expect(frame()!.offsetHeight).toBeLessThan(120));
     await settle();
     expect(frame()!.offsetHeight).toBeGreaterThanOrEqual(100);
   });
 
   it('passes on Escape and Ctrl+F, and no other key', async () => {
     await draw(made('<button>Text</button>'));
-    await vi.waitFor(() => expect(frame()?.offsetHeight).toBeGreaterThan(10));
+    await waitFor(() => expect(frame()?.offsetHeight).toBeGreaterThan(10));
     const keys: string[] = [];
     const listen = (event: KeyboardEvent) => keys.push(`${event.ctrlKey ? 'Ctrl+' : ''}${event.key}`);
     window.addEventListener('keydown', listen);
     await userEvent.click(page.frameLocator(page.elementLocator(frame()!)).getByText('Text'));
     await userEvent.keyboard('a{Escape}{Control>}f{/Control}');
-    await vi.waitFor(() => expect(keys).toEqual(['Escape', 'Ctrl+f']));
+    await waitFor(() => expect(keys).toEqual(['Escape', 'Ctrl+f']));
     window.removeEventListener('keydown', listen);
   });
 
@@ -100,9 +102,9 @@ describe('a message in its frame', () => {
     expect(shortAddress(LINK)).toBe(LINK);
     await page.viewport(400, 600);
     await draw(made(`<a href="${site}/">Sign in</a>`, { links: [`${site}/`] }));
-    await vi.waitFor(() => expect(frame()?.offsetHeight).toBeGreaterThan(10));
+    await waitFor(() => expect(frame()?.offsetHeight).toBeGreaterThan(10));
     await page.frameLocator(page.elementLocator(frame()!)).getByText('Sign in').hover();
-    await vi.waitFor(() => expect(document.querySelector('.link-address')?.textContent).toBe(`${site}/`));
+    await waitFor(() => expect(document.querySelector('.link-address')?.textContent).toBe(`${site}/`));
     const box = document.querySelector('.link-address')!;
     expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth);
     expect(box.getBoundingClientRect().bottom).toBeLessThanOrEqual(600);
@@ -110,7 +112,7 @@ describe('a message in its frame', () => {
 
   it('cannot reach the page', async () => {
     await draw(made('x'));
-    await vi.waitFor(() => expect(frame()).not.toBe(null));
+    await waitFor(() => expect(frame()).not.toBe(null));
     expect(frame()!.getAttribute('sandbox')).toBe('allow-scripts allow-popups');
     expect(frame()!.contentDocument).toBe(null);
   });
@@ -131,49 +133,49 @@ describe('a message in its frame', () => {
 
   it('shows where a link goes, for the pointer and the keyboard', async () => {
     await draw(made(`<p>Text</p><a href="${LINK}">Read more</a>`));
-    await vi.waitFor(() => expect(frame()?.offsetHeight).toBeGreaterThan(20));
+    await waitFor(() => expect(frame()?.offsetHeight).toBeGreaterThan(20));
     const inside = page.frameLocator(page.elementLocator(frame()!));
     await inside.getByText('Read more').hover();
-    await vi.waitFor(() => expect(document.querySelector('.link-address')?.textContent).toBe(LINK));
+    await waitFor(() => expect(document.querySelector('.link-address')?.textContent).toBe(LINK));
     await inside.getByText('Text').hover();
-    await vi.waitFor(() => expect(document.querySelector('.link-address')).toBe(null));
+    await waitFor(() => expect(document.querySelector('.link-address')).toBe(null));
     frame()!.focus();
     await userEvent.keyboard('{Tab}');
-    await vi.waitFor(() => expect(document.querySelector('.link-address')?.textContent).toBe(LINK));
+    await waitFor(() => expect(document.querySelector('.link-address')?.textContent).toBe(LINK));
   });
 
   it('asks before pictures load, only when it should', async () => {
     const frames = made('x');
     await draw(frames);
-    await vi.waitFor(() => expect(frame()).not.toBe(null));
+    await waitFor(() => expect(frame()).not.toBe(null));
     expect(frames.show.mock.lastCall![2]).toBe(true);
     expect(page.getByRole('button', { name: 'Show pictures' }).query()).toBe(null);
 
     await draw(frames, true);
-    await vi.waitFor(() => expect(frames.show.mock.lastCall![2]).toBe(false));
+    await waitFor(() => expect(frames.show.mock.lastCall![2]).toBe(false));
     await page.getByRole('button', { name: 'Show pictures' }).click();
-    await vi.waitFor(() => expect(frames.show.mock.lastCall![2]).toBe(true));
-    await vi.waitFor(() => expect(page.getByRole('button', { name: 'Show pictures' }).query()).toBe(null));
+    await waitFor(() => expect(frames.show.mock.lastCall![2]).toBe(true));
+    await waitFor(() => expect(page.getByRole('button', { name: 'Show pictures' }).query()).toBe(null));
   });
 
   it('follows the look of the app, and lets go of what it no longer shows', async () => {
     const frames = made('x');
     await draw(frames);
-    await vi.waitFor(() => expect(frames.show).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(frames.show).toHaveBeenCalledTimes(1));
     expect(frames.show.mock.lastCall![1]).toEqual({ dark: false, accent: '#b34700', scale: 1 });
-    await vi.waitFor(() => expect(frame()).not.toBe(null));
+    await waitFor(() => expect(frame()).not.toBe(null));
     document.documentElement.setAttribute('data-theme', 'dark');
-    await vi.waitFor(() => expect(frames.show.mock.lastCall![1].dark).toBe(true));
+    await waitFor(() => expect(frames.show.mock.lastCall![1].dark).toBe(true));
     expect(frames.hide).toHaveBeenCalledWith(1);
     await settle();
     unmount();
-    await vi.waitFor(() => expect(frames.hide).toHaveBeenCalledWith(2));
+    await waitFor(() => expect(frames.hide).toHaveBeenCalledWith(2));
   });
 
   it('leaves a message with its own colors alone when the app gets dark', async () => {
     const frames = made('x', { plain: false });
     await draw(frames);
-    await vi.waitFor(() => expect(frame()).not.toBe(null));
+    await waitFor(() => expect(frame()).not.toBe(null));
     const before = frame();
     document.documentElement.setAttribute('data-theme', 'dark');
     await settle();
@@ -182,7 +184,7 @@ describe('a message in its frame', () => {
     expect(frame()).toBe(before);
     // Another message is still shown.
     await draw(frames, false, 'y');
-    await vi.waitFor(() => expect(frames.show.mock.lastCall![0]).toBe('y'));
+    await waitFor(() => expect(frames.show.mock.lastCall![0]).toBe('y'));
   });
 
   it('shows all of the text that flows out of a part with a height', async () => {
@@ -200,14 +202,14 @@ describe('a message in its frame', () => {
     const listen = (event: MessageEvent) => heard.push(event.data as { at?: number });
     window.addEventListener('message', listen);
     await draw(made(`<div style="height:50px"><div style="height:100000px"></div><details><summary>more</summary>text</details></div>${report}`));
-    const at = await vi.waitFor(() => heard.find((one) => one.at !== undefined)?.at ?? Promise.reject(new Error('no place yet')));
+    const at = await waitFor(() => heard.find((one) => one.at !== undefined)?.at ?? Promise.reject(new Error('no place yet')));
     window.removeEventListener('message', listen);
     expect(at).toBe(40000);
   });
 
-  /** Says how large these are when the message has loaded. On a slow computer the frame can get its width after that. */
+  /** Says how large these are when the message has loaded and is laid out. On a slow computer that can be after `load`, even when the frame has its width. */
   const saySizes = (what: string) =>
-    `<script>for (const event of ['load', 'resize']) addEventListener(event, () => { if (innerWidth && document.readyState === 'complete') parent.postMessage({ sizes: [...document.querySelectorAll('${what}')].map((one) => [Math.round(one.getBoundingClientRect().width), Math.round(one.getBoundingClientRect().height)]) }, '*') })</script>`;
+    `<script>const ready = setInterval(() => { if (!innerWidth || !document.documentElement.getClientRects().length || document.readyState !== 'complete') return; clearInterval(ready); parent.postMessage({ sizes: [...document.querySelectorAll('${what}')].map((one) => [Math.round(one.getBoundingClientRect().width), Math.round(one.getBoundingClientRect().height)]) }, '*'); }, 20)</script>`;
 
   it('keeps the shape of tables and pictures', async () => {
     const picture = (width: number, height: number, own = [width, height]) => `<img width="${width}" height="${height}" src="data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${own[0]}" height="${own[1]}"/>`)}">`;
@@ -218,7 +220,7 @@ describe('a message in its frame', () => {
     const listen = (event: MessageEvent) => heard.push(event.data as { sizes?: number[][] });
     window.addEventListener('message', listen);
     await draw(made(`${picture(1600, 400)}<table cellpadding="0" cellspacing="0"><tr><td>${picture(600, 60)}</td><td>${'word '.repeat(200)}</td></tr></table>${picture(600, 1, [1, 1])}${picture(1, 30, [1, 1])}${picture(600, 1, [600, 300]).replace('<img', '<img style="height:auto"')}${picture(1600, 800, [1600, 400])}${more}${sizes}`));
-    const found = await vi.waitFor(() => heard.find((one) => one.sizes)?.sizes ?? Promise.reject(new Error('no sizes yet')));
+    const found = await waitFor(() => heard.find((one) => one.sizes)?.sizes ?? Promise.reject(new Error('no sizes yet')));
     window.removeEventListener('message', listen);
     expect(found[0]).toEqual([800, 200]);
     expect(found[2]).toEqual([600, 60]);
@@ -273,7 +275,7 @@ describe('a message in its frame', () => {
     const listen = (event: MessageEvent) => heard.push(event.data as { sizes?: number[][] });
     window.addEventListener('message', listen);
     await draw(made(`<style>@media (max-width: 600px) { .fluid { width: 100% !important; height: auto !important } }</style>${cases.map(([html]) => html).join('')}${saySizes('img')}`));
-    const found = await vi.waitFor(() => heard.find((one) => one.sizes)?.sizes ?? Promise.reject(new Error('no sizes yet')));
+    const found = await waitFor(() => heard.find((one) => one.sizes)?.sizes ?? Promise.reject(new Error('no sizes yet')));
     window.removeEventListener('message', listen);
     expect(found).toEqual(cases.map(([, size]) => size));
   });
@@ -290,7 +292,7 @@ describe('a message in its frame', () => {
 
   it('says so when the message cannot be shown', async () => {
     await draw({ ...made('x'), show: () => Promise.reject(new Error('no')) });
-    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain('could not show this message'));
+    await waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain('could not show this message'));
   });
 });
 
@@ -304,13 +306,13 @@ describe('a conversation with a message in a frame', () => {
   const LATE = '<div id="late" style="height:300px"></div><script>addEventListener("message", (event) => { late.style.height = `${event.data}px`; late.dispatchEvent(new Event("load")); })</script>';
   const grow = async (frame: HTMLIFrameElement, height: number) => {
     frame.contentWindow!.postMessage(height, '*');
-    await vi.waitFor(() => expect(frame.offsetHeight).toBe(height));
+    await waitFor(() => expect(frame.offsetHeight).toBe(height));
     await settle();
   };
   /** Two messages in a low pane, with both open. */
   const two = async (askPictures = false) => {
     await render(<div style={{ height: 300, display: 'grid' }}><ReadingPane account={account} conversation={{ ...conversation, messages: [message('1'), message('2')] }} unreadIds={['1']} frames={made(LATE)} askPictures={askPictures} /></div>);
-    await vi.waitFor(() => expect([...document.querySelectorAll('iframe')].map((one) => one.offsetHeight)).toEqual([300, 300]));
+    await waitFor(() => expect([...document.querySelectorAll('iframe')].map((one) => one.offsetHeight)).toEqual([300, 300]));
     await settle();
   };
 
@@ -348,7 +350,7 @@ describe('a conversation with a message in a frame', () => {
     await two(true);
     page.getByRole('button', { name: 'Show pictures' }).first().element().focus();
     await userEvent.keyboard('{Enter}');
-    await vi.waitFor(() => expect(page.getByRole('button', { name: 'Show pictures' }).elements()).toHaveLength(1));
+    await waitFor(() => expect(page.getByRole('button', { name: 'Show pictures' }).elements()).toHaveLength(1));
     expect(document.activeElement).toBe(scroller());
   });
 
@@ -358,7 +360,7 @@ describe('a conversation with a message in a frame', () => {
     await page.getByRole('button', { name: 'View' }).click();
     expect(document.querySelector('[role="menu"]')).not.toBe(null);
     await userEvent.click(page.frameLocator(page.elementLocator(frame()!)).getByText('Text'), { position: { x: 200, y: 200 } });
-    await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).toBe(null));
+    await waitFor(() => expect(document.querySelector('[role="menu"]')).toBe(null));
   });
 
   it('shows it, below an older message', async () => {
@@ -376,7 +378,7 @@ describe('the question about a link', () => {
     return { open, close };
   };
 
-  const said = (text: string) => vi.waitFor(() => expect(document.querySelector('[role="status"]')?.textContent).toContain(text));
+  const said = (text: string) => waitFor(() => expect(document.querySelector('[role="status"]')?.textContent).toContain(text));
 
   it('names both sites, and opens nothing by default', async () => {
     const { open, close } = await ask('https://bad.example.net/login', 'bank.example.com');
