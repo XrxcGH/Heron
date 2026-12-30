@@ -19,7 +19,8 @@ heron-core = { path = "../../crates/core" }
 heron-net = { path = "../../crates/net" }
 open = { version = "5", features = ["shellexecute-on-windows"] }
 serde = { version = "1", features = ["derive"] }
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = { version = "2", default-features = false }
 url = { version = "2", features = ["serde"] }
 
 [dev-dependencies]

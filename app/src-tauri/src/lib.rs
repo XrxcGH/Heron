@@ -1,4 +1,5 @@
 mod frame;
+mod tray;
 
 use frame::Frames;
 use tauri::{
@@ -12,9 +13,11 @@ const BROWSER: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProte
 /// While Heron is developed, the page comes from a server on this computer.
 const BROWSER_DEV: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --webrtc-ip-handling-policy=disable_non_proxied_udp --host-resolver-rules=\"MAP * ~NOTFOUND, EXCLUDE localhost\"";
 
-/// Opens the main window and runs until it closes.
+/// Opens the main window and runs until the person quits.
 pub fn run() {
     tauri::Builder::default()
+        // First, so a second start does nothing except open the window of the first.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| tray::show(app)))
         .manage(Frames::new().expect("Heron could not prepare its picture downloads"))
         .register_uri_scheme_protocol("mail", |app, request| {
             app.app_handle().state::<Frames>().document(request.uri().path())
@@ -29,7 +32,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             frame::show_message,
             frame::hide_message,
-            frame::open_link
+            frame::open_link,
+            tray::quit,
+            tray::set_unread
         ])
         .setup(|app| {
             let window = app.config().app.windows[0].clone();
@@ -57,8 +62,10 @@ pub fn run() {
                     NewWindowResponse::Deny
                 })
                 .build()?;
+            tray::add(app)?;
             Ok(())
         })
+        .on_window_event(tray::on_window_event)
         .run(tauri::generate_context!())
         .expect("Heron could not start");
 }

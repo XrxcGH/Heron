@@ -11,7 +11,8 @@ const frames = vi.hoisted(() => ({
   open: vi.fn(),
   onQuestion: vi.fn((_ask: (question: LinkQuestion) => void) => () => {}),
 }));
-vi.mock('./native', () => ({ frames, closeWindow: null, setWindowMode: () => {} }));
+const native = vi.hoisted(() => ({ quit: vi.fn(), setUnread: vi.fn() }));
+vi.mock('./native', () => ({ frames, ...native, setWindowMode: () => {} }));
 // Every message has a look of its own.
 vi.mock('./mail/sample', async (original) => {
   const real = await original<typeof import('./mail/sample')>();
@@ -44,6 +45,20 @@ it('loads pictures at once, except in Spam and when the person wants to be asked
   expect(await load('Inbox', 'show')).toBe(true);
   expect(await load('Inbox', 'ask')).toBe(false);
   expect(await load('Spam', 'show')).toBe(false);
+});
+
+it('tells the tray how many conversations are unread, and quits from the File menu', async () => {
+  await render(<App />);
+  const count = () => native.setUnread.mock.lastCall![0] as number;
+  const before = count();
+  expect(before).toBeGreaterThan(1);
+  await expect.element(page.getByRole('navigation').getByRole('button', { name: `All inboxes ${before} unread` })).toBeVisible();
+  await page.getByRole('option', { name: /unread/i }).first().click();
+  await vi.waitFor(() => expect(count()).toBe(before - 1));
+  expect(native.quit).not.toHaveBeenCalled();
+  await page.getByRole('button', { name: 'File' }).click();
+  await page.getByRole('menuitem', { name: 'Quit' }).click();
+  expect(native.quit).toHaveBeenCalledOnce();
 });
 
 it('opens a link after the question, and only then', async () => {

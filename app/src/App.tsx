@@ -24,7 +24,7 @@ import { folderKey, folderTitle, Navigation } from './nav/Navigation';
 import type { LinkQuestion } from './reading/frames';
 import { LinkDialog } from './reading/LinkDialog';
 import { ReadingPane } from './reading/ReadingPane';
-import { closeWindow, frames, setWindowMode } from './native';
+import { frames, quit, setUnread, setWindowMode } from './native';
 import { ROWS, type RowId } from './settings/rows';
 import { DENSITIES, keepSame, loadSettings, MODES, saveSettings, watchSettings, type Settings } from './settings/settings';
 import { SettingsPage } from './settings/SettingsPage';
@@ -165,6 +165,8 @@ export function App() {
     }
     return found;
   }, [box, isUnread, hiddenTabs]);
+  const unreadCount = counts.get(folderKey({ account: 'all', folder: 'inbox' })) ?? 0;
+  useEffect(() => setUnread(unreadCount), [unreadCount]);
   const marks = useMemo(
     () => accountMarks(box.accounts, settings.accounts, MODE_COLORS[modeOf(settings.mode, systemDark)]),
     [box, settings.accounts, settings.mode, systemDark],
@@ -513,7 +515,7 @@ export function App() {
             items={[
               { label: 'Compose', unavailable: LATER },
               { label: 'Settings', onSelect: () => openSettings(null) },
-              ...(closeWindow ? (['line', { label: 'Quit', onSelect: closeWindow }] satisfies MenuItem[]) : []),
+              ...(quit ? (['line', { label: 'Quit', onSelect: quit }] satisfies MenuItem[]) : []),
             ]}
           />
           <Menu label="View" items={viewItems} />
