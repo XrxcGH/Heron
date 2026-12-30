@@ -180,26 +180,28 @@ const Row = memo(function Row(props: RowProps) {
       {account && show.edges && <span className={`edge ${account.className}`} style={account.style} aria-hidden="true" />}
       {/* A screen reader reads the row's own text, so marks that are only drawn also have words. */}
       {(unread || justRead) && <span className="sr-only">Unread, </span>}
-      <span className="row-from cut">{who}</span>
-      {messages.length > 1 && (
-        <span className="row-count">
-          {messages.length}
-          <span className="sr-only"> messages, </span>
+      <span className="row-top">
+        <span className="row-from cut">{who}</span>
+        {messages.length > 1 && (
+          <span className="row-count">
+            {messages.length}
+            <span className="sr-only"> messages, </span>
+          </span>
+        )}
+        <span className="row-marks">
+          {starred && (
+            <span className="row-star">
+              <Mark icon="star" words="Starred, " />
+            </span>
+          )}
+          {attached && <Mark icon="clip" words="Has attachment, " />}
+          {account && (show.edges || show.accountName) && (
+            <span className="tile" style={account.style} aria-hidden="true">
+              {account.letter}
+            </span>
+          )}
+          {account && <span className={show.accountName ? 'row-account cut' : 'sr-only'}>{account.name} </span>}
         </span>
-      )}
-      <span className="row-marks">
-        {starred && (
-          <span className="row-star">
-            <Mark icon="star" words="Starred, " />
-          </span>
-        )}
-        {attached && <Mark icon="clip" words="Has attachment, " />}
-        {account && (show.edges || show.accountName) && (
-          <span className="tile" style={account.style} aria-hidden="true">
-            {account.letter}
-          </span>
-        )}
-        {account && <span className={show.accountName ? 'row-account cut' : 'sr-only'}>{account.name} </span>}
         <span className="row-date">{shortDate(latest.date, now)}</span>
       </span>
       <span className="row-subject cut">{subject}</span>

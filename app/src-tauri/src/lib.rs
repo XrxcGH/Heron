@@ -1,6 +1,82 @@
-/// Opens the main window and runs until it closes.
+mod frame;
+mod tray;
+mod updates;
+
+use frame::Frames;
+use tauri::{
+    webview::{NewWindowResponse, PageLoadEvent},
+    Emitter, Manager, WebviewWindowBuilder,
+};
+
+/// Tauri's own settings for WebView2, which these replace, and two more: no address outside the app can be reached, also not for calls. Pictures come
+/// through Heron. The content policy alone is not enough, because WebView2 can open a connection for a tag that the policy blocks.
+const BROWSER: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --webrtc-ip-handling-policy=disable_non_proxied_udp --host-resolver-rules=\"MAP * ~NOTFOUND\"";
+/// While Heron is developed, the page comes from a server on this computer.
+const BROWSER_DEV: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --webrtc-ip-handling-policy=disable_non_proxied_udp --host-resolver-rules=\"MAP * ~NOTFOUND, EXCLUDE localhost\"";
+
+/// Opens the main window and runs until the person quits.
 pub fn run() {
     tauri::Builder::default()
+        // First, so a second start does nothing except open the window of the first.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| tray::show(app)))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Updates::default())
+        .manage(tray::Tray::default())
+        .manage(Frames::new().expect("Heron could not prepare its picture downloads"))
+        .register_uri_scheme_protocol("mail", |app, request| {
+            app.app_handle().state::<Frames>().document(request.uri().path())
+        })
+        .register_asynchronous_uri_scheme_protocol("pic", |app, request, answer| {
+            let app = app.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let picture = app.state::<Frames>().picture(request.uri().path()).await;
+                answer.respond(picture);
+            });
+        })
+        .invoke_handler(tauri::generate_handler![
+            frame::show_message,
+            frame::hide_message,
+            frame::open_link,
+            tray::explain_tray,
+            tray::tray_explained,
+            tray::close_window,
+            tray::quit,
+            tray::set_unread,
+            updates::choose_updates,
+            updates::check_for_updates,
+            updates::download_update,
+            updates::restart_to_update
+        ])
+        .setup(|app| {
+            let window = app.config().app.windows[0].clone();
+            let handle = app.handle().clone();
+            WebviewWindowBuilder::from_config(app, &window)?
+                .additional_browser_args(if tauri::is_dev() { BROWSER_DEV } else { BROWSER })
+                // The window shows Heron's own page and nothing else.
+                .on_navigation(|url| {
+                    let host = url.host_str().unwrap_or_default();
+                    host == "tauri.localhost"
+                        || (url.scheme() == "tauri" && host == "localhost")
+                        || (tauri::is_dev() && host == "localhost")
+                })
+                // After F5, for example.
+                .on_page_load(|window, load| {
+                    if load.event() == PageLoadEvent::Started {
+                        window.state::<Frames>().clear();
+                    }
+                })
+                // Every link in a message asks for a new window. None ever opens in Heron.
+                .on_new_window(move |url, _| {
+                    if let Some(question) = handle.state::<Frames>().click(&url) {
+                        let _ = handle.emit_to("main", "link", question);
+                    }
+                    NewWindowResponse::Deny
+                })
+                .build()?;
+            tray::add(app)?;
+            Ok(())
+        })
+        .on_window_event(tray::on_window_event)
         .run(tauri::generate_context!())
         .expect("Heron could not start");
 }

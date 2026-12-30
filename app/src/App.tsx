@@ -21,8 +21,11 @@ import { accountMarks } from './mail/marks';
 import { conversationsIn, sampleMail, tabOf } from './mail/sample';
 import { FOLDERS, TABS, type Conversation, type FolderRef, type Tab } from './mail/types';
 import { folderKey, folderTitle, Navigation } from './nav/Navigation';
+import type { LinkQuestion } from './reading/frames';
+import { LinkDialog } from './reading/LinkDialog';
 import { ReadingPane } from './reading/ReadingPane';
-import { closeWindow, setWindowMode } from './native';
+import { useUpdates } from './updates/updates';
+import { frames, quit, setUnread, setWindowMode, tray } from './native';
 import { ROWS, type RowId } from './settings/rows';
 import { DENSITIES, keepSame, loadSettings, MODES, saveSettings, watchSettings, type Settings } from './settings/settings';
 import { SettingsPage } from './settings/SettingsPage';
@@ -32,6 +35,7 @@ import { Menu, type MenuItem } from './shell/Menu';
 import { PANE_NAMES, PaneFrame } from './shell/PaneFrame';
 import { SearchBox } from './shell/SearchBox';
 import { Splitter } from './shell/Splitter';
+import { TrayDialog } from './shell/TrayDialog';
 import { applyTheme, MODE_COLORS, modeOf } from './theme/applyTheme';
 import './shell/shell.css';
 
@@ -105,6 +109,13 @@ export function App() {
   const [readIds, setReadIds] = useState<ReadonlySet<string>>(new Set());
   const [page, setPage] = useState<'mail' | 'settings'>('mail');
   const [help, setHelp] = useState<HelpTopic | null>(null);
+  const [question, setQuestion] = useState<LinkQuestion | null>(null);
+  useEffect(() => frames?.onQuestion(setQuestion), []);
+  /** Whether the window waits to close until the person knows about the tray. */
+  const [closing, setClosing] = useState(false);
+  useEffect(() => tray?.onClosing(() => setClosing(true)), []);
+  useEffect(() => tray?.explains(!settings.trayExplained), [settings.trayExplained]);
+  const updates = useUpdates(settings.updates);
   const [size, pageRef] = useSize();
   /** The setting that Settings opens at. */
   const [row, setRow] = useState<{ row: RowId } | null>(null);
@@ -161,6 +172,8 @@ export function App() {
     }
     return found;
   }, [box, isUnread, hiddenTabs]);
+  const unreadCount = counts.get(folderKey({ account: 'all', folder: 'inbox' })) ?? 0;
+  useEffect(() => setUnread(unreadCount), [unreadCount]);
   const marks = useMemo(
     () => accountMarks(box.accounts, settings.accounts, MODE_COLORS[modeOf(settings.mode, systemDark)]),
     [box, settings.accounts, settings.mode, systemDark],
@@ -218,7 +231,7 @@ export function App() {
     if (event.ctrlKey && event.key.toLowerCase() === 'f') {
       event.preventDefault();
       document.getElementById('search')?.focus();
-    } else if (event.key === 'Escape' && !event.defaultPrevented && reading && page === 'mail' && help === null) backToList();
+    } else if (event.key === 'Escape' && !event.defaultPrevented && reading && page === 'mail' && help === null && question === null && !closing) backToList();
   }
 
   // Keys work even when nothing in the page has focus.
@@ -443,7 +456,7 @@ export function App() {
       'reading',
       single ? 'Message' : 'Reading',
       selected ? (
-        <ReadingPane key={selected.id} account={marks[selected.accountId]!} conversation={selected} unreadIds={opened?.id === selected.id ? opened.unreadIds : []} />
+        <ReadingPane key={selected.id} account={marks[selected.accountId]!} conversation={selected} unreadIds={opened?.id === selected.id ? opened.unreadIds : []} frames={frames} askPictures={settings.pictures === 'ask' || selected.folder === 'spam'} />
       ) : (
         <div className="pane-empty">
           <p>Choose a message to read it here.</p>
@@ -509,7 +522,7 @@ export function App() {
             items={[
               { label: 'Compose', unavailable: LATER },
               { label: 'Settings', onSelect: () => openSettings(null) },
-              ...(closeWindow ? (['line', { label: 'Quit', onSelect: closeWindow }] satisfies MenuItem[]) : []),
+              ...(quit ? (['line', { label: 'Quit', onSelect: quit }] satisfies MenuItem[]) : []),
             ]}
           />
           <Menu label="View" items={viewItems} />
@@ -518,6 +531,7 @@ export function App() {
             label="Help"
             items={[
               { label: 'Keyboard shortcuts', onSelect: () => setHelp('keys') },
+              ...(updates ? [{ label: 'Check for updates', onSelect: updates.check }] : []),
               { label: 'About Heron', onSelect: () => setHelp('about') },
             ]}
           />
@@ -544,7 +558,7 @@ export function App() {
       </header>
       <div className="column" ref={pageRef}>
         {page === 'settings' ? (
-          <SettingsPage settings={settings} accounts={box.accounts} marks={marks} tabNames={TAB_NAMES} onChange={change} onClose={closeSettings} goTo={row} />
+          <SettingsPage settings={settings} accounts={box.accounts} marks={marks} tabNames={TAB_NAMES} updates={updates} onChange={change} onClose={closeSettings} goTo={row} />
         ) : (
           <main className="panes" aria-label="Mail" style={{ gridTemplate: gridTemplate(drawn, fit.sizes) }}>
             <h1 className="sr-only">Mail</h1>
@@ -553,9 +567,36 @@ export function App() {
         )}
       </div>
       <footer className="statusbar">
-        <span>Sample mail. Heron is not connected to any account.</span>
+        <span>
+          {/* Only updates are read aloud, and not the ordinary text that comes back after them. */}
+          <span role="status">{updates?.shows && updates.words}</span>
+          {!updates?.shows && 'Sample mail. Heron is not connected to any account.'}
+        </span>
+        {updates?.shows && (updates.action || updates.busy) && (
+          <button type="button" className="btn ghost" aria-disabled={updates.busy || undefined} onClick={updates.action?.run}>
+            {updates.action?.label ?? 'Working'}
+          </button>
+        )}
         <span>{conversations.length.toLocaleString('en-US')} conversations</span>
       </footer>
+      {question && frames && <LinkDialog question={question} onOpen={frames.open} onClose={() => setQuestion(null)} />}
+      {closing && tray && quit && (
+        <TrayDialog
+          onShown={tray.explained}
+          onRead={() => change({ trayExplained: true })}
+          onHidden={() => {
+            setClosing(false);
+            // Nobody could read words that were there only for a moment, so the next close shows them again.
+            tray?.explains(!saved.current.trayExplained);
+          }}
+          onCloseWindow={() => {
+            setClosing(false);
+            tray?.close();
+          }}
+          onQuit={quit}
+          onCancel={() => setClosing(false)}
+        />
+      )}
       {help && <HelpDialog topic={help} onClose={() => setHelp(null)} />}
     </div>
   );

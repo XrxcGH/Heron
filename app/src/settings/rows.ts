@@ -1,7 +1,7 @@
 import type { Settings } from './settings';
 
 /** One row of the Settings page. The search box in the window finds the same titles and words. */
-export type RowId = keyof Settings;
+export type RowId = Exclude<keyof Settings, 'trayExplained'>;
 
 export const ROWS: Record<RowId, { title: string; about: string; words: string }> = {
   mode: {
@@ -48,6 +48,16 @@ export const ROWS: Record<RowId, { title: string; about: string; words: string }
     title: 'Message list',
     about: 'What each row shows. Account marks and names appear where accounts are combined.',
     words: 'preview snippet stripe rows details',
+  },
+  pictures: {
+    title: 'Pictures in messages',
+    about: 'Loading a picture can tell the sender that you opened a message. In Spam, Heron always asks first.',
+    words: 'images remote tracking privacy load block',
+  },
+  updates: {
+    title: 'Updates',
+    about: 'Heron gets updates from its releases on GitHub, and never restarts by itself.',
+    words: 'version upgrade new install automatic',
   },
   layout: {
     title: 'Layout',

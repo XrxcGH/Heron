@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["app/src-tauri", "crates/core", "crates/store"]
+members = ["app/src-tauri", "crates/core", "crates/net", "crates/store"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -9,3 +9,13 @@ unsafe_code = "forbid"
 lto = true
 strip = true
 codegen-units = 1
+
+# The tests of the cleaner limit how long hard messages may take. Without this, they come too close to that on a slow computer.
+[profile.test.package]
+heron-core.opt-level = 1
+ammonia.opt-level = 1
+html5ever.opt-level = 1
+markup5ever.opt-level = 1
+tendril.opt-level = 1
+url.opt-level = 1
+idna.opt-level = 1

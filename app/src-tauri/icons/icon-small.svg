@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <clipPath id="tile"><rect width="512" height="512" rx="112"/></clipPath>
+  <!-- icon.svg for 16 and 24 pixels: the same bird and margins, with a thicker crest and bill, and no eye. -->
+  <g clip-path="url(#tile)">
+    <rect width="512" height="512" fill="#2b2b2b"/>
+    <g transform="translate(56 56) scale(0.9569378) translate(-62 -76)">
+      <path d="M290 88 L480 150 V172 L290 196 Z" fill="#ff8a3d"/>
+      <path d="M284 76 A64 64 0 0 1 322 191.5 C314 200 316 212 324 224 C378 296 366 376 316 428 C294 452 284 478 284 512 V560 H112 V512 C112 420 160 380 218 338 C258 308 266 270 238 238 C222 218 214 204 212 188 C150 172 108 172 62 190 V160 C140 124 248 76 284 76 Z" fill="#ffffff"/>
+    </g>
+  </g>
+</svg>

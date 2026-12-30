@@ -3,6 +3,8 @@
   min-height: 0;
   overflow: hidden auto;
   contain: strict;
+  container: message-list / inline-size;
+  font-size: var(--t-body);
 }
 .message-list:focus-visible {
   box-shadow: inset 0 0 0 2px var(--accent);
@@ -16,7 +18,7 @@
   position: absolute;
   inset: 0 0 auto;
   display: grid;
-  grid-template: auto auto auto / minmax(0, max-content) auto minmax(max-content, 1fr);
+  grid-template: auto auto auto / minmax(0, 1fr);
   align-content: center;
   align-items: center;
   column-gap: var(--space-2);
@@ -24,7 +26,6 @@
   padding: 0 var(--space-4);
   border-bottom: 1px solid var(--border);
   color: var(--text-2);
-  font-size: var(--t-body);
   line-height: 1.5;
   cursor: default;
 }
@@ -33,6 +34,20 @@
 }
 .row[aria-selected='true'] {
   background: var(--accent-soft);
+}
+.row-top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+/* The sender gives way first, down to a width that still tells who it is. After that, the account's name does. */
+.row-top > .row-from {
+  flex: 0 1000 auto;
+  min-width: calc(64px * var(--text-scale));
+}
+.row-count {
+  flex: none;
 }
 .row.unread .row-from,
 .row.unread .row-subject {
@@ -46,22 +61,32 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-/* Placed by hand, because a single message has no count before it. */
 .row-marks {
   display: flex;
-  grid-column: 3;
+  flex: 1 1 auto;
   justify-content: flex-end;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
   color: var(--muted);
 }
+.row-marks:empty {
+  display: none;
+}
+.row-date {
+  flex: none;
+  margin-left: auto;
+}
+/* Only the account's name can become shorter. */
+.row-marks > * {
+  flex: none;
+}
 .row-marks .icon {
   width: calc(14px * var(--text-scale));
   height: calc(14px * var(--text-scale));
 }
-.row-account {
-  flex: none;
+.row-marks > .row-account {
+  flex: 0 1 auto;
   max-width: calc(96px * var(--text-scale));
   color: var(--text-2);
   font-size: var(--t-hint);
@@ -84,12 +109,6 @@
   content: '';
   vertical-align: calc(1px * var(--text-scale));
 }
-.row-subject,
-.row-snippet {
-  grid-column: 1 / -1;
-  /* A long line must not widen the columns above it. */
-  contain: inline-size;
-}
 .row-snippet {
   color: var(--muted);
 }
@@ -97,9 +116,65 @@
   display: none;
 }
 
+/* Just enough for all of the marks on the top line. They stand closer, so that text with wide spacing has room too. */
+@container message-list (21.5em <= width < 23em) {
+  .row-top,
+  .row-marks {
+    gap: var(--space-1);
+  }
+}
+
+/* Too narrow for all of the marks on the top line, whatever the date is. They move beside the subject, where the tile alone stands for
+   the account. The name stays for a screen reader. An em is the size of the text in a row. */
+@container message-list (width < 21.5em) {
+  .row {
+    grid-template: auto auto auto / minmax(0, max-content) auto minmax(max-content, 1fr) max-content;
+    column-gap: 0;
+  }
+  /* Nothing else here can give way. */
+  .row-top > .row-from {
+    min-width: 0;
+  }
+  /* Not a gap, so that a part that is missing takes no space. */
+  .row-count,
+  .row-date,
+  .row-marks {
+    margin-left: var(--space-2);
+  }
+  .row-top {
+    display: contents;
+  }
+  .row-date {
+    grid-column: 3 / -1;
+    justify-self: end;
+  }
+  .row-marks {
+    grid-area: 2 / 4;
+  }
+  .row-marks > .row-account {
+    position: absolute;
+    width: 1px;
+    clip-path: inset(50%);
+  }
+  /* A long line must not widen the columns above it. */
+  .row-subject,
+  .row-snippet {
+    contain: inline-size;
+  }
+  .row-subject {
+    grid-area: 2 / 1 / auto / 4;
+  }
+  .row-snippet {
+    grid-column: 1 / -1;
+  }
+}
+
 /* A long subject gives way. The list is this wide only where all of it has room. */
 .wide .row {
-  grid-template: auto / calc(180px * var(--text-scale)) calc(24px * var(--text-scale)) minmax(0, max-content) minmax(calc(96px * var(--text-scale)), 1fr) max-content;
+  grid-template: auto / calc(180px * var(--text-scale)) calc(24px * var(--text-scale)) minmax(0, max-content) minmax(calc(96px * var(--text-scale)), 1fr) max-content max-content;
+}
+.wide .row-top {
+  display: contents;
 }
 .wide .row-from {
   grid-column: 1;
@@ -109,11 +184,11 @@
 }
 .wide .row-subject,
 .wide .row-snippet,
-.wide .row-marks {
+.wide .row-marks,
+.wide .row-date {
   grid-row: 1;
 }
 .wide .row-subject {
-  contain: none;
   grid-column: 3;
 }
 .wide .row-snippet {
@@ -121,4 +196,7 @@
 }
 .wide .row-marks {
   grid-column: 5;
+}
+.wide .row-date {
+  grid-column: 6;
 }

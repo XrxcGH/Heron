@@ -32,3 +32,4 @@ PNG
 Dependabot
 SQLCipher
 LibTomCrypt
+MPL

@@ -185,6 +185,58 @@ blockquote {
   border-left: 3px solid var(--border-strong);
   color: var(--text-2);
 }
+.message-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  border-radius: var(--radius-sm);
+}
+.message-pictures {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin-bottom: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+.message-pictures p {
+  flex: 1 1 20em;
+  margin: 0;
+  font-size: var(--t-body);
+}
+.message-pictures .btn {
+  flex: none;
+  margin: 0;
+}
+/* Where a browser shows it too. */
+.link-address {
+  position: fixed;
+  z-index: var(--layer-hint);
+  bottom: 0;
+  left: 0;
+  max-width: 100%;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: 0 var(--radius-sm) 0 0;
+  background: var(--panel);
+  color: var(--text);
+  font-size: var(--t-hint);
+  overflow-wrap: anywhere;
+}
+/* While a pane is dragged, so that it can be dropped on a message too. */
+[data-dragging] .message-frame {
+  pointer-events: none;
+}
+.link-sites dd,
+.link-whole {
+  overflow-wrap: anywhere;
+}
+.link-whole {
+  user-select: all;
+}
 .reading-actions {
   display: flex;
   flex-wrap: wrap;

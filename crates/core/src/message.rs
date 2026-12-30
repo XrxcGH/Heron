@@ -150,6 +150,17 @@ pub fn content(headers: &[u8], body: &[u8]) -> Vec<u8> {
     }
 }
 
+/// What a part says it is, in lowercase, such as `text/html`.
+pub(crate) fn kind(headers: &[u8]) -> String {
+    let message = parser().parse_headers(headers);
+    let kind = message
+        .as_ref()
+        .and_then(|message| message.root().root_part().content_type());
+    kind.map_or_else(String::new, |kind| {
+        format!("{}/{}", kind.ctype(), kind.subtype().unwrap_or("")).to_lowercase()
+    })
+}
+
 /// The text of a part, from its headers and its body as it was sent. For the first part, give the headers of the message.
 pub fn text(headers: &[u8], body: &[u8]) -> Text {
     let raw = [headers, body].concat();
@@ -605,12 +616,12 @@ fn usable_id(id: &str) -> Option<String> {
 }
 
 /// Characters that nobody sees. Some change the order in which text is shown, so that a program looks like a picture.
-fn hidden(c: char) -> bool {
+pub(crate) fn hidden(c: char) -> bool {
     matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
 }
 
 /// Characters that nobody sees, and that names in some languages need.
-fn joiner(c: char) -> bool {
+pub(crate) fn joiner(c: char) -> bool {
     matches!(c, '\u{200c}' | '\u{200d}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{fff0}'..='\u{fffb}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0080}'..='\u{e0fff}')
 }
 

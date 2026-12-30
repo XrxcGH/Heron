@@ -42,6 +42,8 @@ const CASES = {
   'text-overlap': ['<div style="position:relative;height:30px"><span style="position:absolute;left:0">First words</span><span style="position:absolute;left:20px">Second words</span></div>', '<div style="position:relative;height:30px"><span style="position:absolute;left:0">First words</span><span style="position:absolute;left:20px;background:#fff;z-index:1">Second words on top</span></div>'],
   'placeholder-text': ['<p>Hello undefined</p>', '<p>Hello there</p>'],
   'text-size': ['<p style="font-size:9px">Tiny</p>', '<p style="font-size:11px">Small</p>'],
+  'whole-text-size': ['<p style="font-size:13.5px">Blurry</p>', '<p style="font-size:13px">Sharp</p>'],
+  'control-covered': ['<button>Save this</button><div style="position:absolute;left:0;top:0;width:30px;height:32px;background:#fff"></div>', '<button>Save this</button>'],
   'padding-sides': ['<button style="padding:0 12px 0 4px">Save</button>', '<button>Save</button>'],
   'padding-ends': ['<button style="height:auto;padding:4px 12px 10px">Save</button>', '<button style="height:auto;padding:6px 12px">Save</button>'],
   'center-sideways': [`<button style="width:40px;padding:0;display:flex;align-items:center">${icon('margin-left:3px')}</button>`, `<button style="width:40px;padding:0;display:flex;align-items:center;justify-content:center">${icon()}</button>`],
@@ -65,6 +67,27 @@ for (const [rule, [bad, good]] of Object.entries(CASES)) {
     assert.deepEqual(await rulesFor(good), [], 'a clean example was refused');
   });
 }
+
+test('the open list of a search box may cover what is under it, and a closed one may not', async () => {
+  const search = (open) =>
+    `<div style="position:relative"><input role="combobox" aria-label="Find" aria-expanded="${open}" aria-controls="list" style="height:32px;border:1px solid #666"><div style="position:absolute;top:32px;left:0;width:300px;height:60px;background:#fff"><div id="list" role="listbox" aria-label="Results"><div role="option" style="height:32px">Row</div></div></div></div><button>Save this</button>`;
+  assert.ok(!(await rulesFor(search(true))).includes('control-covered'));
+  assert.ok((await rulesFor(search(false))).includes('control-covered'));
+});
+
+test('a covered control is found in a dialog, under a wide edge, and beside an ordinary one', async () => {
+  const over = 'position:absolute;left:0;top:0;width:30px;height:32px;background:#fff';
+  const dialog = (inner) => `<div role="dialog" aria-modal="true" aria-label="Ask" style="position:fixed;left:200px;top:100px;width:200px;height:100px;background:#fff">${inner}</div>`;
+  const edge = (style) => `<div role="separator" aria-label="Edge" style="position:absolute;top:0;height:200px;${style}"></div>`;
+  const found = async (html) => (await rulesFor(html)).includes('control-covered');
+  assert.ok(await found(dialog(`<button>Save this</button><div style="${over}"></div>`)));
+  assert.ok(!(await found(`<button style="position:absolute;left:210px;top:110px">Save this</button>${dialog('Text')}`)));
+  assert.ok(await found(`<button>Save this</button>${edge('left:0;width:30px')}`));
+  const thin = '<style>[role=separator]::after{content:"";position:absolute;inset:0 -5px}</style>';
+  const beside = (inner) => `${thin}<button style="position:absolute;left:41px">Save this</button>${edge('left:40px;width:1px')}${inner}`;
+  assert.ok(!(await found(beside(''))));
+  assert.ok(await found(beside('<div style="position:absolute;left:100px;top:0;width:40px;height:32px;background:#fff"></div>')));
+});
 
 test('an allowed exception needs a reason', async () => {
   assert.deepEqual(await rulesFor('<button data-ui-ok="padding-sides: room for a check mark" style="padding:0 12px 0 4px">Save</button>'), []);
@@ -115,12 +138,26 @@ test('comments and interface text are found in code', () => {
 
 test('the release gate wants every rule checked for this very app', () => {
   const items = [{ id: 'X1', by: 'person', text: 'x' }, { id: 'X2', by: 'test', text: 'y', when: 'sending' }, { id: 'X3', by: 'script', text: 'z' }];
-  assert.deepEqual(gateProblems({ app: 'a', rules: { X1: 'pass', X2: 'not built: sending' } }, 'a', items), []);
-  assert.equal(gateProblems({ app: 'b', rules: { X1: 'pass', X2: 'pass' } }, 'a', items).length, 1);
-  assert.equal(gateProblems({ app: 'a', rules: { X1: 'not built: later', X2: '' } }, 'a', items).length, 2);
+  const approvals = { developer: 'approved a', auditor: 'approved a' };
+  assert.deepEqual(gateProblems({ app: 'a', approvals, rules: { X1: 'pass', X2: 'not built: sending' } }, 'a', items), []);
+  assert.equal(gateProblems({ app: 'b', approvals, rules: { X1: 'pass', X2: 'pass' } }, 'a', items).length, 1);
+  assert.equal(gateProblems({ app: 'a', approvals, rules: { X1: 'not built: later', X2: '' } }, 'a', items).length, 2);
+});
+
+test('the release gate wants both approvals of this very app', () => {
+  const both = { developer: 'approved a', auditor: 'approved a' };
+  const count = (approvals, app = 'a') => gateProblems({ app, approvals, rules: {} }, app, []).length;
+  assert.equal(count(both), 0);
+  assert.equal(count(undefined), 2);
+  assert.equal(count({ developer: 'no', auditor: 'no' }), 2);
+  for (const who of ['developer', 'auditor']) for (const wrong of ['', 'no', 'approved', 'approved b']) assert.equal(count({ ...both, [who]: wrong }), 1, `${who}: ${wrong}`);
+  // The app changed after they approved it.
+  assert.equal(count(both, 'b'), 2);
 });
 
 test('a change to any file the app is built from makes a release record out of date', () => {
+  // It decides how lines end in the files that ship.
+  assert.ok(SOURCES.includes('.gitattributes'));
   const repo = mkdtempSync(join(tmpdir(), 'gate-'));
   const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=none', ...args], { stdio: 'pipe' });
   const save = (name, text) => {

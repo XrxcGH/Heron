@@ -13,6 +13,10 @@ An open-source desktop email app for people with several accounts from different
 
 [The design](https://github.com/XrxcGH/Heron/wiki/Design) covers the first version, and [the feature plan](https://github.com/XrxcGH/Heron/wiki/Feature-plan) covers what follows.
 
+## Closing the window
+
+Heron keeps running after its window closes, so that mail can keep arriving. Its icon is in the tray beside the clock, or behind the small arrow there. Click the icon to open the window again. To stop Heron, right-click the icon and choose Quit, or use the File menu.
+
 ## Build it
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).

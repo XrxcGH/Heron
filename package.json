@@ -15,6 +15,7 @@
     "typecheck": "tsc -p app",
     "test:scripts": "node --test \"scripts/*.test.mjs\"",
     "test": "npm run test:scripts && vitest run --config app/vitest.config.ts",
+    "test:app": "node scripts/test-app.mjs",
     "check:text": "node scripts/check-text.mjs",
     "check:source": "node ui-audit/check-source.mjs",
     "check:release": "node ui-audit/release-gate.mjs",

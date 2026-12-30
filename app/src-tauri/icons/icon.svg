@@ -1,6 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <rect width="1024" height="1024" rx="224" fill="#2b2b2b"/>
-  <rect x="128" y="320" width="640" height="512" rx="64" fill="#ffffff"/>
-  <path d="M128 352 L416 608 L800 256" fill="none" stroke="#2b2b2b" stroke-width="80" stroke-linejoin="round"/>
-  <path d="M640 192 H896 V448 Z" fill="#ff8a3d" stroke="#2b2b2b" stroke-width="48" paint-order="stroke"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 512 512">
+  <clipPath id="tile"><rect width="512" height="512" rx="112"/></clipPath>
+  <g clip-path="url(#tile)">
+    <rect width="512" height="512" fill="#2b2b2b"/>
+    <!-- 400 wide from tip to tip, so the crest, the head, and the bill are each 56 from their edge. -->
+    <g transform="translate(56 56) scale(0.9569378) translate(-62 -76)">
+      <path d="M300 100 L480 160 L300 176 Z" fill="#ff8a3d"/>
+      <!-- The head is part of a circle. The crest leaves the top of it along the tangent, bent as much as the circle is. -->
+      <path d="M288 76 A56 56 0 0 1 316 180.5 C297 191.5 293 208 304 222 C362 296 352 372 300 424 C276 448 268 476 268 512 V560 H128 V512 C128 420 176 384 232 344 C280 310 288 268 252 232 C232 212 222 190 222 168 C222 151 209 143 192 138.5 C152 128.1 106 142 62 158 C140 118.9 248 76 288 76 Z" fill="#ffffff"/>
+      <circle cx="302" cy="126" r="11" fill="#2b2b2b"/>
+    </g>
+  </g>
 </svg>

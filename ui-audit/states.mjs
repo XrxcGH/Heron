@@ -1,4 +1,8 @@
 // Puts the app into each state worth measuring. Everything is found by role and name, never by class.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { SETTINGS_KEY } from './limits.mjs';
+
 const settle = (page) =>
   page.evaluate(async () => {
     await document.fonts.ready;
@@ -10,6 +14,43 @@ const settle = (page) =>
 const LONG = 'Rindfleischetikettierungsueberwachungsaufgabenuebertragungsgesetz'.repeat(3);
 /** Text that breaks layouts: no spaces, right to left, stacked marks, emoji, and huge numbers. */
 const HARD = [LONG, 'مرحبا بالعالم، هذه رسالة طويلة جدا لاختبار الاتجاه من اليمين إلى اليسار', '👩‍👩‍👧‍👦🏳️‍🌈👍🏽'.repeat(12), 'Ấẵỗ gjpqy ÅÇĢ', '9,999,999,999'];
+
+const MISLEADING = { address: `https://${'accounts.'.repeat(6)}example.net/sign-in?from=mail`, names: 'bank.example.com', unknown: false };
+
+/** Stands in for the part of the app that cleans messages, which a plain browser does not have. Runs in the page, before the app. */
+function standIn(document_) {
+  if (window !== top) return;
+  const calls = [];
+  const heard = new Map();
+  let id = 0;
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+    transformCallback(call) {
+      calls.push(call);
+      return calls.length - 1;
+    },
+    async invoke(command, values) {
+      if (command === 'show_message') return { id: ++id, address: document_, links: ['https://example.net/plan'], waiting: !values.pictures, plain: false };
+      if (command === 'choose_updates') return { is: 'unknown' };
+      if (command === 'plugin:event|listen') heard.set(values.event, calls[values.handler]);
+      return 0;
+    },
+  };
+  window.__tell = async (event, payload) => {
+    // The page starts to listen a moment after it shows.
+    for (const end = Date.now() + 10_000; !heard.has(event); await new Promise((done) => setTimeout(done, 20))) if (Date.now() > end) throw new Error(`The page never listened for "${event}".`);
+    heard.get(event)({ event, id: 0, payload });
+  };
+}
+
+/** A message in a frame says how tall it is, and which link is under the pointer. */
+const FRAME = `data:text/html,${encodeURIComponent('<!doctype html><html lang="en"><title>Message</title><body style="margin:0;font:14px/20px Arial"><p>Hello</p><script>parent.postMessage({ height: 300 }, "*"); parent.postMessage({ link: "https://example.net/plan" }, "*")</script>')}`;
+
+const source = (path) => readFileSync(join(import.meta.dirname, '..', 'app', path), 'utf8');
+/** Plain text with a link and an open quote, with the styles that Heron gives every message. `root` has the look of the app. */
+const messageText = (root) =>
+  `data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html><html lang="en" ${root}><title>Message</title><style>${source('src/theme/tokens.css')}${source('src-tauri/src/frame.css')}</style><body><heron-box style="display:block"><div class="heron-text">Hello Ana,\n\nthe plan is at <a href="https://example.net/plan">example.net/plan</a>.\n\n<details class="heron-quoted" open><summary>Quoted text</summary><blockquote type="cite">When is it ready?\n<blockquote type="cite">Soon.</blockquote></blockquote></details></div></heron-box></body></html>`)}`;
 
 /** Runs `visit(name)` in each state. */
 export async function eachState(page, reload, visit) {
@@ -79,6 +120,14 @@ export async function eachState(page, reload, visit) {
   }, HARD);
   await state('hard text');
 
+  // Words about half as long again, as in many other languages.
+  await open();
+  await page.evaluate(() => {
+    const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) if (/\p{L}{3}/u.test(n.data) && !n.parentElement.closest('script, style, svg')) n.data = n.data.replace(/\p{L}{3,}(?=\P{L}*$)/u, (word) => `${word} ${'mnoe '.repeat(Math.ceil((n.data.length * 0.4) / 5)).trim()}`);
+  });
+  await state('longer words');
+
   // What people who need more room between letters and lines set for themselves (WCAG 1.4.12).
   await open();
   const spacing = await page.addStyleTag({ content: '* { line-height: 1.5 !important; letter-spacing: 0.12em !important; word-spacing: 0.16em !important }' });
@@ -93,6 +142,66 @@ export async function eachState(page, reload, visit) {
     await find.fill('zzqx');
     await state('settings: nothing found');
   }
+  await frameStates(page, open, state);
+}
+
+/** The states that need a message in a frame. Always last, because the stand-in stays. */
+async function frameStates(page, open, state) {
+  await page.addInitScript(standIn, FRAME);
+  await page.evaluate((key) => localStorage.setItem(key, JSON.stringify({ ...JSON.parse(localStorage.getItem(key)), pictures: 'ask' })), SETTINGS_KEY);
+  await open();
+  await page.getByRole('tab', { name: /Newsletters/ }).click();
+  await page.getByRole('option', { name: /What to plant this month/ }).first().click();
+  await page.getByRole('button', { name: 'Show pictures' }).first().waitFor();
+  await page.locator('.link-address').first().waitFor();
+  await state('message in a frame');
+  for (const [name, question] of [
+    ['misleading link', MISLEADING],
+    ['mail address', { address: 'mailto:ana@example.com', names: null, unknown: false }],
+    ['mail link without an address', { address: 'mailto:?subject=Hello', names: null, unknown: false }],
+    ['link that cannot open', { address: 'https://odd.example.net/', names: null, unknown: true }],
+  ]) {
+    await page.evaluate((q) => window.__tell('link', q), question);
+    await page.getByRole('dialog').waitFor();
+    await state(`dialog: ${name}`);
+    if (name === 'mail address') {
+      for (const [after, works, said] of [['copied', true, 'Copied.'], ['not copied', false, 'did not allow copying']]) {
+        await page.evaluate((ok) => {
+          navigator.clipboard.writeText = () => (ok ? Promise.resolve() : Promise.reject(new Error('no')));
+        }, works);
+        await page.getByRole('button', { name: 'Copy address' }).click();
+        await page.getByRole('status').filter({ hasText: said }).waitFor();
+        await state(`dialog: mail address, ${after}`);
+      }
+    }
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog').waitFor({ state: 'detached' });
+  }
+  await open();
+  await page.evaluate(() => window.__tell('closing', null));
+  await page.getByRole('dialog', { name: 'Heron keeps running' }).waitFor();
+  await state('dialog: the first close');
+  // An update, in the status bar and in Settings.
+  await open();
+  const update = (is) => page.evaluate((progress) => window.__tell('update', progress), { is, version: '10.20.30-beta.40' });
+  await update('offered');
+  await page.getByRole('button', { name: 'Download', exact: true }).waitFor();
+  await state('update offered');
+  await page.getByRole('button', { name: 'Download', exact: true }).click();
+  await update('downloading');
+  await state('update downloading');
+  await update('broken');
+  await state('update broken');
+  await update('refused');
+  await state('update refused');
+  await openSettings(page);
+  await page.getByRole('radiogroup', { name: 'Updates' }).scrollIntoViewIfNeeded();
+  await update('ready');
+  await state('settings: update ready');
+  // Alone, because the checks cannot look into a frame.
+  const root = await page.evaluate(() => ['data-theme', 'style'].map((name) => `${name}="${(document.documentElement.getAttribute(name) ?? '').replaceAll('"', "'")}"`).join(' '));
+  await page.goto(messageText(root));
+  await state('text of a message');
 }
 
 export async function openSettings(page) {

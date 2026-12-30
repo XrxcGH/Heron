@@ -5,10 +5,11 @@
 }
 .topbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-3);
   min-height: var(--bar-h);
-  padding: 0 var(--space-3);
+  padding: var(--space-1) var(--space-3);
   border-bottom: 1px solid var(--border);
   background: var(--bg-2);
   container: topbar / inline-size;
@@ -30,7 +31,7 @@
 }
 .menu-list {
   position: absolute;
-  z-index: 20;
+  z-index: var(--layer-menu);
   top: calc(100% + 4px);
   left: 0;
   width: max-content;
@@ -98,14 +99,19 @@
   flex: 0 1 min(520px, 100% - 2 * (270px * var(--text-scale) + var(--space-3)));
   min-width: 0;
 }
-/* Without room for that, the search box takes all the space there is. */
+/* Without room for that, the search box takes all the space there is. When that is too little, it gets a line of its own. */
 @container topbar (max-width: 54em) {
   .menus,
   .topbar-end {
     flex: none;
   }
+  .menus {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
   .search {
-    flex: 1;
+    flex: 1 1 7em;
   }
 }
 .search > .icon {
@@ -132,7 +138,7 @@
 }
 .search-results {
   position: absolute;
-  z-index: 20;
+  z-index: var(--layer-menu);
   top: calc(100% + 4px);
   left: 0;
   /* Wide enough to read when the box itself is not. */
@@ -193,6 +199,7 @@
 }
 /* When the tabs do not all fit, the others keep their icon and count, and then only their icon. Widths follow the text size. */
 @container list (max-width: 32.5em) {
+  /* ui-ok: can move things: only the chosen tab has room for its name */
   .tabs [aria-selected='false'] .tab-name {
     position: absolute;
     width: 1px;
@@ -203,6 +210,7 @@
 }
 @container list (max-width: 20em) {
   /* The account's letter and edge still show which one it is. */
+  /* ui-ok: can move things: only the chosen tab has room for its count */
   .row-account,
   .tabs [aria-selected='false'] .count {
     position: absolute;
@@ -273,7 +281,7 @@
 
 .splitter {
   position: relative;
-  z-index: 5;
+  z-index: var(--layer-divider);
   flex: none;
   background: var(--border);
   touch-action: none;
@@ -353,8 +361,9 @@
 
 .statusbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-4);
+  gap: 0 var(--space-4);
   min-height: var(--status-h);
   padding: 0 var(--space-3);
   border-top: 1px solid var(--border);
@@ -362,9 +371,15 @@
   color: var(--muted);
   font-size: var(--t-hint);
 }
-.statusbar span:last-child {
+.statusbar > span:last-child {
   flex: none;
   margin-left: auto;
+}
+/* Inside the button, because the window ends right below it. */
+.statusbar .btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  box-shadow: none;
 }
 
 dialog {
@@ -389,6 +404,11 @@ dialog .btn {
   flex: none;
   align-self: flex-start;
 }
+.dialog-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
 dialog::backdrop {
   background: var(--overlay);
 }
@@ -412,7 +432,7 @@ dialog dd {
 @media (max-width: 760px) {
   .topbar {
     gap: var(--space-1);
-    padding: 0 var(--space-1);
+    padding: var(--space-1);
   }
   .menus .btn {
     padding: 0 var(--space-1);

@@ -11,6 +11,10 @@ export const CORNERS = ['square', 'soft', 'round'] as const;
 export const HIDEABLE_TABS = ['updates', 'newsletters', 'promotions'] as const satisfies Tab[];
 /** How many sample conversations to show. Goes away in Stage 2, with the sample mail. */
 export const SAMPLE_SIZES = [2_000, 100_000] as const;
+/** Whether pictures from the internet show at once. In Spam they always wait for a click. */
+export const PICTURES = ['show', 'ask'] as const;
+/** What Heron does when a newer version is out. */
+export const UPDATES = ['auto', 'ask', 'never'] as const;
 export const PATTERN_COUNT = 8;
 
 export type Mode = (typeof MODES)[number];
@@ -29,8 +33,12 @@ export type Settings = {
   hiddenTabs: Tab[];
   /** What a row in the message list shows. */
   list: { preview: boolean; edges: boolean; accountName: boolean };
+  pictures: (typeof PICTURES)[number];
+  updates: (typeof UPDATES)[number];
   layout: Layout;
   sampleSize: (typeof SAMPLE_SIZES)[number];
+  /** Whether the person was told that Heron keeps running in the tray. Not a choice, so Settings does not show it. */
+  trayExplained: boolean;
 };
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -43,8 +51,11 @@ export const DEFAULT_SETTINGS: Settings = {
   accounts: {},
   hiddenTabs: [],
   list: { preview: true, edges: true, accountName: true },
+  pictures: 'show',
+  updates: 'auto',
   layout: DEFAULT_LAYOUT,
   sampleSize: 2_000,
+  trayExplained: false,
 };
 
 const KEY = 'heron.settings';
@@ -88,8 +99,11 @@ export function parseSettings(raw: string | null): Settings {
     accounts: parseLooks(v.accounts),
     hiddenTabs: Array.isArray(v.hiddenTabs) ? HIDEABLE_TABS.filter((tab) => (v.hiddenTabs as unknown[]).includes(tab)) : d.hiddenTabs,
     list: { preview: flag('preview'), edges: flag('edges'), accountName: flag('accountName') },
+    pictures: oneOf(PICTURES, v.pictures, d.pictures),
+    updates: oneOf(UPDATES, v.updates, d.updates),
     layout: parseLayout(v.layout),
     sampleSize: oneOf(SAMPLE_SIZES, v.sampleSize, d.sampleSize),
+    trayExplained: v.trayExplained === true,
   };
 }
 

@@ -1,0 +1,33 @@
+[package]
+name = "heron-net"
+version = "0.1.0-alpha.1"
+description = "Everything in Heron that uses the network"
+authors = ["Heron contributors"]
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+aws-lc-rs = "1"
+base64 = "0.22"
+hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
+psl = "2"
+quick-xml = "0.43"
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+url = "2"
+webpki-root-certs = "1"
+zeroize = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

@@ -3,6 +3,7 @@ import { flushSync } from 'react-dom';
 import { defaultLook, PATTERNS, type AccountMarks } from '../mail/marks';
 import type { Account, Tab } from '../mail/types';
 import { Icon } from '../shell/Icon';
+import type { UpdateState } from '../updates/updates';
 import { ACCENTS } from '../theme/color';
 import {
   CORNERS,
@@ -11,8 +12,10 @@ import {
   FONTS,
   HIDEABLE_TABS,
   MODES,
+  PICTURES,
   SAMPLE_SIZES,
   TEXT_SIZES,
+  UPDATES,
   type AccountLook,
   type Settings,
 } from './settings';
@@ -24,6 +27,7 @@ type Props = {
   accounts: Account[];
   marks: AccountMarks;
   tabNames: Record<Tab, string>;
+  updates: UpdateState | null;
   onChange(change: Partial<Settings>): void;
   onClose(): void;
   /** The setting to go to, when the page was opened to find one. */
@@ -31,13 +35,14 @@ type Props = {
 };
 
 const capital = (text: string) => text[0]!.toUpperCase() + text.slice(1);
+const UPDATE_NAMES: Record<Settings['updates'], string> = { auto: 'Install automatically', ask: 'Tell me first', never: 'Never check' };
 const FONT_NAMES: Record<Settings['font'], string> = { hyperlegible: 'Easy to read', system: 'System', serif: 'Serif' };
 
 type Row = { id: RowId; /** More words that find it. */ words?: string; control: ReactNode; stacked?: boolean };
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-export function SettingsPage({ settings, accounts, marks, tabNames, onChange, onClose, goTo }: Props) {
+export function SettingsPage({ settings, accounts, marks, tabNames, updates, onChange, onClose, goTo }: Props) {
   const [query, setQuery] = useState('');
   const [asking, setAsking] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -195,6 +200,35 @@ export function SettingsPage({ settings, accounts, marks, tabNames, onChange, on
           ),
         },
         {
+          id: 'pictures',
+          control: (
+            <Choice
+              label="Pictures in messages"
+              options={PICTURES}
+              value={settings.pictures}
+              name={(option) => (option === 'show' ? 'Show' : 'Ask each time')}
+              onChange={(pictures) => onChange({ pictures })}
+            />
+          ),
+        },
+        {
+          id: 'updates',
+          control: (
+            <div className="updates">
+              <Choice label="Updates" options={UPDATES} value={settings.updates} name={(option) => UPDATE_NAMES[option]} onChange={(choice) => onChange({ updates: choice })} />
+              {updates && (
+                <div className="updates-now">
+                  {/* The status bar says it when it shows it. */}
+                  <p role={updates.shows ? undefined : 'status'}>{updates.words}</p>
+                  <button type="button" className="btn" aria-disabled={updates.busy || undefined} onClick={() => !updates.busy && (updates.action?.run ?? updates.check)()}>
+                    {updates.action?.label ?? 'Check now'}
+                  </button>
+                </div>
+              )}
+            </div>
+          ),
+        },
+        {
           id: 'layout',
           control: null,
         },
@@ -279,7 +313,7 @@ export function SettingsPage({ settings, accounts, marks, tabNames, onChange, on
                 type="button"
                 className="btn"
                 onClick={() => {
-                  onChange(DEFAULT_SETTINGS);
+                  onChange({ ...DEFAULT_SETTINGS, trayExplained: settings.trayExplained });
                   ask(false);
                 }}
               >
