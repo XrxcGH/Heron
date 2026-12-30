@@ -201,8 +201,8 @@ const Row = memo(function Row(props: RowProps) {
             </span>
           )}
           {account && <span className={show.accountName ? 'row-account cut' : 'sr-only'}>{account.name} </span>}
-          <span className="row-date">{shortDate(latest.date, now)}</span>
         </span>
+        <span className="row-date">{shortDate(latest.date, now)}</span>
       </span>
       <span className="row-subject cut">{subject}</span>
       <span className="row-snippet cut">{latest.body.join(' ')}</span>
