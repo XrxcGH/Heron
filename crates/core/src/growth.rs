@@ -16,35 +16,68 @@ use std::{
 
 /// Browsers show about 500 levels.
 const DEEPEST: usize = 500;
-/// How many tags may be made that are not in the message.
-const MOST_REPEATED: usize = 500_000;
-/// How many bytes their attributes may have together.
-const MOST_BYTES: usize = 50_000_000;
+/// How many tags and attributes may be made that are not in the message.
+const MOST_REPEATED: usize = 100_000;
+/// How many bytes longer the attributes may be than the message.
+const MOST_BYTES: usize = 5_000_000;
 /// How many bytes the library may read again while it writes the text. This takes about a second.
 const MOST_REREAD: usize = 10_000_000_000;
 /// How many bytes are read between two looks at the tree.
 const STEP: usize = 1024;
 
-pub fn too_much(html: &str) -> bool {
+/// How much more the texts of a message may still make, all together.
+pub struct Growth {
+    repeated: usize,
+    pub bytes: usize,
+    reread: usize,
+}
+
+impl Default for Growth {
+    fn default() -> Growth {
+        Growth {
+            repeated: MOST_REPEATED,
+            bytes: MOST_BYTES,
+            reread: MOST_REREAD,
+        }
+    }
+}
+
+/// Takes what this text makes from what is left. A text that is too much leaves nothing for others to make.
+pub fn too_much(html: &str, growth: &mut Growth) -> bool {
     let name = QualName::new(None, ns!(html), local_name!("div"));
     let mut parser = parse_fragment(Tree::default(), ParseOpts::default(), name, vec![], false);
-    // No tag is shorter.
-    let most = html.len() / 3 + MOST_REPEATED;
+    // No tag has fewer than 3 bytes, and no attribute fewer than 2.
+    let honest = html.len() / 2;
+    // Ordinary text has a few such characters in each line.
+    let ordinary = html.len().saturating_mul(100);
     let mut rest = html;
     while !rest.is_empty() {
         let (now, later) = rest.split_at(rest.ceil_char_boundary(STEP));
         parser.process(StrTendril::from(now));
         let tree = &parser.tokenizer.sink.sink;
         let nodes = tree.nodes.borrow();
-        if nodes.len() > most
-            || tree.bytes.get() > html.len() + MOST_BYTES
-            || tree.deepest() > DEEPEST
-            || tree.reread.get() > MOST_REREAD
+        if tree.deepest() > DEEPEST {
+            return true;
+        }
+        if nodes.len() + tree.attributes.get() > honest + growth.repeated
+            || tree.bytes.get() > html.len() + growth.bytes
+            || tree.reread.get() > growth.reread.saturating_add(ordinary)
         {
+            *growth = Growth {
+                repeated: 0,
+                bytes: 0,
+                reread: 0,
+            };
             return true;
         }
         rest = later;
     }
+    let tree = &parser.tokenizer.sink.sink;
+    let made = tree.nodes.borrow().len() + tree.attributes.get();
+    // An empty text is never looked at above, and can still have a few nodes.
+    growth.repeated = growth.repeated.saturating_sub(made.saturating_sub(honest));
+    growth.bytes -= tree.bytes.get().saturating_sub(html.len());
+    growth.reread -= tree.reread.get().saturating_sub(ordinary);
     false
 }
 
@@ -56,6 +89,7 @@ struct Tree {
     groups: RefCell<Vec<usize>>,
     /// The most levels that a node had when it was added.
     levels: Cell<usize>,
+    attributes: Cell<usize>,
     /// The bytes of all attributes.
     bytes: Cell<usize>,
     /// The text that is still growing in each group of children: at its end, and before a table that text is moved out of.
@@ -209,6 +243,7 @@ impl TreeSink for Tree {
     fn create_element(&self, name: QualName, attributes: Vec<Attribute>, flags: ElementFlags) -> usize {
         let bytes: usize = attributes.iter().map(|attribute| attribute.value.len()).sum();
         self.bytes.set(self.bytes.get() + bytes);
+        self.attributes.set(self.attributes.get() + attributes.len());
         let costs = attributes.iter().map(|attribute| Size::of(&attribute.value).cost());
         self.reread.set(costs.fold(self.reread.get(), usize::saturating_add));
         let node = self.add(name);
@@ -310,7 +345,7 @@ mod tests {
             (&format!("<p><b title='{}'>", "A".repeat(100_000)), "<p>x", 2000),
         ] {
             let html = format!("{start}{}", repeat.repeat(count));
-            assert!(too_much(&html), "{repeat}");
+            assert!(too_much(&html, &mut Growth::default()), "{repeat}");
         }
         for (start, repeat, count) in [
             ("", "<div>x</div>", 100_000),
@@ -327,8 +362,18 @@ mod tests {
             ("", "<input>", 100_000),
         ] {
             let html = format!("{start}{}", repeat.repeat(count));
-            assert!(!too_much(&html), "{repeat}");
+            assert!(!too_much(&html, &mut Growth::default()), "{repeat}");
         }
+    }
+
+    #[test]
+    fn an_empty_text_after_one_that_is_too_much_is_fine() {
+        let mut growth = Growth {
+            repeated: 0,
+            bytes: 0,
+            reread: 0,
+        };
+        assert!(!too_much("", &mut growth));
     }
 
     #[test]
