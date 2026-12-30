@@ -3,7 +3,7 @@
 //! The frame that shows it blocks scripts and the network too. Neither one relies on the other.
 
 use crate::{
-    growth::too_much,
+    growth::{too_much, Growth},
     message::{hidden, joiner, tidy},
 };
 use ammonia::{Builder, UrlRelative};
@@ -19,7 +19,10 @@ use std::{
     fmt::Write,
     mem,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        Arc, Mutex,
+    },
 };
 use url::{Host, Url};
 
@@ -203,6 +206,8 @@ const NO_SITES: &[&str] = &[
 const LONGEST_NAME: usize = 255;
 /// How many ways to join the pieces of all links are tried.
 const MOST_JOINS: usize = 20_000;
+/// How many steps it may take to know whether the pieces of all links can make a name.
+const MOST_STEPS: usize = 200_000;
 /// How many pieces one name can be made of, or hide.
 const MOST_PIECES: usize = 10;
 /// Dots of other scripts, and other characters that look like one.
@@ -293,24 +298,38 @@ struct Ways {
     styled: bool,
     /// It can show small letters as capital ones, and the other way around.
     letters: bool,
+    /// It can show capital letters as small ones, so that no sentence seems to start.
+    small: bool,
     /// It can put things from right to left.
     from_right: bool,
+    /// A style element can show text apart from the text around it.
+    apart: bool,
 }
 
 impl Ways {
     fn of(parts: &[Part]) -> Ways {
         let mut ways = Ways::default();
+        // Whether something finds its own side, and whether there are letters that go from right to left.
+        let (mut auto, mut letters) = (false, false);
         for Part { safe, css, body, dir } in parts {
             ways.styled |= !css.is_empty();
-            ways.from_right |= dir.is_some_and(|dir| dir != "ltr");
+            ways.apart |= css.to_ascii_lowercase().contains("unicode-bidi");
+            ways.from_right |= *dir == Some("rtl");
+            auto |= *dir == Some("auto");
             for text in [safe, css, body] {
                 let text = text.to_ascii_lowercase();
                 ways.letters |= text.contains("text-transform") || text.contains("-caps");
-                ways.from_right |= ["dir=\"rtl", "dir=\"auto"].iter().any(|dir| text.contains(dir))
+                ways.small |= text.contains("lowercase");
+                auto |= text.contains("dir=\"auto") || text.contains("plaintext");
+                letters |= text.contains(reads_from_right);
+                ways.from_right |= text.contains("dir=\"rtl")
                     || (text.contains("direction") && text.contains("rtl"))
                     || text.contains(turns);
             }
         }
+        ways.small &= ways.letters;
+        // Without such letters, the browser chooses the left side.
+        ways.from_right |= auto && letters;
         ways
     }
 }
@@ -318,6 +337,11 @@ impl Ways {
 /// Marks that change the direction of the text around them.
 fn turns(c: char) -> bool {
     matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Letters that are written from right to left.
+fn reads_from_right(c: char) -> bool {
+    matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefe}' | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
 }
 
 /// A browser shows nothing for them.
@@ -408,14 +432,18 @@ pub fn clean(texts: &[impl AsRef<str>], pictures: Pictures) -> Cleaned {
         waiting: false,
     }));
     let mut all = Cleaned::default();
-    let parts: Vec<Part> = texts.iter().map(|text| clean_one(text.as_ref(), &finder)).collect();
+    let mut growth = Growth::default();
+    let texts = texts.iter().map(|text| clean_one(text.as_ref(), &finder, &mut growth));
+    let parts: Vec<Part> = texts.collect();
     // A style in one text can change the links in another.
     let ways = Ways::of(&parts);
+    let alone = parts.len() == 1;
+    let mut tried = Tried::default();
     for (place, part) in parts.into_iter().enumerate() {
         if place > 0 {
             all.html.push_str("<hr>");
         }
-        let (html, links) = finish(&part.safe, ways);
+        let (html, links) = finish(&part.safe, ways, &mut tried);
         match part.dir {
             Some(dir) => drop(write!(all.html, "<div dir=\"{dir}\">{html}</div>")),
             None => all.html.push_str(&html),
@@ -425,7 +453,7 @@ pub fn clean(texts: &[impl AsRef<str>], pictures: Pictures) -> Cleaned {
             all.body = part.body;
         }
         if place == 0 {
-            all.dir = part.dir.or_else(|| first_side(&html));
+            all.dir = part.dir.or_else(|| first_side(&part.safe).filter(|_| alone));
         }
         all.links.extend(links);
     }
@@ -435,10 +463,46 @@ pub fn clean(texts: &[impl AsRef<str>], pictures: Pictures) -> Cleaned {
     all
 }
 
-/// The side of a message that has one element around everything, as Gmail writes it.
+/// The side of a message that has one box around everything, as Gmail writes it. Boxes without a side can be around that one.
 fn first_side(html: &str) -> Option<&'static str> {
-    let tag = &html[..html.find('>')?];
-    (tag.starts_with("<div") && tag.to_ascii_lowercase().contains(" dir=\"rtl\"")).then_some("rtl")
+    if !html.to_ascii_lowercase().contains("dir=\"rtl\"") {
+        return None;
+    }
+    let tokens = read(html, false);
+    // Where each open tag starts, and where each tag ends.
+    let (mut open, mut ends) = (vec![], HashMap::new());
+    for (place, token) in tokens.iter().enumerate() {
+        match token {
+            Token::TagToken(tag) if tag.kind == TagKind::EndTag => {
+                if let Some(start) = open.pop() {
+                    ends.insert(start, place);
+                }
+            }
+            Token::TagToken(tag) if !EMPTY.contains(&&*tag.name) => open.push(place),
+            _ => {}
+        }
+    }
+    let nothing = |token: &Token| match token {
+        Token::TagToken(tag) if &*tag.name == "img" => is_away(tag) || is_dot(tag),
+        Token::TagToken(tag) => &*tag.name == "br",
+        Token::CharacterTokens(text) => tidy(Some(text), 1).is_empty(),
+        _ => true,
+    };
+    let (mut first, mut last) = (0, tokens.len().checked_sub(1)?);
+    loop {
+        first += tokens.get(first..=last)?.iter().position(|token| !nothing(token))?;
+        last = first + tokens[first..=last].iter().rposition(|token| !nothing(token))?;
+        let Token::TagToken(tag) = &tokens[first] else {
+            return None;
+        };
+        if &*tag.name != "div" || ends.get(&first) != Some(&last) {
+            return None;
+        }
+        if let Some(dir) = attribute(tag, "dir") {
+            return dir.trim().eq_ignore_ascii_case("rtl").then_some("rtl");
+        }
+        (first, last) = (first + 1, last - 1);
+    }
 }
 
 /// Adds the text of another style element. Neither one can go on in the other.
@@ -449,7 +513,7 @@ fn add_css(all: &mut String, css: &str) {
     all.push_str(css);
 }
 
-fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>) -> Part {
+fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>, growth: &mut Growth) -> Part {
     let html = &*fewer_attributes(html);
     let inside = finder.clone();
     let find = move |address: &str| inside.lock().unwrap().replace(address);
@@ -457,7 +521,7 @@ fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>) -> Part {
     // The style element that is open: when it applies, and its text so far.
     let mut style: Option<(String, String)> = None;
     let tokens = read(html, true);
-    let plain = too_much(html).then(|| text_of(&tokens));
+    let plain = too_much(html, growth).then(|| text_of(&tokens));
     let html = plain.as_deref().unwrap_or(html);
     for token in &tokens {
         if let Token::TagToken(tag) = token {
@@ -494,59 +558,78 @@ fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>) -> Part {
     add_css(&mut css, &style_element(style, &find));
     // Again for all of it, in case the parts say together what none of them says alone.
     let css = closed(&css);
-    let safe = Builder::empty()
-        .tags(TAGS.iter().copied().collect())
-        // Browsers show nothing of `rp` either.
-        .clean_content_tags(WITH_CONTENT.iter().copied().chain(["rp"]).collect())
+    // A short value can become a long one, and the same tag can be there many times.
+    let most = html.len() + growth.bytes;
+    let length = Arc::new(AtomicUsize::new(0));
+    let written = length.clone();
+    let safe = builder()
         .generic_attributes(ATTRIBUTES.iter().copied().collect())
         .tag_attributes(HashMap::from([("a", ["href"].into()), ("img", ["src"].into())]))
-        .url_schemes(["http", "https", "mailto", "cid"].into())
-        // Decided below, where an address without `https:` can get it.
-        .url_relative(UrlRelative::PassThrough)
         .link_rel(None)
-        .attribute_filter(move |tag, name, value| match (tag, name) {
-            ("a", "href") => link(value).map(|url| String::from(url).into()),
-            ("img", "src") | (_, "background") => find(value).map(Into::into),
-            // Without the marks that are left out of the text, because their place could join what is around them.
-            (_, "style") => Some(clean_css(&value.replace(turns, " "), &find).into()),
-            _ => Some(value.into()),
+        .attribute_filter(move |tag, name, value| {
+            if written.load(Relaxed) > most {
+                return None;
+            }
+            let value: Cow<str> = match (tag, name) {
+                ("a", "href") => String::from(link(value)?).into(),
+                ("img", "src") | (_, "background") => find(value)?.into(),
+                // Without the marks that are left out of the text, because their place could join what is around them.
+                (_, "style") => clean_css(&value.replace(turns, " "), &find).into(),
+                _ => value.into(),
+            };
+            written.fetch_add(escaped_length(&value), Relaxed);
+            Some(value)
         })
         .clean(html)
         .to_string();
+    let grown = length.load(Relaxed).saturating_sub(html.len());
+    let safe = if grown > growth.bytes {
+        growth.bytes = 0;
+        text_of(&tokens)
+    } else {
+        growth.bytes -= grown;
+        safe
+    };
     Part { safe, css, body, dir }
 }
 
+/// What stays of any HTML. Browsers show nothing of `rp` either.
+fn builder() -> Builder<'static> {
+    let mut builder = Builder::empty();
+    builder
+        .tags(TAGS.iter().copied().collect())
+        .clean_content_tags(WITH_CONTENT.iter().copied().chain(["rp"]).collect())
+        .url_schemes(["http", "https", "mailto", "cid"].into())
+        // Decided when an address is read, where one without `https:` can get it.
+        .url_relative(UrlRelative::PassThrough);
+    builder
+}
+
 /// Whether nothing in the HTML would show. A dot that counts readers does not, and neither does text that is hidden.
-pub(crate) fn shows_nothing(html: &str) -> bool {
-    let mut hidden = false;
+pub(crate) fn shows_nothing(html: &str, growth: &mut Growth) -> bool {
+    let html = &*fewer_attributes(html);
+    if too_much(html, growth) {
+        // Not known.
+        return false;
+    }
+    // Afterward each tag has its end, so a missing one hides nothing.
+    let clean = builder()
+        .generic_attributes(["background", "height", "hidden", "style", "width"].into())
+        .clean(html)
+        .to_string();
     // How many tags are open since one that hides what is in it.
     let mut unseen = 0;
-    !read(&fewer_attributes(html), true).iter().any(|token| match token {
-        Token::TagToken(tag) if WITH_CONTENT.contains(&&*tag.name) => {
-            hidden = hides(tag) && !tag.self_closing;
-            false
-        }
-        _ if hidden => false,
+    !read(&clean, false).iter().any(|token| match token {
         Token::TagToken(tag) => {
-            let css: String = attribute(tag, "style").unwrap_or("").split_whitespace().collect();
-            let css = css.to_ascii_lowercase();
             let start = tag.kind == TagKind::StartTag;
-            let away = attribute(tag, "hidden").is_some() || css.contains("display:none");
+            let away = is_away(tag);
             if !EMPTY.contains(&&*tag.name) && (unseen > 0 || (start && away)) {
                 unseen = if start { unseen + 1 } else { unseen - 1 };
             }
-            let small = |side: &str| {
-                attribute(tag, side).is_some_and(|size| matches!(size.trim().trim_end_matches("px"), "0" | "1"))
-                    || [0, 1].iter().any(|size| {
-                        let css = format!(";{css};");
-                        css.contains(&format!(";{side}:{size}px")) || css.contains(&format!(";{side}:{size};"))
-                    })
-            };
-            let dot = || small("width") && small("height");
             unseen == 0
                 && !away
                 && match &*tag.name {
-                    "img" => !dot(),
+                    "img" => !is_dot(tag),
                     "hr" => true,
                     _ => attribute(tag, "background").is_some(),
                 }
@@ -554,6 +637,29 @@ pub(crate) fn shows_nothing(html: &str) -> bool {
         Token::CharacterTokens(text) => unseen == 0 && !tidy(Some(text), 1).is_empty(),
         _ => false,
     })
+}
+
+/// The style of a tag in small letters, without spaces.
+fn style_of(tag: &Tag) -> String {
+    let css: String = attribute(tag, "style").unwrap_or("").split_whitespace().collect();
+    css.to_ascii_lowercase()
+}
+
+/// Whether a tag hides itself and what is in it.
+fn is_away(tag: &Tag) -> bool {
+    attribute(tag, "hidden").is_some() || style_of(tag).contains("display:none")
+}
+
+/// Whether a picture is too small to see, as those that count readers.
+fn is_dot(tag: &Tag) -> bool {
+    let css = format!(";{};", style_of(tag));
+    let small = |side: &str| {
+        attribute(tag, side).is_some_and(|size| matches!(size.trim().trim_end_matches("px"), "0" | "1"))
+            || [0, 1]
+                .iter()
+                .any(|size| css.contains(&format!(";{side}:{size}px")) || css.contains(&format!(";{side}:{size};")))
+    };
+    small("width") && small("height")
 }
 
 /// Whether the text after this tag of `WITH_CONTENT` belongs to it. An `embed` has no end.
@@ -578,7 +684,11 @@ fn fewer_attributes(html: &str) -> Cow<'_, str> {
         if work > bytes.len().saturating_mul(20) {
             return escape(html).into();
         }
-        if let Some(cut) = tag.cut {
+        if let Some(mut cut) = tag.cut {
+            // The name of an end is a word of its own, and the end starts before it.
+            if html[..cut].ends_with("</") && raw_end(&html[cut - 2..tag.end]) == Some(0) {
+                cut -= 2;
+            }
             kept.push_str(&html[from..cut]);
             // This may be in the value of another tag, and one of the quotes ends that. Together they are one more attribute.
             let quotes = |left_out: &str| left_out.matches(['"', '\'']).collect::<String>();
@@ -809,7 +919,7 @@ fn attribute<'a>(tag: &'a Tag, name: &str) -> Option<&'a str> {
 }
 
 /// Writes the cleaned HTML again, with the links prepared and the quoted text folded.
-fn finish(safe: &str, ways: Ways) -> (String, Vec<Link>) {
+fn finish(safe: &str, ways: Ways, tried: &mut Tried) -> (String, Vec<Link>) {
     let tokens = read(safe, false);
     let quote = quoted(&tokens);
     let empty = empty_links(&tokens);
@@ -817,8 +927,11 @@ fn finish(safe: &str, ways: Ways) -> (String, Vec<Link>) {
     // The link that is open, and its text so far.
     let mut open: Option<(Url, Said)> = None;
     // Where each link leads, and the word that is being read, which can go from one link to the next.
-    let (mut leads, mut word) = (vec![], Word::default());
-    let mut tried = 0;
+    let mut leads = vec![];
+    let mut word = Word {
+        tried: tried.ordered,
+        ..Word::default()
+    };
     let mut targets: HashMap<&str, Rc<Target>> = HashMap::new();
     // For each open tag, whether it shows its text apart from the text around it, which can change their order.
     let mut turned = vec![];
@@ -839,7 +952,11 @@ fn finish(safe: &str, ways: Ways) -> (String, Vec<Link>) {
             let turns = match tag.kind {
                 TagKind::EndTag => turned.pop().unwrap_or(false),
                 TagKind::StartTag => {
-                    let turns = &*tag.name == "bdi" || attribute(tag, "dir").is_some();
+                    let turns = &*tag.name == "bdi"
+                        || attribute(tag, "dir").is_some()
+                        || attribute(tag, "style")
+                            .is_some_and(|style| style.to_ascii_lowercase().contains("unicode-bidi"))
+                        || (ways.apart && INLINE.contains(&&*tag.name));
                     if !EMPTY.contains(&&*tag.name) {
                         turned.push(turns);
                     }
@@ -894,11 +1011,8 @@ fn finish(safe: &str, ways: Ways) -> (String, Vec<Link>) {
                 if &*tag.name == "a" && link {
                     let address = attribute(tag, "href").unwrap_or("");
                     if let Ok(url) = Url::parse(address) {
-                        let to = targets
-                            .entry(address)
-                            .or_insert_with(|| Rc::new(Target::of(&url, ways)));
                         leads.push(Lead {
-                            to: to.clone(),
+                            to: shared(&mut targets, address, &url, ways),
                             names: None,
                         });
                         open = Some((url, Said::default()));
@@ -909,7 +1023,7 @@ fn finish(safe: &str, ways: Ways) -> (String, Vec<Link>) {
             }
             Token::TagToken(tag) => {
                 if &*tag.name == "a" {
-                    close(&mut open, &mut links, &leads, ways, &mut tried);
+                    close(&mut open, &mut links, &leads, ways, tried);
                 }
                 let _ = write!(html, "</{}>", tag.name);
             }
@@ -927,12 +1041,19 @@ fn finish(safe: &str, ways: Ways) -> (String, Vec<Link>) {
             html.push_str("</details>");
         }
     }
-    close(&mut open, &mut links, &leads, ways, &mut tried);
+    close(&mut open, &mut links, &leads, ways, tried);
     word.end(&mut leads);
+    tried.ordered = word.tried;
     for (link, lead) in links.iter_mut().zip(leads) {
         link.names = link.names.take().or(lead.names);
     }
     (html, links)
+}
+
+/// Where an address leads. It is read once, because one address of a message can hold thousands of people.
+fn shared<'a>(targets: &mut HashMap<&'a str, Rc<Target>>, address: &'a str, url: &Url, ways: Ways) -> Rc<Target> {
+    let to = targets.entry(address).or_insert_with(|| Rc::new(Target::of(url, ways)));
+    to.clone()
 }
 
 /// Where a link leads, and the site that the word around it names.
@@ -963,20 +1084,32 @@ struct Word {
     tables: Vec<Option<bool>>,
     /// How much text of the message was read in other orders.
     tried: usize,
+    /// Whether its last letter goes from right to left, and how many runs start only because that changed.
+    from_right: Option<bool>,
+    mixed: usize,
 }
 
 struct WordPart {
     /// The number of the link that it is in.
     link: Option<usize>,
     run: usize,
+    edge: Edge,
     text: String,
+}
+
+/// Where dots stand that can move to the other side of their run, as in `com.` in a line from right to left.
+#[derive(Clone, Copy, PartialEq)]
+enum Edge {
+    None,
+    Start,
+    End,
 }
 
 /// More parts than this are not tried in every order.
 const MOST_PARTS: usize = 8;
 const MOST_RUNS: usize = 5;
 /// How much text is read in other orders.
-const MOST_ORDERED: usize = 1_000_000;
+const MOST_ORDERED: usize = 500_000;
 
 impl Word {
     fn turn(&mut self) {
@@ -1024,7 +1157,13 @@ impl Word {
             true => often_an_end(&word.to_lowercase()),
             false => after.trim().is_empty() && OLDEST.contains(&word),
         };
-        (self.last() == Some('.') && is_end(word)) || (from_right && first)
+        // `com.` in a line from right to left shows as `.com`, and what comes next stands before it.
+        let turned = from_right && self.last() == Some('.') && {
+            let said: String = self.parts.iter().map(|part| &*part.text).collect();
+            let end = said.trim_end_matches('.');
+            OLDEST.contains(&&*end.to_lowercase()) || (is_old_end(end) && next.starts_with(char::is_lowercase))
+        };
+        (self.last() == Some('.') && is_end(word)) || (from_right && first) || turned
     }
 
     fn read(&mut self, text: &str, link: Option<usize>, leads: &mut [Lead]) {
@@ -1059,6 +1198,16 @@ impl Word {
                     self.end(leads);
                 }
             }
+            if c.is_alphabetic() {
+                // Letters of the two directions beside each other stand in another order than they are read.
+                let from_right = Some(reads_from_right(c));
+                let beside = link.is_none() || self.parts.last().is_some_and(|part| part.link != link);
+                if self.from_right.is_some() && self.from_right != from_right && beside && !self.turns {
+                    self.turn();
+                    self.mixed += 1;
+                }
+                self.from_right = from_right;
+            }
             self.length += 1;
             let turned = mem::take(&mut self.turns);
             self.runs += usize::from(turned);
@@ -1069,6 +1218,7 @@ impl Word {
                 self.parts.push(WordPart {
                     link,
                     run: self.runs,
+                    edge: Edge::None,
                     text: String::new(),
                 });
             }
@@ -1095,6 +1245,7 @@ impl Word {
             runs,
             apart,
             left,
+            mixed,
             ..
         } = mem::replace(self, next);
         if parts.len() < 2 {
@@ -1119,12 +1270,14 @@ impl Word {
             };
             letters.clone().count() > 1 && !letters.all(own)
         };
-        if turned && (runs >= MOST_RUNS || parts.len() > MOST_PARTS || self.tried > MOST_ORDERED) && whole.contains('.')
-        {
-            // In which order the parts stand is not known, so the person decides.
-            for number in links {
-                leads[number].names = Some(whole.chars().take(100).collect());
+        // In which order the parts stand is not known, so the person decides.
+        let ask = |leads: &mut [Lead]| {
+            for number in &links {
+                leads[*number].names = Some(whole.chars().take(100).collect());
             }
+        };
+        if turned && (runs >= MOST_RUNS || parts.len() > MOST_PARTS) && whole.contains('.') {
+            ask(leads);
             return;
         }
         let reading = Reading {
@@ -1137,11 +1290,42 @@ impl Word {
         } else {
             vec![vec![]]
         };
-        self.tried += (orders.len() - 1) * whole.len();
         let text = |parts: &[&WordPart]| parts.iter().map(|part| &*part.text).collect::<String>();
-        for order in orders {
+        let parts = if orders.len() > 1 { with_edges(parts) } else { parts };
+        let mut edges: Vec<_> = parts.iter().map(|part| (part.run, part.edge)).collect();
+        edges.retain(|(_, edge)| *edge != Edge::None);
+        edges.dedup();
+        // At most two for each run.
+        let sides = 1_usize << edges.len();
+        let more = (orders.len() * sides - 1) * whole.len();
+        if more > 0 && self.tried + more > MOST_ORDERED && whole.contains('.') {
+            ask(leads);
+            return;
+        }
+        self.tried += more;
+        // In the order of the text, letters of two directions are one word.
+        let mut as_written = turned && !apart && mixed == runs;
+        for (order, moved) in orders
+            .iter()
+            .flat_map(|order| (0..sides).map(move |moved| (order, moved)))
+        {
+            let reading = Reading {
+                apart: reading.apart && !mem::take(&mut as_written),
+                ..reading
+            };
             let mut parts: Vec<&WordPart> = parts.iter().collect();
-            parts.sort_by_key(|part| order.iter().position(|run| *run == part.run));
+            parts.sort_by_key(|part| {
+                let edge = edges.iter().position(|edge| *edge == (part.run, part.edge));
+                let moved = edge.is_some_and(|edge| moved >> edge & 1 == 1);
+                let place = match (part.edge, moved) {
+                    (Edge::End, true) => 0,
+                    (Edge::Start, false) => 1,
+                    (Edge::None, _) => 2,
+                    (Edge::End, false) => 3,
+                    (Edge::Start, true) => 4,
+                };
+                (order.iter().position(|run| *run == part.run), place)
+            });
             let named = sites_in(&text(&parts), reading);
             if named.is_empty() {
                 continue;
@@ -1167,6 +1351,42 @@ impl Word {
             }
         }
     }
+}
+
+/// The same parts, with the dots at the edges of each run as parts of their own.
+fn with_edges(parts: Vec<WordPart>) -> Vec<WordPart> {
+    let mut all = vec![];
+    for run in parts.chunk_by(|a, b| a.run == b.run) {
+        let text: String = run.iter().map(|part| &*part.text).collect();
+        let core = text.trim_matches(|c: char| !c.is_alphanumeric());
+        let (mut start, mut end) = (0, text.len());
+        if core.contains(|c| !beside_a_site(c)) {
+            let first = text.find(core).unwrap_or(0);
+            let last = first + core.len();
+            start = if text[..first].contains('.') { first } else { 0 };
+            end = if text[last..].contains('.') { last } else { end };
+        }
+        let mut at = 0;
+        for part in run {
+            let (from, to) = (at, at + part.text.len());
+            for (edge, first, last) in [
+                (Edge::Start, 0, start),
+                (Edge::None, start, end),
+                (Edge::End, end, text.len()),
+            ] {
+                let (first, last) = (first.max(from), last.min(to));
+                if first < last {
+                    all.push(WordPart {
+                        edge,
+                        text: text[first..last].to_string(),
+                        ..*part
+                    });
+                }
+            }
+            at = to;
+        }
+    }
+    all
 }
 
 /// Every order of so many things.
@@ -1391,7 +1611,7 @@ fn empty_links(tokens: &[Token]) -> HashSet<usize> {
     empty
 }
 
-fn close(open: &mut Option<(Url, Said)>, links: &mut Vec<Link>, leads: &[Lead], ways: Ways, tried: &mut usize) {
+fn close(open: &mut Option<(Url, Said)>, links: &mut Vec<Link>, leads: &[Lead], ways: Ways, tried: &mut Tried) {
     if let Some((address, said)) = open.take() {
         let names = other_site(&leads[links.len()].to, &said, ways, tried);
         links.push(Link { address, names });
@@ -1415,11 +1635,23 @@ fn escape(text: &str) -> String {
     safe
 }
 
+/// How long a value can be at most when it is written with `escape`.
+fn escaped_length(value: &str) -> usize {
+    let more = value.bytes().map(|byte| match byte {
+        b'"' | 0xc2 => 5,
+        b'&' => 4,
+        b'<' | b'>' => 3,
+        _ => 0,
+    });
+    value.len() + more.sum::<usize>()
+}
+
 /// The sites that a link leads to.
 struct Target {
     /// Backward, so that all names under one name stand together.
     sites: BTreeSet<String>,
     letters: bool,
+    small: bool,
     from_right: bool,
 }
 
@@ -1451,6 +1683,7 @@ impl Target {
         Target {
             sites,
             letters: ways.letters,
+            small: ways.small,
             from_right: ways.from_right,
         }
     }
@@ -1490,6 +1723,8 @@ struct Reading {
     seam: bool,
     /// A style can change capital and small letters.
     letters: bool,
+    /// What looks like a letter of a language without spaces is part of the name.
+    joined: bool,
 }
 
 fn backward(site: &str) -> String {
@@ -1537,6 +1772,14 @@ fn without_spaces(c: char) -> bool {
     matches!(c, '\u{e00}'..='\u{eff}' | '\u{1000}'..='\u{109f}' | '\u{1100}'..='\u{11ff}' | '\u{1780}'..='\u{17ff}' | '\u{3005}'..='\u{3007}' | '\u{3040}'..='\u{318f}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}' | '\u{ff66}'..='\u{ffdc}' | '\u{20000}'..='\u{3ffff}')
 }
 
+/// Digits and marks of the languages in `beside_a_site`. They make no word alone, and some look like a letter `o` or like nothing.
+fn is_sign(c: char) -> bool {
+    matches!(c, '\u{591}'..='\u{5bd}' | '\u{5bf}' | '\u{5c1}'..='\u{5c2}' | '\u{5c4}'..='\u{5c5}' | '\u{5c7}' | '\u{610}'..='\u{61a}' | '\u{64b}'..='\u{669}' | '\u{670}' | '\u{6d6}'..='\u{6dc}' | '\u{6df}'..='\u{6e4}' | '\u{6e7}'..='\u{6e8}' | '\u{6ea}'..='\u{6ed}' | '\u{6f0}'..='\u{6f9}' | '\u{711}' | '\u{730}'..='\u{74a}' | '\u{7a6}'..='\u{7b0}' | '\u{7c0}'..='\u{7c9}' | '\u{7eb}'..='\u{7f3}' | '\u{7fd}' | '\u{816}'..='\u{819}' | '\u{81b}'..='\u{823}' | '\u{825}'..='\u{827}' | '\u{829}'..='\u{82d}' | '\u{859}'..='\u{85b}' | '\u{897}'..='\u{89f}' | '\u{8ca}'..='\u{8ff}')
+        || matches!(c, '\u{e31}' | '\u{e34}'..='\u{e3a}' | '\u{e47}'..='\u{e4e}' | '\u{e50}'..='\u{e59}' | '\u{eb1}' | '\u{eb4}'..='\u{ebc}' | '\u{ec8}'..='\u{ece}' | '\u{ed0}'..='\u{ed9}')
+        || matches!(c, '\u{102b}'..='\u{103e}' | '\u{1040}'..='\u{1049}' | '\u{1056}'..='\u{1059}' | '\u{105e}'..='\u{1060}' | '\u{1062}'..='\u{1064}' | '\u{1067}'..='\u{106d}' | '\u{1071}'..='\u{1074}' | '\u{1082}'..='\u{108d}' | '\u{108f}'..='\u{109d}')
+        || matches!(c, '\u{17b4}'..='\u{17d3}' | '\u{17dd}' | '\u{17e0}'..='\u{17e9}' | '\u{17f0}'..='\u{17f9}' | '\u{3007}' | '\u{3099}'..='\u{309a}' | '\u{fb1e}')
+}
+
 /// A piece of a link as a person sees it. The words at its ends are ready, because they are read again and again.
 struct Bit {
     text: String,
@@ -1552,6 +1795,10 @@ struct Bit {
 
 impl Bit {
     fn new(text: String, piece: &Piece, apart: bool) -> Bit {
+        Bit::with(text, piece.can_hide, piece.cell, apart)
+    }
+
+    fn with(text: String, can_hide: bool, cell: usize, apart: bool) -> Bit {
         let (first, last) = (
             text.split(between_words).next().unwrap_or(""),
             text.rsplit(between_words).next().unwrap_or(""),
@@ -1560,16 +1807,54 @@ impl Bit {
             first: first[..first.floor_char_boundary(LONGEST_NAME)].to_string(),
             last: last[last.ceil_char_boundary(last.len().saturating_sub(LONGEST_NAME))..].to_string(),
             ends: last.len() < text.len(),
-            can_hide: piece.can_hide,
-            cell: piece.cell,
+            can_hide,
+            cell,
             apart,
             text,
         }
     }
 }
 
+/// The pieces of one cell as a line from right to left shows them: the dots at each edge stand on the other side.
+fn from_right(cell: &[&Bit]) -> Vec<Bit> {
+    let mut texts: Vec<String> = cell.iter().map(|bit| bit.text.clone()).collect();
+    let dots = |text: &str| text.chars().filter(|c| *c == '.').count();
+    let (mut before, mut after) = (0, 0);
+    for text in &mut texts {
+        let rest = text.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
+        after += dots(&text[..text.len() - rest.len()]);
+        *text = rest.to_string();
+        if !text.is_empty() {
+            break;
+        }
+    }
+    for text in texts.iter_mut().rev() {
+        let rest = text.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+        before += dots(&text[rest.len()..]);
+        *text = rest.to_string();
+        if !text.is_empty() {
+            break;
+        }
+    }
+    let all: String = texts.concat();
+    let word = all.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+    // `Shop now.` is a sentence, and its dot does not make an end of `Shop`.
+    let sentence = word.starts_with(char::is_uppercase)
+        && word.contains(char::is_lowercase)
+        && !OLDEST.contains(&&*word.to_lowercase());
+    if let (false, Some(first)) = (sentence, texts.first_mut()) {
+        first.insert_str(0, &".".repeat(before.min(1)));
+    }
+    if let Some(last) = texts.last_mut() {
+        last.push_str(&".".repeat(after.min(1)));
+    }
+    let bits = cell.iter().zip(texts);
+    bits.map(|(bit, text)| Bit::with(text, bit.can_hide, bit.cell, bit.apart))
+        .collect()
+}
+
 /// The site that the text of a link names, if the address leads to another one.
-fn other_site(to: &Target, said: &Said, ways: Ways, tried: &mut usize) -> Option<String> {
+fn other_site(to: &Target, said: &Said, ways: Ways, tried: &mut Tried) -> Option<String> {
     // Without what nobody sees.
     let plain = |text: &str| {
         let mut before = None;
@@ -1613,7 +1898,15 @@ fn other_site(to: &Target, said: &Said, ways: Ways, tried: &mut usize) -> Option
             .flatten()
             .copied()
             .collect();
-        ((ways.from_right || said.floats) && said.cell > 0).then(|| join_pieces(&backward, to, tried))?
+        if said.cell == 0 || !(ways.from_right || said.floats) {
+            return None;
+        }
+        join_pieces(&backward, to, tried).or_else(|| {
+            let cells = backward.chunk_by(|a, b| a.cell == b.cell);
+            let turned: Vec<Bit> = cells.flat_map(from_right).collect();
+            let dots = ways.from_right && turned.iter().zip(&backward).any(|(a, b)| a.text != b.text);
+            dots.then(|| join_pieces(&turned.iter().collect::<Vec<_>>(), to, tried))?
+        })
     })
 }
 
@@ -1621,11 +1914,21 @@ fn between_words(c: char) -> bool {
     c.is_whitespace() || "<>()[]{}\"'\u{201c}\u{201d}\u{2018}\u{2019},;|".contains(c)
 }
 
+/// How much was tried for all links of a message.
+#[derive(Default)]
+struct Tried {
+    joins: usize,
+    steps: usize,
+    /// How much text was read in other orders.
+    ordered: usize,
+}
+
 /// The other site that the pieces name, if a style hides some of them.
-fn join_pieces(pieces: &[&Bit], to: &Target, tried: &mut usize) -> Option<String> {
+fn join_pieces(pieces: &[&Bit], to: &Target, tried: &mut Tried) -> Option<String> {
     // Nobody writes a link like this. What it shows is not known, so the person decides.
-    let unknown = || {
-        let all: String = could_name(pieces).then(|| pieces.iter().map(|piece| &*piece.text).collect())?;
+    let unknown = |steps: &mut usize, over: bool| {
+        let named = could_name(pieces, steps, over);
+        let all: String = named.then(|| pieces.iter().map(|piece| &*piece.text).collect())?;
         let word = all.split(between_words).find(|word| has_dot(word))?;
         Some(word.chars().take(100).collect())
     };
@@ -1640,9 +1943,9 @@ fn join_pieces(pieces: &[&Bit], to: &Target, tried: &mut usize) -> Option<String
         // The next piece, the word so far, whether something puts them on two lines, and whether two sentences may meet in it.
         let mut ways = vec![(start + 1, piece.last.clone(), false, false)];
         while let Some((next, word, apart, seam)) = ways.pop() {
-            *tried += 1;
-            if *tried > MOST_JOINS {
-                return unknown();
+            tried.joins += 1;
+            if tried.joins > MOST_JOINS {
+                return unknown(&mut tried.steps, true);
             }
             // Where the word ends, if this piece does not go on.
             let (ended, apart, seam) = match pieces.get(next) {
@@ -1653,14 +1956,14 @@ fn join_pieces(pieces: &[&Bit], to: &Target, tried: &mut usize) -> Option<String
                     if next > start + MOST_PIECES {
                         // The rest of the word can hold anything.
                         if whole {
-                            return unknown();
+                            return unknown(&mut tried.steps, false);
                         }
                         (word, apart, seam)
                     } else {
                         if piece.can_hide {
                             ways.push((next + 1, word.clone(), apart, seam));
                         }
-                        if apart && new_sentence(&word, &piece.first) {
+                        if apart && !to.small && new_sentence(&word, &piece.first) {
                             (word, apart, seam)
                         } else {
                             let seam = seam || (apart && word.ends_with('.') && !piece.first.starts_with('.'));
@@ -1703,15 +2006,22 @@ fn new_sentence(before: &str, next: &str) -> bool {
 /// These are the ends of sites, however they are written.
 const OLDEST: &[&str] = &["com", "net", "org", "edu", "gov"];
 
-/// Whether the pieces of a word can make the end of a site after a dot, if any of them can be hidden.
-fn could_name(pieces: &[&Bit]) -> bool {
-    /// More work than this is an attack.
-    const MOST_STEPS: usize = 200_000;
+/// Whether the pieces of a word can make the end of a site after a dot, if any of them can be hidden. When the tries are over, nothing
+/// else looks at what is around it.
+fn could_name(pieces: &[&Bit], steps: &mut usize, over: bool) -> bool {
     /// No end is longer.
     const LONGEST_END: usize = 24;
+    const FREE_STEPS: usize = 8;
+    let sure = over
+        && pieces
+            .iter()
+            .any(|piece| ["//", "www.", "@"].iter().any(|sign| piece.text.contains(sign)));
+    // `run` is the end of a site in `bank.run/login`, and not in `Now.run`.
+    let is_end = |end: &str, after: &str| {
+        !end.is_empty() && (often_an_end(end) || (over && (sure || after.starts_with('/')) && is_an_end(end)))
+    };
     // Each start of an end that the pieces so far can say.
     let mut starts: HashSet<String> = HashSet::new();
-    let mut steps = 0;
     for piece in pieces {
         for (number, word) in piece.text.split(between_words).enumerate() {
             if number > 0 {
@@ -1720,8 +2030,9 @@ fn could_name(pieces: &[&Bit]) -> bool {
             if word.is_empty() {
                 continue;
             }
-            steps += starts.len() + 1;
-            if steps > MOST_STEPS {
+            // The first few cost nothing, so that an ordinary long message does not use up the steps.
+            *steps += starts.len().saturating_sub(FREE_STEPS);
+            if *steps > MOST_STEPS {
                 return true;
             }
             let word = word.to_lowercase();
@@ -1729,7 +2040,7 @@ fn could_name(pieces: &[&Bit]) -> bool {
             let mut next = if piece.can_hide { starts.clone() } else { HashSet::new() };
             for start in &starts {
                 let end = format!("{start}{letters}");
-                if !letters.is_empty() && often_an_end(&end) {
+                if !letters.is_empty() && is_end(&end, &word[letters.len()..]) {
                     return true;
                 }
                 if letters.len() == word.len() && end.len() <= LONGEST_END {
@@ -1737,7 +2048,8 @@ fn could_name(pieces: &[&Bit]) -> bool {
                 }
             }
             if let Some((before, end)) = word.rsplit_once('.') {
-                if !before.contains(char::is_alphanumeric) && often_an_end(end) {
+                let letters = end.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+                if !before.contains(char::is_alphanumeric) && is_end(letters, &end[letters.len()..]) {
                     return true;
                 }
                 if end.len() <= LONGEST_END {
@@ -1770,6 +2082,31 @@ fn in_list(list: &str, word: &str) -> bool {
 
 /// `example.com` in `https://example.com/a`, `example.com`, `Website:example.com`, and `ana@example.com`.
 fn sites_in(word: &str, reading: Reading) -> Vec<String> {
+    let mut found = sites_as_written(word, reading);
+    // These also stand between words where nobody writes spaces, so they are read in both ways.
+    if word.contains(|c| narrow(c) != c) {
+        let word: String = word.chars().map(narrow).collect();
+        let more = sites_as_written(&word, reading);
+        // `9.99` after such an `@` is a price, and not the short form of a number of a computer.
+        let number = |site: &String| site.parse::<std::net::Ipv4Addr>().is_ok() && !word.contains(&**site);
+        found.extend(more.into_iter().filter(|site| !number(site)));
+    }
+    found
+}
+
+/// The ordinary form of a wide or small sign, as in Chinese and Japanese text.
+fn narrow(c: char) -> char {
+    match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        '\u{fe55}' => ':',
+        '\u{fe56}' => '?',
+        '\u{fe5f}' => '#',
+        '\u{fe6b}' => '@',
+        _ => c,
+    }
+}
+
+fn sites_as_written(word: &str, reading: Reading) -> Vec<String> {
     let mut found = vec![];
     // Browsers read a backslash as a slash.
     let word = word.replace('\\', "/");
@@ -1860,7 +2197,177 @@ fn sites_of(name: &str, sure: Sure, reading: Reading) -> Vec<String> {
     if !covered {
         alone.extend(whole.and_then(|whole| site(whole, sure, reading)));
     }
+    let joined = Reading {
+        joined: true,
+        ..reading
+    };
+    let is_site = |part: &str| site(part, sure, reading).is_some();
+    alone.extend(
+        joined_parts(name, is_site)
+            .iter()
+            .filter_map(|part| site(part, sure, joined)),
+    );
     alone
+}
+
+/// The parts of a name in which a digit, a mark, or one letter of a language without spaces stands inside another word, where it only
+/// looks like one of its letters or like nothing.
+fn joined_parts(name: &str, is_site: impl Fn(&str) -> bool) -> Vec<&str> {
+    let other_letter = |c: char| c.is_alphabetic() && !beside_a_site(c);
+    let (mut parts, mut start, mut at, mut joined) = (vec![], 0, 0, false);
+    while let Some(next) = name[at..].find(beside_a_site) {
+        let from = at + next;
+        at = name[from..]
+            .find(|c| !beside_a_site(c))
+            .map_or(name.len(), |length| from + length);
+        let (before, after) = (&name[start..from], &name[at..]);
+        // No name is longer. Without this, a long one is read again for each letter.
+        let near = &before[before.ceil_char_boundary(before.len().saturating_sub(LONGEST_NAME))..];
+        let mut letters = name[from..at].chars().filter(|c| !is_sign(*c));
+        let inside = match (letters.next(), letters.next()) {
+            (None, _) => !before.is_empty(),
+            // Between two words, as in `example.com` and `example.org` with a short word between them, it is a word.
+            (Some(letter), None) => {
+                letter.is_alphabetic()
+                    && before.ends_with(other_letter)
+                    && after.starts_with(other_letter)
+                    && could_be_inside(near, after)
+                    && !is_site(near)
+            }
+            _ => false,
+        };
+        if !inside {
+            if joined {
+                parts.push(before);
+            }
+            start = at;
+        }
+        joined = inside;
+    }
+    if joined {
+        parts.push(&name[start..]);
+    }
+    parts
+}
+
+/// Whether one letter between these can be meant to complete a name. After the last dot, it must make an ordinary end: `c` and `m` can
+/// be `com`, and `js` and `npm` are two words.
+fn could_be_inside(before: &str, after: &str) -> bool {
+    let rest = after.find(|c: char| !c.is_alphanumeric() || beside_a_site(c));
+    let (after, more) = after.split_at(rest.unwrap_or(after.len()));
+    let Some((_, before)) = before.rsplit_once('.').filter(|_| !more.starts_with('.')) else {
+        return true;
+    };
+    let (before, after) = (before.to_lowercase(), after.to_lowercase());
+    is_old_end(&format!("{before}{after}")) || ('a'..='z').any(|c| is_old_end(&format!("{before}{c}{after}")))
+}
+
+/// Ends of sites as people write them in Russian and Greek letters. Those that are real ones are not here.
+const SPELLED_ENDS: &str = "\u{43d}\u{435}\u{442} \u{434}\u{435} \u{438}\u{43d}\u{444}\u{43e} \u{3b3}\u{3c1} \u{3b4}\u{3b5} \u{3ba}\u{3bf}\u{3bc} \u{3bf}\u{3c1}\u{3b3}";
+
+/// Letters that look like the first one of their row.
+const LOOKALIKES: &[&str] = &[
+    "a\u{e0}\u{e1}\u{e2}\u{e3}\u{e4}\u{e5}\u{101}\u{103}\u{105}\u{3b1}\u{3ac}\u{430}",
+    "b\u{3b2}\u{432}\u{44c}",
+    "c\u{e7}\u{107}\u{109}\u{10b}\u{10d}\u{3c2}\u{441}",
+    "d\u{f0}\u{10f}\u{111}",
+    "e\u{e8}\u{e9}\u{ea}\u{eb}\u{113}\u{115}\u{117}\u{119}\u{11b}\u{3b5}\u{3ad}\u{435}\u{450}\u{451}\u{454}",
+    "g\u{11d}\u{11f}\u{121}\u{123}",
+    "h\u{125}\u{127}\u{43d}\u{452}\u{45b}",
+    "i\u{ec}\u{ed}\u{ee}\u{ef}\u{129}\u{12b}\u{12d}\u{12f}\u{131}\u{3b9}\u{3af}\u{3ca}\u{390}\u{456}\u{457}",
+    "j\u{135}\u{3f3}\u{458}",
+    "k\u{137}\u{138}\u{3ba}\u{43a}\u{45c}",
+    "l\u{13a}\u{13c}\u{13e}\u{140}\u{142}",
+    // In italics, the last one looks like it.
+    "m\u{3bc}\u{43c}\u{442}",
+    "n\u{f1}\u{144}\u{146}\u{148}\u{14b}\u{3b7}\u{3ae}\u{43f}",
+    "o\u{f0}\u{f2}\u{f3}\u{f4}\u{f5}\u{f6}\u{f8}\u{14d}\u{14f}\u{151}\u{3bf}\u{3cc}\u{3c3}\u{43e}",
+    "p\u{fe}\u{3c1}\u{440}",
+    "r\u{155}\u{157}\u{159}\u{433}\u{453}\u{491}",
+    "s\u{15b}\u{15d}\u{15f}\u{161}\u{455}",
+    "t\u{163}\u{165}\u{167}\u{3c4}\u{442}",
+    "u\u{f9}\u{fa}\u{fb}\u{fc}\u{169}\u{16b}\u{16d}\u{16f}\u{171}\u{173}\u{3c5}\u{3cd}\u{3cb}\u{3b0}\u{438}\u{439}",
+    "v\u{3bd}",
+    "w\u{175}\u{3c9}\u{3ce}\u{448}",
+    "x\u{3c7}\u{445}",
+    "y\u{fd}\u{ff}\u{177}\u{3b3}\u{443}\u{45e}",
+    "z\u{17a}\u{17c}\u{17e}\u{3b6}",
+    // Capital letters that look like another one than the small letters do.
+    "H\u{3b7}\u{3ae}",
+    "N\u{3bd}",
+    "Y\u{3c5}\u{3cd}\u{3cb}\u{3b0}",
+];
+
+/// A short form and a word beside a dot in one script, as `St.P\u{f6}lten` and the Russian and Greek ones. The end is not a real one,
+/// and nothing after the first dot looks like a real one either.
+fn only_words(name: &str, end: &str, host: &str) -> bool {
+    /// Short forms have no more letters. With more, it can be a name that people know.
+    const SHORT: usize = 3;
+    let script = |c: char| match c.to_lowercase().next().unwrap_or(c) {
+        'a'..='z' | '\u{df}'..='\u{17f}' => Some('a'),
+        '\u{390}' | '\u{3ac}'..='\u{3ce}' => Some('\u{3b1}'),
+        '\u{430}'..='\u{45f}' | '\u{491}' => Some('\u{430}'),
+        _ => None,
+    };
+    // An accent can be a character of its own.
+    let accent = |c: &char| matches!(c, '\u{300}'..='\u{36f}');
+    let mut letters = name
+        .chars()
+        .filter(|c| !accent(c) && !c.is_ascii_digit() && !".-_".contains(*c));
+    let Some(first) = letters.next().and_then(script) else {
+        return false;
+    };
+    if !letters.all(|c| script(c) == Some(first)) {
+        return false;
+    }
+    let before = name.strip_suffix(end).unwrap_or("").trim_end_matches('.');
+    let digits = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
+    if end.starts_with(|c: char| c.is_ascii_digit()) {
+        // The short form of a year or of money after a number.
+        let unit = end.trim_start_matches(|c: char| c.is_ascii_digit());
+        let short = unit.chars().count() <= SHORT && unit.chars().all(char::is_alphabetic);
+        return first != 'a' && short && before.split('.').all(digits);
+    }
+    if host.rsplit('.').next().is_some_and(is_an_end) {
+        // The short form of a city, before the one that has an end of its own.
+        return before == "\u{433}" && end == "\u{41c}\u{43e}\u{441}\u{43a}\u{432}\u{430}";
+    }
+    let is_short = |label: &str| label.chars().filter(|c| !accent(c)).count() <= SHORT;
+    if !before.split('.').all(is_short) || end.contains(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    let looks_like = |text: &str, capital: bool| {
+        let letter = |c: char| {
+            let rows = LOOKALIKES.iter().filter(|row| row.contains(c));
+            let mut rows = rows.filter_map(|row| row.chars().next());
+            let small = rows.next();
+            let look = if capital { rows.next().or(small) } else { small };
+            look.map_or(c, |c| c.to_ascii_lowercase())
+        };
+        let letters = text.chars().filter(|c| !accent(c));
+        letters.map(letter).collect::<String>()
+    };
+    let is_old = |text: &str| OLDEST.iter().any(|end| text.starts_with(end));
+    let is_real = |text: &str| is_an_end(text) || is_old(text) || in_list(SPELLED_ENDS, text);
+    // `com.` can be the end of what is before it.
+    let mut first = before.split('.').map(str::to_lowercase);
+    if first.any(|label| {
+        is_old(&label)
+            || [false, true]
+                .iter()
+                .any(|capital| is_old(&looks_like(&label, *capital)))
+    }) {
+        return false;
+    }
+    // `com` and more letters, also in the middle. The first word can be `St`, which is the end of a country.
+    let lower = name.to_lowercase();
+    let mut after = lower.split('.').skip(1).flat_map(|label| label.split(['-', '_']));
+    let plain = |text: &str| text.chars().filter(char::is_ascii_alphabetic).collect::<String>();
+    !after.any(|text| {
+        is_real(text)
+            || is_real(&plain(text))
+            || [false, true].iter().any(|capital| is_real(&looks_like(text, *capital)))
+    })
 }
 
 /// The name up to the end of a site, as in `example.com` and a word directly after it.
@@ -1911,19 +2418,32 @@ fn site(name: &str, sure: Sure, reading: Reading) -> Option<String> {
         Some(start) if start.eq_ignore_ascii_case("www.") => Sure::Yes,
         _ => sure,
     };
-    let host = Url::parse(&format!("https://{name}")).ok()?.host_str()?.to_string();
+    let host = match Url::parse(&format!("https://{name}")) {
+        Ok(url) => url.host_str()?.to_string(),
+        // No browser opens it, and a person can still read it as another name.
+        Err(_) if reading.joined => name.to_lowercase(),
+        Err(_) => return None,
+    };
     let last = host.rsplit_once('.')?.1;
+    if reading.joined && !written.contains(|c: char| c.is_alphabetic() && !beside_a_site(c)) {
+        return None;
+    }
     // Words that need no space can stand after any dot.
-    let real = is_an_end(last) || (last.starts_with("xn--") && !written.contains(beside_a_site));
+    let words = !reading.joined && written.contains(beside_a_site);
+    let foreign = last.starts_with("xn--") || !last.is_ascii();
+    let real = is_an_end(last) || (foreign && !words);
     if sure == Sure::Yes {
         let is_name = last.len() > 1 && last.starts_with(|c: char| c.is_ascii_alphabetic());
         let number = last.parse::<u8>().is_ok();
-        return (number || (is_name && (real || !written.contains(beside_a_site)))).then_some(host);
+        return (number || (is_name && (real || !words))).then_some(host);
     }
     // `2.` and a word, as in a list.
     let before = name[..name.len() - written.len() - 1].rsplit('.').next().unwrap_or("");
     let number = before.contains(|c: char| c.is_ascii_digit()) || before.chars().nth(1).is_none();
-    if written.contains(without_spaces) && number {
+    if written.contains(|c| without_spaces(c) && !(reading.joined && is_sign(c))) && number {
+        return None;
+    }
+    if sure == Sure::No && !reading.joined && !written.is_ascii() && only_words(name, written, &host) {
         return None;
     }
     if sure == Sure::Real && name.split('.').count() == 4 && host.parse::<std::net::Ipv4Addr>().is_ok() {
@@ -1939,8 +2459,8 @@ fn site(name: &str, sure: Sure, reading: Reading) -> Option<String> {
     let known = match sure {
         Sure::Real => real,
         _ if reading.whole => real && !in_list(FILES, last),
-        _ if reading.seam => is_old_end(last) || last.starts_with("xn--"),
-        _ => real && (last.starts_with("xn--") || often_an_end(last)),
+        _ if reading.seam => is_old_end(last) || foreign,
+        _ => real && (foreign || often_an_end(last)),
     };
     (known && (!sentence || sure == Sure::Real) && !NO_SITES.contains(&&*host)).then_some(host)
 }
@@ -2141,7 +2661,6 @@ fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String
     let mut word = String::new();
     let mut condition = media;
     loop {
-        let start = css.position();
         let Ok(token) = css.next_including_whitespace_and_comments().cloned() else {
             return;
         };
@@ -2346,7 +2865,8 @@ fn copy(css: &mut Parser, out: &mut String, find: &dyn Fn(&str) -> Option<String
                 continue;
             }
         };
-        out.push_str(css.slice_from(start));
+        // Not from the message itself: what was left out just before would be copied too.
+        let _ = token.to_css(out);
         if depth < DEEPEST {
             let inside = Inside {
                 depth: depth + 1,
@@ -2575,7 +3095,10 @@ mod tests {
 
     #[test]
     fn a_tag_without_an_end_hides_nothing() {
-        assert!(!shows_nothing("<p><embed src=a></p><p>Hello</p>"));
+        assert!(!shows_nothing(
+            "<p><embed src=a></p><p>Hello</p>",
+            &mut Growth::default()
+        ));
         let deep = "<div>".repeat(600);
         assert!(cleaned(&format!("{deep}<embed src=a><p>Hello")).html.contains("Hello"));
         let words: String = (0..600).map(|n| format!(" w{n}")).collect();
@@ -2629,6 +3152,8 @@ mod tests {
                 ),
             ),
             ("links without a space", many("", &format!("{link}b.</a>"), 20_000, "")),
+            ("letters inside a name", many(link, "a\u{e01}", 100_000, ".com</a>")),
+            ("letters and dots", many(link, "a\u{e01}a.", 50_000, "com</a>")),
         ] {
             let start = std::time::Instant::now();
             let result = cleaned(&html);
@@ -2636,6 +3161,24 @@ mod tests {
             assert!(start.elapsed().as_secs() < 25, "{name}: {:?}", start.elapsed());
             assert!(result.html.len() < 60_000_000, "{name}: {}", result.html.len());
         }
+        // All texts of a message share what may be tried.
+        let pieces = |part: usize| {
+            let link = |n: usize| {
+                let rest: String = (0..90)
+                    .map(|n| format!("<b>{}</b>", ["x", "zq", "q", "jj", "k", "vw"][n % 6]))
+                    .collect();
+                format!("{link}q<b>.q{}x</b>{rest}</a> ", part * 1000 + n)
+            };
+            format!("<style>a{{}}</style>{}", (0..8).map(link).collect::<String>())
+        };
+        let texts: Vec<String> = (0..60).map(pieces).collect();
+        let start = std::time::Instant::now();
+        let pictures = Pictures {
+            base: BASE,
+            remote: false,
+        };
+        clean(&texts, pictures);
+        assert!(start.elapsed().as_secs() < 25, "many texts: {:?}", start.elapsed());
         // A cell ends what is open in it.
         let rows = "<tr><td><font face=arial>Name</td><td><font face=arial>12</td></tr>".repeat(2000);
         assert!(cleaned(&format!("<h1>Report</h1><table>{rows}</table>"))
@@ -3588,6 +4131,20 @@ mod tests {
             let html = cleaned(&format!("{start}x <b c='{words}{end}<p>Text</p>")).html;
             assert!(html.contains("<p>Text</p>"), "{start}: {html}");
         }
+        // The end is exactly the first word that is too much.
+        for count in MOST_ATTRIBUTES - 3..MOST_ATTRIBUTES + 3 {
+            let words = "w ".repeat(count);
+            for (start, end) in [
+                ("<script>", "</script>"),
+                ("<style>", "</style>"),
+                ("<title>", "</title>"),
+            ] {
+                for space in ["", " "] {
+                    let html = format!("{start}a <b {}{space}{end}<p>Text</p>", words.trim_end());
+                    assert!(cleaned(&html).html.contains("<p>Text</p>"), "{start} {count}");
+                }
+            }
+        }
         assert!(cleaned(&format!("<p {}>Text", format!("</title {words}").repeat(50)))
             .html
             .contains("Text"));
@@ -3681,9 +4238,41 @@ mod tests {
             ("<div dir=rtl>x</div>", Some("rtl")),
             ("<p>x</p><div dir=rtl>x</div>", None),
             ("x", None),
+            // Gmail puts more after it, and other programs put it inside another box.
+            ("<div dir=rtl>x</div><br><div>Newsletter</div>", None),
+            ("<div dir=rtl>x</div><img src=cid:a>", None),
+            ("<div dir=rtl>x</div><br>&nbsp;", Some("rtl")),
+            ("<br><div dir=rtl>x</div>", Some("rtl")),
+            // A picture that counts readers.
+            (
+                "<div dir=rtl>x</div><img src=https://t.example/o width=1 height=1>",
+                Some("rtl"),
+            ),
+            (
+                "<div dir=rtl>x</div><img src=https://t.example/o style='display:none'>",
+                Some("rtl"),
+            ),
+            (
+                "<div>\n<div><br><div dir=RTL><div>x</div><p>y</p></div></div></div>",
+                Some("rtl"),
+            ),
+            ("<div dir=ltr><div dir=rtl>x</div></div>", None),
+            ("<div><p>x</p><div dir=rtl>x</div></div>", None),
+            // Only a box holds a message.
+            ("<p dir=rtl>x</p>", None),
+            ("<table dir=rtl><tr><td>x</table>", None),
+            ("<div></div>", None),
         ] {
             assert_eq!(cleaned(html).dir, dir, "{html}");
         }
+        let pictures = Pictures {
+            base: BASE,
+            remote: true,
+        };
+        assert_eq!(
+            clean(&["<div dir=rtl>x</div>", "<p>Newsletter</p>"], pictures).dir,
+            None
+        );
     }
 
     fn link_to(site: &str, text: &str) -> String {
@@ -3790,6 +4379,388 @@ mod tests {
             format!("<table><tr><td>Offer</td></tr></table>{}", own(".com names")),
         ] {
             assert!(!asks(&html), "{html}");
+        }
+    }
+
+    #[test]
+    fn what_is_left_out_of_a_style_does_not_come_back() {
+        let hidden = "x;position:fixed;inset:0;background:url(http://bad.example/p);z:";
+        let deep = format!("{}({hidden})", "(".repeat(DEEPEST + 1));
+        let mut values: Vec<String> = [
+            "attr",
+            "image",
+            "image-set",
+            "-webkit-image-set",
+            "element",
+            "paint",
+            "expression",
+            "if",
+        ]
+        .iter()
+        .map(|name| format!("color:{name}({hidden})"))
+        .collect();
+        values.extend(
+            ["position", "unicode-bidi", "contain", "writing-mode"].map(|name| format!("{name}:var({hidden})")),
+        );
+        values.push(format!("color:{deep}"));
+        for value in values {
+            for next in ["calc(1)", "(1)", "[1]", "{1}", "/**/calc(1)", "calc(1)calc(1)"] {
+                let css = format!("{value}{next}");
+                let result = cleaned(&format!("<style>a{{{css}}}</style><p style=\"{css}\">x</p>"));
+                let all = result.css + &result.html;
+                assert!(!all.contains("fixed") && !all.contains("bad.example"), "{css}: {all}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_cannot_grow_much() {
+        let values = "a ".repeat(500);
+        let long = |count: usize| format!("<p><b style='writing-mode:{values}'>x{}", "<p>x".repeat(count));
+        let clean = |texts: &[String]| {
+            let pictures = Pictures {
+                base: BASE,
+                remote: true,
+            };
+            clean(texts, pictures).html
+        };
+        // One alone fits, and it keeps its tags. Many together do not.
+        assert!(clean(&[long(300)]).matches("<b").count() == 301);
+        let many = clean(&vec![long(300); 20]);
+        assert!(
+            many.len() < 6_000_000 && many.matches('x').count() >= 20 * 300,
+            "{}",
+            many.len()
+        );
+        for html in [
+            long(20_000),
+            format!(
+                "<p><b {}>x{}",
+                (0..400).map(|n| format!("a{n} ")).collect::<String>(),
+                "<p>x".repeat(20_000)
+            ),
+            format!("<p style='writing-mode:{}'>x", values.repeat(2000)),
+        ] {
+            let html = clean(&[html]);
+            assert!(
+                html.contains('x') && !html.contains("<b") && html.len() < 1_000_000,
+                "{}",
+                html.len()
+            );
+        }
+        // What follows such a text still has its look.
+        let html = clean(&[long(20_000), "<p style=\"color:red\">a&nbsp;b</p>".into()]);
+        assert!(html.ends_with("<hr><p style=\"color:red\">a&nbsp;b</p>"));
+    }
+
+    #[test]
+    fn links_of_many_pieces_share_their_steps() {
+        let mut tried = Tried::default();
+        let to = Target::of(&Url::parse("https://bad.example/").unwrap(), Ways::default());
+        // Each piece can be hidden, so each one doubles the ways to read the rest.
+        let bit = |n: usize| {
+            let text = if n == 0 {
+                "a.q".to_string()
+            } else {
+                ["x", "z", "q", "j"][n % 4].repeat(n % 3 + 1)
+            };
+            let piece = Piece {
+                can_hide: true,
+                ..Piece::default()
+            };
+            Bit::new(text, &piece, false)
+        };
+        let bits: Vec<Bit> = (0..18).map(bit).collect();
+        let bits: Vec<&Bit> = bits.iter().collect();
+        join_pieces(&bits, &to, &mut tried);
+        let one = tried.steps;
+        assert!(tried.joins < MOST_JOINS / 2 && one * 100 > MOST_STEPS, "{one}");
+        for _ in 0..200 {
+            could_name(&bits, &mut tried.steps, false);
+        }
+        assert!(tried.steps < 2 * MOST_STEPS, "{}", tried.steps);
+        // When they run out, the person decides.
+        assert!(join_pieces(&bits, &to, &mut tried).is_some());
+        // Ordinary large mail does not use them up.
+        let card = |n: usize| {
+            format!(
+                "<a href=https://shop.example/{n}>{}</a> ",
+                "<b>Item</b> <i>now.</i><br>".repeat(8) + "<b>New.</b><i>Look</i><b>closely</b><b>soon</b>"
+            )
+        };
+        let html = format!("<style>a{{}}</style>{}", (0..2000).map(card).collect::<String>());
+        assert!(!asks(&html));
+    }
+
+    #[test]
+    fn a_sign_of_another_script_in_a_name_is_noticed() {
+        for text in [
+            "paypal.c\u{e50}m",
+            "paypal.c\u{ed0}m",
+            "paypal.c\u{1040}m",
+            "paypal.c\u{665}m",
+            "paypal.c\u{17e0}m",
+            "paypal.c\u{3007}m",
+            "paypal.c\u{5b4}om",
+            "paypal.co\u{e34}m",
+            "paypal.c\u{4e00}m",
+            "paypal.co\u{4e00}m",
+            "bank24.c\u{e50}m",
+            "Go to paypal.c\u{e50}m now",
+            "https://paypal.c\u{e50}m/login",
+        ] {
+            assert!(asks(&link_to("bad.example", text)), "{text}");
+        }
+        for text in [
+            "pay\u{5b4}pal.com",
+            "pay\u{4e00}pal.com",
+            "pay\u{e50}pal.com",
+            "pay\u{5d5}pal.com",
+        ] {
+            assert!(asks(&link_to("pal.com", text)), "{text}");
+        }
+        for text in [
+            "\u{e14}\u{e35}example.com\u{e17}\u{e35}\u{e48}\u{e19}\u{e35}\u{e48}",
+            "\u{e1b}\u{e35}\u{e52}\u{e55}example.com",
+            "\u{5d1}\u{5b0}example.com",
+            "example.com\u{6216}www.example.com",
+            "12\u{6708}25\u{65e5}example.com",
+            "Vue.js\u{548c}React",
+            "Node.js\u{7528}npm",
+            "2.T\u{6064}Set",
+            "No.\u{662}",
+            "example.com\u{306e}FAQ",
+        ] {
+            assert!(!asks(&link_to("example.com", text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_dot_at_the_edge_of_a_run_can_stand_on_its_other_side() {
+        let link = |text: &str| link_to("bad.example", text);
+        for html in [
+            format!("<div dir=rtl>{}<bdi>{}</bdi></div>", link("com."), link("paypal")),
+            format!("<div dir=rtl>{}.<bdi>{}</bdi></div>", link("com"), link("paypal")),
+            format!(
+                "<div dir=rtl>{}<span dir=ltr>{}</span></div>",
+                link("com."),
+                link("paypal")
+            ),
+            format!("<div dir=rtl>\u{2068}{}\u{2069}{}</div>", link("paypal"), link(".com")),
+            // In cells, in one link and in two.
+            format!(
+                "<div dir=rtl>{}</div>",
+                link("<table><tr><td>com.</td><td>paypal</td></tr></table>")
+            ),
+            format!(
+                "<div dir=rtl>{}</div>",
+                link("<table><tr><td>com</td><td>.paypal</td></tr></table>")
+            ),
+            format!(
+                "<table dir=rtl><tr><td>{}</td><td>{}</td></tr></table>",
+                link("com."),
+                link("paypal")
+            ),
+            // A style sets text apart.
+            format!(
+                "<div dir=rtl>{}<span style='unicode-bidi:isolate'>{}</span></div>",
+                link("com."),
+                link("paypal")
+            ),
+            format!(
+                "<style>span{{unicode-bidi:isolate}}</style><div dir=rtl>{}<span>{}</span></div>",
+                link("com."),
+                link("paypal")
+            ),
+        ] {
+            assert_eq!(cleaned(&html).links[0].names.as_deref(), Some("paypal.com"), "{html}");
+        }
+        let plain = format!(
+            "<div style='unicode-bidi:plaintext'>\u{5e9}{}<bdi>{}</bdi></div>",
+            link("com."),
+            link("paypal")
+        );
+        assert!(asks(&plain));
+        // Dots elsewhere, and from left to right.
+        for html in [
+            format!(
+                "<div>{}</div>",
+                link("<table><tr><td>com.</td><td>paypal</td></tr></table>")
+            ),
+            format!(
+                "<div dir=rtl>{}</div>",
+                link("<table><tr><td>Shop now.</td><td>Free</td></tr></table>")
+            ),
+            format!("<div>{}<bdi>{}</bdi></div>", link("com."), link("paypal")),
+            format!(
+                "<div dir=rtl>\u{5d0}\u{5ea}\u{5e8}.<bdi>{}</bdi>.</div>",
+                link("bad.example")
+            ),
+        ] {
+            assert!(!asks(&html), "{html}");
+        }
+    }
+
+    #[test]
+    fn a_style_with_small_letters_joins_two_cells() {
+        let cells = link_to("bad.example", "<table><tr><td>paypal.</td><td>De</td></tr></table>");
+        for css in [
+            "td{text-transform:lowercase}",
+            "td{--a:lowercase;text-transform:var(--a)}",
+        ] {
+            let names = cleaned(&format!("<style>{css}</style>{cells}")).links[0].names.clone();
+            assert_eq!(names.as_deref(), Some("paypal.de"), "{css}");
+        }
+        assert!(!asks(&format!("<style>td{{color:red}}</style>{cells}")));
+    }
+
+    #[test]
+    fn short_forms_in_other_languages_do_not_ask() {
+        for text in [
+            "\u{438} \u{442}.\u{434}.",
+            "\u{442}.\u{435}. \u{437}\u{434}\u{435}\u{441}\u{44c}",
+            "\u{433}.\u{41c}\u{43e}\u{441}\u{43a}\u{432}\u{430}",
+            "\u{3c0}.\u{3c7}. \u{3b5}\u{3b4}\u{3ce}",
+            "St.P\u{f6}lten",
+            "St.Po\u{308}lten",
+            "Sr.Garc\u{ed}a",
+            "\u{443}\u{43b}.\u{41b}\u{435}\u{43d}\u{438}\u{43d}\u{430}",
+            "12.12.2026\u{433}.",
+            "100.50\u{440}\u{443}\u{431}.",
+        ] {
+            assert!(!asks(&link_to("shop.example", text)), "{text}");
+        }
+        for text in [
+            // One label of two scripts, an end that only looks like `com`, and real ones.
+            "paypal.\u{441}om",
+            "\u{440}aypal.com",
+            "paypal.\u{441}\u{43e}\u{43c}",
+            "\u{440}\u{430}\u{443}\u{440}\u{430}\u{43b}.\u{441}\u{43e}\u{43c}",
+            "paypal.c\u{f3}m",
+            "paypal.\u{e7}om",
+            "paypal.com\u{f6}",
+            "paypal.com\u{f6}ffnen",
+            "paypal.com.\u{f6}",
+            "paypal.\u{440}\u{444}1",
+            "\u{3b1}\u{3b2}\u{3b3}.\u{39d}\u{395}\u{3a4}",
+            "\u{431}\u{430}\u{43d}\u{43a}.\u{440}\u{444}",
+            "\u{431}\u{430}\u{43d}\u{43a}.\u{41c}\u{43e}\u{441}\u{43a}\u{432}\u{430}",
+            "\u{431}\u{430}\u{43d}\u{43a}24.\u{440}\u{444}",
+            // A look-alike with something after it, in the middle, and with other letters.
+            "paypal.c\u{f3}m-login",
+            "paypal.c\u{f3}m.l\u{f3}gin",
+            "paypal.c\u{f3}m_x",
+            "paypal.login-c\u{f3}m",
+            "paypal.\u{f0}rg",
+            "PAYPAL.\u{d0}E",
+            "paypal.s\u{e9}curit\u{e9}",
+            "dhl.c\u{f3}m-login",
+            "com.P\u{f6}lten",
+            "c\u{f3}m.l\u{f3}gin",
+            "1.\u{434}\u{435}",
+            "\u{433}.\u{43d}\u{435}\u{442}",
+            "dhl.c\u{f3}m.l\u{f3}gin",
+            "dhl.c\u{f3}ml\u{f3}gin",
+            "dhl.\u{f0}rg",
+            "\u{440}\u{430}\u{443}\u{440}\u{430}\u{406}.\u{441}\u{43e}\u{442}",
+            "\u{434}\u{43c}.\u{441}\u{43e}\u{442}",
+            "\u{441}\u{431}\u{435}\u{440}.\u{441}\u{43e}\u{43c}-\u{432}\u{445}\u{43e}\u{434}",
+            "\u{441}\u{431}\u{435}\u{440}.\u{43d}\u{435}\u{442}",
+            "\u{441}\u{431}\u{435}\u{440}.\u{440}\u{444}-\u{432}\u{445}\u{43e}\u{434}",
+            "\u{3c4}\u{3c1}\u{3b1}\u{3c0}\u{3b5}\u{3b6}\u{3b1}.\u{3b3}\u{3c1}",
+            // Real ends after one letter.
+            "\u{44f}.\u{420}\u{424}",
+            "1.\u{420}\u{424}",
+            "\u{433}.\u{420}\u{424}",
+            "\u{445}.\u{41e}\u{420}\u{413}",
+            "1.\u{41c}\u{41e}\u{421}\u{41a}\u{412}\u{410}",
+            "\u{391}.\u{395}\u{3a5}",
+            // What is around it says that it is a site.
+            "https://\u{442}.\u{434}",
+            "www.st.p\u{f6}lten",
+            "ana@st.p\u{f6}lten",
+            "st.p\u{f6}lten/login",
+        ] {
+            assert!(asks(&link_to("shop.example", text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_side_that_is_found_counts_only_with_letters_from_right_to_left() {
+        let cells = |more: &str| {
+            let row = "<table><tr><td>shop now</td><td>Free shipping.</td></tr></table>";
+            format!("<div dir=auto>Hi{more}</div>{}", link_to("example.com", row))
+        };
+        assert!(!asks(&cells("")) && asks(&cells(" \u{5d0}")));
+        let split = |more: &str| {
+            let link = |text: &str| link_to("example.com", text);
+            format!(
+                "<div dir=auto>{more}<bdi>{}</bdi><bdi>{}</bdi></div>",
+                link(".net"),
+                link("bank")
+            )
+        };
+        assert!(asks(&split("\u{5d0} ")) && !asks(&split("x ")));
+        assert!(
+            !asks(&format!("<html dir=auto>{}", split("x "))) && asks(&format!("<html dir=auto>{}", split("\u{627} ")))
+        );
+    }
+
+    #[test]
+    fn a_small_note_above_a_word_is_an_edge() {
+        // A style can hide the note, and then the word is one.
+        let names = cleaned(&link_to("bad.example", "<ruby>bank.<rt>x</rt>com</ruby>")).links[0]
+            .names
+            .clone();
+        assert_eq!(names.as_deref(), Some("bank.com"));
+    }
+
+    #[test]
+    fn equal_addresses_share_one_target() {
+        let url = Url::parse("mailto:ana@example.com").unwrap();
+        let mut targets = HashMap::new();
+        let first = shared(&mut targets, url.as_str(), &url, Ways::default());
+        let second = shared(&mut targets, url.as_str(), &url, Ways::default());
+        assert!(Rc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn wide_signs_do_not_hide_a_name() {
+        for text in [
+            "paypal.com\u{ff0f}login",
+            "https://paypal.com\u{ff0f}login",
+            "paypal.com\u{ff1f}a=1",
+            "ana\u{ff20}paypal.com",
+            "\u{884c}\u{ff1f}paypal.com",
+            "\u{548c}\u{ff0f}\u{6216}paypal.com",
+            "paypal.com\u{ff03}x",
+            "https://paypal.com\u{ff03}x",
+            "paypal.com\u{ff0c}x",
+            "paypal.com\u{ff01}now",
+            "paypal.com\u{ff06}x",
+            "paypal.com\u{ff1a}443",
+            "paypal.com\u{ff3c}login",
+            "ana\u{fe6b}paypal.com",
+        ] {
+            assert!(asks(&link_to("bad.example", text)), "{text}");
+            assert!(!asks(&link_to("paypal.com", text)), "{text}");
+        }
+        assert!(!asks(&link_to("shop.example", "\u{4ef7}\u{683c}\u{ff20}9.99\u{5143}")));
+    }
+
+    #[test]
+    fn many_pieces_do_not_silence_a_later_link() {
+        let pieces = "<b>q</b><b>zq</b><b>jj</b><b>kq</b><b>vw</b>".repeat(2);
+        let many = link_to("bad.example", &pieces).repeat(60);
+        let long = "a ".repeat(205_000);
+        for last in [
+            "<b>bank.</b><b>!</b><b>run/login</b>".to_string(),
+            "<b>https://paypal.</b><b>!</b><b>zip/x</b>".to_string(),
+            format!("{long}<b>bank.</b><b>!</b><b>run/login</b>"),
+            "<b>bank</b><b>!</b><b>.com/login</b>".to_string(),
+        ] {
+            let html = format!("<style>a{{}}</style>{many}{}", link_to("bad.example", &last));
+            assert!(cleaned(&html).links.pop().unwrap().names.is_some(), "{}", last.len());
         }
     }
 

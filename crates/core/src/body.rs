@@ -2,6 +2,7 @@
 
 use crate::{
     clean::{shows_nothing, text_to_html},
+    growth::Growth,
     message::{kind, text, Stored, Text},
 };
 
@@ -17,7 +18,7 @@ pub fn body(message: &Stored) -> Body {
     let texts = if message.parts.is_empty() {
         vec![]
     } else {
-        texts(message, 0)
+        texts(message, 0, &mut Growth::default())
     };
     let plain = texts.iter().all(|part| matches!(part.text, Text::Plain(_)));
     let texts = texts.into_iter().map(|part| match part.text {
@@ -37,7 +38,7 @@ struct Part {
 }
 
 /// The text in one part and in those inside it, in order.
-fn texts(message: &Stored, place: usize) -> Vec<Part> {
+fn texts(message: &Stored, place: usize, growth: &mut Growth) -> Vec<Part> {
     let part = &message.parts[place];
     let headers = if place == 0 { &message.headers } else { &part.headers };
     let kind = kind(headers);
@@ -52,7 +53,7 @@ fn texts(message: &Stored, place: usize) -> Vec<Part> {
             Some(body) if part.attachment.is_none() && !other_version => {
                 let text = text(headers, body);
                 let empty = match &text {
-                    Text::Html(html) => shows_nothing(html),
+                    Text::Html(html) => shows_nothing(html, growth),
                     Text::Plain(text) => text.trim().is_empty(),
                 };
                 vec![Part { text, empty }]
@@ -60,7 +61,7 @@ fn texts(message: &Stored, place: usize) -> Vec<Part> {
             _ => vec![],
         };
     }
-    let each: Vec<Vec<Part>> = inside.into_iter().map(|at| texts(message, at)).collect();
+    let each: Vec<Vec<Part>> = inside.into_iter().map(|at| texts(message, at, growth)).collect();
     let html = |parts: &[Part]| parts.iter().any(|part| matches!(part.text, Text::Html(_)));
     let shows = |parts: &[Part]| parts.iter().any(|part| !part.empty);
     let any = each.iter().any(|parts| shows(parts));
@@ -106,6 +107,10 @@ mod tests {
     const HIDDEN: &str = "Content-Type: text/html\r\n\r\n<div style='display: none'>a<br><b>b</b></div><p hidden>c</p>";
     const VIDEO: &str =
         "Content-Type: text/html\r\n\r\n<video><source src=//example.com/a><img src=//example.com/b></video>";
+    /// The browser ends the hidden box, so the heading shows.
+    const OPEN: &str = "Content-Type: text/html\r\n\r\n<div style=\"display:none\"><p>Preview text</div><h1>News</h1>";
+    /// A picture in the message itself.
+    const BEHIND: &str = "Content-Type: text/html\r\n\r\n<table background=cid:a><tr><td></table>";
     const DRAWN: &str = "Content-Type: text/html\r\n\r\n<div class=\"a\"></div>";
 
     #[test]
@@ -132,6 +137,16 @@ mod tests {
             (parts("alternative", &[PLAIN, DOT]), "[plain]", true),
             (parts("alternative", &[PLAIN, HIDDEN]), "[plain]", true),
             (parts("alternative", &[PLAIN, VIDEO]), "[plain]", true),
+            (
+                parts("alternative", &[PLAIN, OPEN]),
+                "<div style=\"display:none\"><p>Preview text</div><h1>News</h1>",
+                false,
+            ),
+            (
+                parts("alternative", &[PLAIN, BEHIND]),
+                "<table background=cid:a><tr><td></table>",
+                false,
+            ),
             // Nothing else has text, so it is shown, in case a style draws something.
             (DRAWN.to_string(), "<div class=\"a\"></div>", false),
             (parts("mixed", &[DRAWN, PICTURE]), "<div class=\"a\"></div>", false),
