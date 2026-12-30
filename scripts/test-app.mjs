@@ -2,7 +2,7 @@
 //   npx tauri build --debug --no-bundle && npm run test:app
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createSocket } from 'node:dgram';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -33,9 +33,13 @@ const port = await listen(outside);
 // Calls between browsers do not use a connection of the ordinary kind.
 const calls = createSocket('udp4').on('message', () => reached.push('a packet'));
 const callPort = await new Promise((done) => calls.bind(0, '127.0.0.1', () => done(calls.address().port)));
-const spare = createServer();
-const debugPort = await listen(spare);
-await new Promise((done) => spare.close(done));
+// WebView2 ignores what this test asks for when the app runs as an administrator. Then a policy of the computer opens this port.
+let debugPort = process.env.HERON_DEBUG_PORT;
+if (!debugPort) {
+  const spare = createServer();
+  debugPort = await listen(spare);
+  await new Promise((done) => spare.close(done));
+}
 
 const at = `http://127.0.0.1:${port}`;
 const hostile = `Content-Type: multipart/related; boundary=b
@@ -226,7 +230,7 @@ try {
   if (step === 'start the app') {
     const count = spawnSync('powershell', ['-NoProfile', '-Command', '@(Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count'], { encoding: 'utf8', timeout: 30_000 }).stdout?.trim();
     const state = heron.exitCode === null ? 'still runs' : `ended with ${heron.exitCode}`;
-    console.error(`The app ${state}. WebView2 has ${count} processes, and its debugging port is ${existsSync(join(data, 'EBWebView', 'DevToolsActivePort')) ? '' : 'not '}open.`);
+    console.error(`The app ${state}. There are ${count} processes of WebView2. Port ${debugPort} did not answer.`);
   }
   process.exitCode = 1;
 } finally {
