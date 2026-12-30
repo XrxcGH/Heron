@@ -104,6 +104,15 @@ impl Pair {
     fn complete(&self) -> bool {
         self.imap.is_some() && self.smtp.is_some()
     }
+
+    /// How people sign in to both. One server without passwords is enough to say so.
+    fn sign_in(&self) -> SignIn {
+        let halves = || [&self.imap, &self.smtp].into_iter().flatten();
+        halves()
+            .find(|half| half.sign_in == SignIn::Browser)
+            .or(halves().next())
+            .map_or(SignIn::Password, |half| half.sign_in)
+    }
 }
 
 impl Half {
@@ -248,9 +257,12 @@ impl<L: Lookup> Search<'_, L> {
     ) -> bool {
         if self.replaceable() {
             let (imap, smtp) = join!(imap, smtp);
+            // These places do not say how people sign in, so what the half says still counts.
+            let sign_in = self.pair.sign_in();
+            let half = |server| Half { server, sign_in };
             let pair = Pair {
-                imap: imap.map(Half::password),
-                smtp: smtp.map(Half::password),
+                imap: imap.map(half),
+                smtp: smtp.map(half),
             };
             return self.add(pair, source, confirm);
         }
@@ -270,13 +282,8 @@ impl<L: Lookup> Search<'_, L> {
         let Some(source) = self.source else {
             return vec![];
         };
-        let halves = || [&self.pair.imap, &self.pair.smtp].into_iter().flatten();
-        let sign_in = halves()
-            .find(|half| half.sign_in == SignIn::Browser)
-            .or(halves().next())
-            .map_or(SignIn::Password, |half| half.sign_in);
         vec![Found {
-            sign_in,
+            sign_in: self.pair.sign_in(),
             source,
             confirm: self.confirm,
             imap: self.pair.imap.map(|half| half.server),
@@ -298,11 +305,16 @@ impl<L: Lookup> Search<'_, L> {
     async fn published(&mut self, domain: &str, source: Source, confirm: bool) -> bool {
         let own = format!("autoconfig.{domain}/mail/config-v1.1.xml");
         let well_known = format!("https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml");
-        let pair = together(self.settings(format!("https://{own}")), self.settings(well_known)).await;
-        if self.add(pair, source, confirm) {
+        let safe = together(self.settings(format!("https://{own}")), self.settings(well_known)).await;
+        if self.add(safe.clone(), source, confirm) {
             return true;
         }
-        let pair = self.settings(format!("http://{own}")).await;
+        let open = self.settings(format!("http://{own}")).await;
+        // This only adds to what the same domain says over a verified connection.
+        let pair = Pair {
+            imap: safe.imap.or(open.imap),
+            smtp: safe.smtp.or(open.smtp),
+        };
         self.add(pair, source, true)
     }
 
@@ -1080,6 +1092,69 @@ mod tests {
                 Some(("imap.provider.example".into(), Source::Dns, true)),
                 "{address}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_page_of_a_provider_only_adds_to_its_verified_one() {
+        let open = "http://autoconfig.provider.example/mail/config-v1.1.xml";
+        for (address, side, kind, expected) in [
+            (
+                "https://autoconfig.provider.example/mail/config-v1.1.xml",
+                "incomingServer",
+                "imap",
+                ["a.example.net", "smtp.example.com"],
+            ),
+            (
+                "https://provider.example/.well-known/autoconfig/mail/config-v1.1.xml",
+                "outgoingServer",
+                "smtp",
+                ["imap.example.com", "a.example.net"],
+            ),
+        ] {
+            let made = Made {
+                pages: HashMap::from([
+                    (
+                        address.to_string(),
+                        half(side, kind, "a.example.net", "password-cleartext"),
+                    ),
+                    (open.to_string(), page("example.com")),
+                ]),
+                mail_hosts: HashMap::from([("example.org.".to_string(), vec!["mx1.provider.example.".to_string()])]),
+                ..Made::default()
+            };
+            let found = find("ana@example.org", &made).await.remove(0);
+            assert_eq!(
+                (both(&found), found.source, found.confirm),
+                (expected, Source::Dns, true),
+                "{address}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_place_that_does_not_say_how_to_sign_in_changes_nothing_about_it() {
+        let own =
+            || [("imap.example.org", 993), ("smtp.example.org", 465)].map(|(host, port)| (host.to_string(), port));
+        for (database, listed, servers, expected) in [
+            (None, services([]), own().to_vec(), SignIn::Browser),
+            (None, services(["_imaps", "_submissions"]), vec![], SignIn::Browser),
+            // This one says it.
+            (Some(page("example.com")), services([]), vec![], SignIn::Password),
+        ] {
+            let mut made = Made {
+                pages: HashMap::from([(
+                    OPEN.to_string(),
+                    half("incomingServer", "imap", "a.example.net", "OAuth2"),
+                )]),
+                places: listed,
+                servers,
+                ..Made::default()
+            };
+            made.pages.extend(database.map(|page| (DATABASE.to_string(), page)));
+            let found = find("ana@example.org", &made).await.remove(0);
+            assert!(found.imap.is_some() && found.smtp.is_some());
+            assert_eq!(found.sign_in, expected, "{:?}", found.source);
         }
     }
 

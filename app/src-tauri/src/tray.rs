@@ -47,8 +47,10 @@ pub struct Tray {
     waits: AtomicBool,
     /// Whether the page wants to tell the person about the tray before the window closes.
     explains: AtomicBool,
-    /// Whether the page was asked to do that, and has not yet.
-    asked: AtomicBool,
+    /// The number of the question whether it does that, until the page answers. 0 if there is none.
+    asked: AtomicU32,
+    /// How many times the page was asked.
+    questions: AtomicU32,
     /// Whether the page was told that nobody sees it.
     asleep: AtomicBool,
 }
@@ -57,7 +59,8 @@ pub struct Tray {
 #[derive(Debug, PartialEq, Eq)]
 enum Close {
     Quit,
-    Explain,
+    /// With the number of the question.
+    Explain(u32),
     Hide,
 }
 
@@ -69,12 +72,13 @@ impl Tray {
         }
         // Only once, so that a second click always closes the window.
         let explains = self.explains.swap(false, Ordering::Relaxed);
-        self.asked.store(explains, Ordering::Relaxed);
-        if explains {
-            Close::Explain
-        } else {
-            Close::Hide
+        if !explains {
+            self.asked.store(0, Ordering::Relaxed);
+            return Close::Hide;
         }
+        let question = self.questions.fetch_add(1, Ordering::Relaxed) + 1;
+        self.asked.store(question, Ordering::Relaxed);
+        Close::Explain(question)
     }
 
     /// Draws the count. Says whether to try again later, which one caller does for all.
@@ -252,7 +256,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
 fn close(app: &AppHandle) {
     match app.state::<Tray>().close(app.tray_by_id(ID).is_some()) {
         Close::Quit => updates::quit(app),
-        Close::Explain => explain(app.clone()),
+        Close::Explain(question) => explain(app.clone(), question),
         Close::Hide => {
             if !hide(app) {
                 updates::quit(app);
@@ -262,22 +266,27 @@ fn close(app: &AppHandle) {
 }
 
 /// Asks the page to tell the person about the tray, and closes the window if the page does not answer.
-fn explain(app: AppHandle) {
+fn explain(app: AppHandle, question: u32) {
     // The taskbar can close a minimized window, and nobody would see the words there.
     let window = app.get_webview_window("main");
     if window.is_some_and(|window| window.is_minimized().unwrap_or(false)) {
         show(&app);
     }
     let _ = app.emit_to("main", "closing", ());
-    spawn(close_without_answer(app, close));
+    spawn(close_without_answer(app, question, close));
 }
 
-async fn close_without_answer<R: Runtime>(app: AppHandle<R>, close: impl FnOnce(&AppHandle<R>) + Send + 'static) {
+/// Does nothing when the window was closed again since, because that question has its own time.
+async fn close_without_answer<R: Runtime>(
+    app: AppHandle<R>,
+    question: u32,
+    close: impl FnOnce(&AppHandle<R>) + Send + 'static,
+) {
     sleep(ANSWER_TIME).await;
     let handle = app.clone();
     // The main thread also opens the window. On another one, the window could open while it is only half hidden, and stay blank.
     let _ = app.run_on_main_thread(move || {
-        if handle.state::<Tray>().asked.load(Ordering::Relaxed) {
+        if handle.state::<Tray>().asked.load(Ordering::Relaxed) == question {
             close(&handle);
         }
     });
@@ -292,7 +301,7 @@ pub fn explain_tray(tray: State<Tray>, explains: bool) {
 /// The page shows its words, so the window waits for the person.
 #[tauri::command]
 pub fn tray_explained(tray: State<Tray>) {
-    tray.asked.store(false, Ordering::Relaxed);
+    tray.asked.store(0, Ordering::Relaxed);
 }
 
 #[tauri::command]
@@ -462,15 +471,18 @@ mod tests {
         assert_eq!(tray.close(true), Close::Hide);
         tray.explains.store(true, Ordering::Relaxed);
         assert_eq!(tray.close(false), Close::Quit);
-        assert_eq!(tray.close(true), Close::Explain);
-        assert!(tray.asked.load(Ordering::Relaxed));
+        assert_eq!(tray.close(true), Close::Explain(1));
+        assert_eq!(tray.asked.load(Ordering::Relaxed), 1);
         // A page that does not answer cannot keep the window open, and the wait for its answer is over.
         assert_eq!(tray.close(true), Close::Hide);
-        assert!(!tray.asked.load(Ordering::Relaxed));
+        assert_eq!(tray.asked.load(Ordering::Relaxed), 0);
+        // The next question is another one, so that the wait for the first cannot end it.
+        tray.explains.store(true, Ordering::Relaxed);
+        assert_eq!(tray.close(true), Close::Explain(2));
     }
 
-    /// Closes the window of an app whose page was asked, and says which threads closed it.
-    fn closed_on(asked: bool) -> Vec<thread::ThreadId> {
+    /// Waits for the answer to question 1 while this one is open, and says which threads closed the window.
+    fn closed_on(asked: u32) -> Vec<thread::ThreadId> {
         let app = mock_builder()
             .manage(Tray::default())
             .build(mock_context(noop_assets()))
@@ -490,7 +502,7 @@ mod tests {
                         .build()
                         .unwrap();
                     let close = move |_: &AppHandle<_>| says.send(thread::current().id()).unwrap();
-                    time.block_on(close_without_answer(app.clone(), close));
+                    time.block_on(close_without_answer(app.clone(), 1, close));
                     // The app stops with its last window.
                     app.get_webview_window("main").unwrap().destroy().unwrap();
                 });
@@ -501,8 +513,9 @@ mod tests {
 
     #[test]
     fn a_page_that_does_not_answer_is_closed_on_the_main_thread() {
-        assert_eq!(closed_on(true), [thread::current().id()]);
-        assert!(closed_on(false).is_empty());
+        assert_eq!(closed_on(1), [thread::current().id()]);
+        assert!(closed_on(0).is_empty());
+        assert!(closed_on(2).is_empty());
     }
 
     #[tokio::test(start_paused = true)]
