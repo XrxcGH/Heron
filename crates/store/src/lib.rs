@@ -29,6 +29,10 @@ const FILE: &str = "heron.db";
 const COPY: &str = "heron.db.before-upgrade";
 const LOCK: &str = "heron.lock";
 const ASIDE: &str = "Damaged mail";
+/// An empty file in a folder that does not hold all of its database yet.
+const MOVING: &str = "heron.moving";
+/// What that file is called when everything is there, until the person was told.
+const UNTOLD: &str = "heron.untold";
 const KEY: &str = "Database key";
 const TRIES: u32 = 10;
 const PAUSE: Duration = Duration::from_millis(100);
@@ -61,6 +65,9 @@ pub struct Store {
     db: Connection,
     /// Holds a folder of encrypted attachments for each database.
     files: PathBuf,
+    /// Every folder with a database that was set aside, until `aside_was_told`. The person may not know about them, because Heron can stop
+    /// at any time.
+    pub aside: Vec<PathBuf>,
     /// Held until the database is closed.
     _lock: File,
 }
@@ -72,26 +79,30 @@ impl Store {
     }
 
     /// Moves a database that cannot be read, and its copy from an upgrade, into a folder of their own, so that the next `open` makes a
-    /// new one. Returns that folder. Nothing is deleted, and the key stays. The database must be closed.
+    /// new one. Returns that folder. Nothing is deleted, and the key stays. The database must be closed. After an error, everything is where
+    /// it was, or the next `open` finishes the move. If the key is lost too, the next `open` needs `replace_lost_key` first.
     pub fn set_aside(dir: &Path) -> Result<PathBuf, OpenError> {
         let _lock = lock(dir)?;
-        let names = [
-            // The copy first. Without its database, the next start would bring it back.
-            COPY.to_string(),
-            format!("{COPY}.part"),
-            format!("{FILE}-wal"),
-            format!("{FILE}-shm"),
-            FILE.to_string(),
-        ];
-        let aside = new_folder(dir)?;
-        for name in names {
-            let from = dir.join(&name);
-            // A name that cannot be read is an error, and not a reason to leave the file.
-            if from.try_exists()? {
-                patiently(|| fs::rename(&from, aside.join(&name)))?;
-            }
+        Ok(move_aside(dir, &rename)?)
+    }
+
+    /// Call this after the person was told about the folders in `aside`.
+    pub fn aside_was_told(&self) -> io::Result<()> {
+        self.aside
+            .iter()
+            .try_for_each(|folder| patiently(|| remove(&folder.join(UNTOLD))))
+    }
+
+    /// Makes a new key if the old one is lost. Only for a person who chose to start again, because mail that was set aside can never be read
+    /// after this, even if the old key would come back. Refuses while a database is in place.
+    pub fn replace_lost_key(dir: &Path, keys: &dyn KeyStore) -> Result<(), OpenError> {
+        let _lock = lock(dir)?;
+        finish_aside(dir, &rename)?;
+        let in_place = has_content(&dir.join(FILE))? || has_content(&dir.join(COPY))?;
+        match find_key(keys, true) {
+            Err(OpenError::KeyMissing) if !in_place => Ok(keep_key(keys, &Secret::random()?)?),
+            found => found.map(|_| ()),
         }
-        Ok(aside)
     }
 
     pub fn setting(&self, key: &str) -> rusqlite::Result<Option<String>> {
@@ -113,6 +124,9 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
     fs::create_dir_all(dir)?;
     // First, because two copies that start together could each make a key, and mail stored with one of them would be lost.
     let lock = lock(dir)?;
+    // Before anything looks at the database, which may be here without its log.
+    finish_aside(dir, &rename)?;
+    let folders = aside_folders(dir)?;
     let file = dir.join(FILE);
     let mut exists = has_content(&file)?;
     if !exists && has_content(&dir.join(COPY))? {
@@ -123,7 +137,8 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
         patiently(|| fs::rename(dir.join(COPY), &file))?;
         exists = true;
     }
-    let mut key = find_key(keys, exists)?;
+    // Mail that was set aside needs the key too. A new one would replace it.
+    let mut key = find_key(keys, exists || !folders.is_empty())?;
     let made = key.is_none();
     if made {
         // Stored before the database is made, so no database is ever without its key.
@@ -152,11 +167,18 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
             return Err(error.into());
         }
     }
+    let mut aside = Vec::new();
+    for folder in folders {
+        if folder.join(UNTOLD).try_exists()? {
+            aside.push(folder);
+        }
+    }
     // The upgrade is one transaction, so a copy that is still here is no longer needed. If something holds it, the next start tries again.
     let _ = fs::remove_file(dir.join(COPY));
     Ok(Store {
         db,
         files: dir.join(files::FOLDER),
+        aside,
         _lock: lock,
     })
 }
@@ -170,12 +192,120 @@ fn lock(dir: &Path) -> Result<File, OpenError> {
     Ok(lock)
 }
 
-/// The first free one of `Damaged mail 1`, `Damaged mail 2`, and so on.
+type Rename<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<()>;
+
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    patiently(|| fs::rename(from, to))
+}
+
+/// Everything that is set aside, now and in `folder`. The order does not matter, because `open` finishes any part of it.
+fn aside_files(dir: &Path, folder: &Path) -> [(PathBuf, PathBuf); 5] {
+    [
+        FILE.to_string(),
+        format!("{FILE}-wal"),
+        format!("{FILE}-shm"),
+        COPY.to_string(),
+        format!("{COPY}.part"),
+    ]
+    .map(|name| (dir.join(&name), folder.join(&name)))
+}
+
+/// Every folder with a database that was set aside, even if the person gave it a longer name.
+fn aside_folders(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut folders = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(ASIDE) && !entry.file_type()?.is_file() {
+            folders.push(entry.path());
+        }
+    }
+    folders.sort();
+    Ok(folders)
+}
+
+/// Moves the files into the folder of an earlier try that is not finished, or into a new one.
+fn move_aside(dir: &Path, rename: Rename) -> io::Result<PathBuf> {
+    for folder in aside_folders(dir)? {
+        if folder.join(MOVING).try_exists()? {
+            return fill(dir, &folder, rename).map(|()| folder);
+        }
+    }
+    let folder = new_folder(dir)?;
+    // On the disk before anything moves, because `open` finishes only a folder that has it.
+    patiently(|| File::create(folder.join(MOVING))?.sync_all())?;
+    fill(dir, &folder, rename).map(|()| folder)
+}
+
+/// Moves the files into the folder, and then marks it as finished. If a step fails, everything goes back.
+fn fill(dir: &Path, folder: &Path, rename: Rename) -> io::Result<()> {
+    let files = aside_files(dir, folder);
+    let filled = left_to_move(&files).and_then(|left| {
+        left.iter()
+            .try_for_each(|(here, there)| rename(here, there))
+            // Not a new name for the folder. Windows refuses that while another program has one of the files open.
+            .and_then(|()| rename(&folder.join(MOVING), &folder.join(UNTOLD)))
+            .inspect_err(|_| {
+                // What cannot go back stays in the folder, and the next start moves the rest there too.
+                for (here, there) in &files {
+                    if there.exists() {
+                        let _ = rename(there, here);
+                    }
+                }
+            })
+    });
+    if filled.is_err() {
+        let _ = remove_if_unused(dir, folder);
+    }
+    filled
+}
+
+fn left_to_move(files: &[(PathBuf, PathBuf)]) -> io::Result<Vec<&(PathBuf, PathBuf)>> {
+    let mut left = Vec::new();
+    for file in files {
+        // A name that cannot be read is an error, and not a reason to leave the file.
+        if file.0.try_exists()? {
+            // Renaming would replace the other one.
+            if file.1.try_exists()? {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            left.push(file);
+        }
+    }
+    Ok(left)
+}
+
+/// Finishes what `set_aside` began before Heron stopped. If no file was moved yet, the database stays where it is.
+fn finish_aside(dir: &Path, rename: Rename) -> io::Result<()> {
+    for folder in aside_folders(dir)? {
+        if folder.join(MOVING).try_exists()? && !remove_if_unused(dir, &folder)? {
+            fill(dir, &folder, rename)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes an unfinished folder, unless something was moved there. Returns whether it was unused.
+fn remove_if_unused(dir: &Path, folder: &Path) -> io::Result<bool> {
+    for (_, there) in aside_files(dir, folder) {
+        if there.try_exists()? {
+            return Ok(false);
+        }
+    }
+    let _ = fs::remove_file(folder.join(MOVING));
+    let _ = fs::remove_dir(folder);
+    Ok(true)
+}
+
+/// The first free one of `Damaged mail 1`, `Damaged mail 2`, and so on. An empty one is free, because Heron can stop just after it makes one.
 fn new_folder(dir: &Path) -> io::Result<PathBuf> {
     for number in 1.. {
         let folder = dir.join(format!("{ASIDE} {number}"));
         match fs::create_dir(&folder) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_none()) {
+                    return Ok(folder);
+                }
+            }
             made => return made.map(|()| folder),
         }
     }
@@ -322,7 +452,7 @@ fn copy(db: Connection, dir: &Path, key: &Secret) -> Result<Connection, OpenErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::{cell::Cell, panic, sync::Mutex};
 
     fn all_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         let mut files: Vec<_> = fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
@@ -597,15 +727,16 @@ mod tests {
             let mut damaged = fs::read(at(FILE)).unwrap();
             damaged[100] ^= 1;
             fs::write(at(FILE), &damaged).unwrap();
-            for more in [COPY, "heron.db.before-upgrade.part", "heron.db-wal", "heron.db-shm"] {
+            assert!(matches!(Store::open(dir.path(), &keys), Err(OpenError::Unreadable)));
+            let others = [COPY, "heron.db.before-upgrade.part", "heron.db-wal", "heron.db-shm"];
+            for more in others {
                 fs::write(at(more), more).unwrap();
             }
-            assert!(matches!(Store::open(dir.path(), &keys), Err(OpenError::Unreadable)));
 
             let aside = Store::set_aside(dir.path()).unwrap();
             assert_eq!(aside, at(&format!("{ASIDE} {number}")));
             assert!(fs::read(aside.join(FILE)).unwrap() == damaged);
-            for more in [COPY, "heron.db.before-upgrade.part"] {
+            for more in others {
                 assert_eq!(fs::read_to_string(aside.join(more)).unwrap(), more);
             }
             let left = fs::read_dir(dir.path()).unwrap().map(|one| one.unwrap().file_name());
@@ -615,6 +746,423 @@ mod tests {
             assert!(left.is_empty(), "{left:?}");
             assert!(keys.get(KEY).unwrap() == key);
         }
+    }
+
+    /// A database whose newest change is only in its log, with everything else that can be beside it.
+    fn with_a_log(keys: &MemoryKeys) -> tempfile::TempDir {
+        let (from, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = Store::open(from.path(), keys).unwrap();
+        store.set_setting("mode", "light").unwrap();
+        store
+            .db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        store.set_setting("mode", "dark").unwrap();
+        // Copied while it is open, because closing it would empty the log.
+        for (here, there) in aside_files(from.path(), dir.path()) {
+            let name = here.file_name().unwrap();
+            let bytes = fs::read(&here).unwrap_or(name.as_encoded_bytes().to_vec());
+            fs::write(there, bytes).unwrap();
+        }
+        dir
+    }
+
+    fn mode(dir: &Path, keys: &dyn KeyStore) -> Option<String> {
+        Store::open(dir, keys).unwrap().setting("mode").unwrap()
+    }
+
+    /// The first folder, as Heron leaves it when it stops before it moves the files.
+    fn unfinished(dir: &Path) -> PathBuf {
+        let folder = dir.join(format!("{ASIDE} 1"));
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join(MOVING), "").unwrap();
+        folder
+    }
+
+    /// The same, when it stops after it moved the log.
+    fn without_its_log(keys: &MemoryKeys) -> (tempfile::TempDir, PathBuf) {
+        let dir = with_a_log(keys);
+        let folder = unfinished(dir.path());
+        fs::rename(dir.path().join("heron.db-wal"), folder.join("heron.db-wal")).unwrap();
+        (dir, folder)
+    }
+
+    /// Makes a link to itself, which leads nowhere.
+    fn link_to_itself(path: &Path) {
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([path, path])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(path, path).unwrap();
+        assert!(path.try_exists().is_err());
+    }
+
+    /// Starts Heron after a stop. The database and its log must be together, in place or set aside. Returns whether they were set aside.
+    fn start_after_a_stop(dir: &Path, keys: &MemoryKeys, before: &[(PathBuf, Vec<u8>)], when: &str) -> bool {
+        let store = Store::open(dir, keys).unwrap();
+        let (found, told) = (store.setting("mode").unwrap(), store.aside.clone());
+        drop(store);
+        let aside = dir.join(format!("{ASIDE} 1"));
+        assert!(!aside.join(MOVING).exists(), "{when}");
+        assert!(!dir.join(format!("{ASIDE} 2")).exists(), "{when}");
+        if !aside.exists() {
+            assert_eq!(found.as_deref(), Some("dark"), "{when}");
+            return false;
+        }
+        assert_eq!(found, None, "{when}");
+        assert_eq!(told, [&*aside], "{when}");
+        assert_eq!(all_files(&aside).len(), before.len() + 1, "{when}");
+        for (path, bytes) in before {
+            let name = path.file_name().unwrap();
+            assert!(fs::read(aside.join(name)).unwrap() == *bytes, "{name:?} {when}");
+        }
+        assert_eq!(mode(&aside, keys).as_deref(), Some("dark"), "{when}");
+        true
+    }
+
+    #[test]
+    fn a_stop_at_any_step_keeps_the_database_and_its_log_together() {
+        let keys = MemoryKeys::default();
+        // Without a failure there are six steps. With one, there are up to five more that move everything back.
+        for fails in [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)] {
+            for stops in 0.. {
+                let dir = with_a_log(&keys);
+                let before = all_files(dir.path());
+                let step = Cell::new(0);
+                let rename = |from: &Path, to: &Path| {
+                    let now = step.replace(step.get() + 1);
+                    if now == stops {
+                        // Stops here, and nothing after it runs.
+                        panic::resume_unwind(Box::new("stopped"));
+                    }
+                    if Some(now) == fails {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    fs::rename(from, to)
+                };
+                let result = panic::catch_unwind(panic::AssertUnwindSafe(|| move_aside(dir.path(), &rename)));
+                let when = format!("when step {fails:?} fails and Heron stops before step {stops}");
+                let stopped = result.is_err();
+                if let Ok(result) = result {
+                    assert_eq!(result.is_err(), fails.is_some(), "{when}");
+                    assert_eq!(stops, fails.map_or(6, |fails| 2 * fails + 1), "{when}");
+                }
+                let aside = start_after_a_stop(dir.path(), &keys, &before, &when);
+                if !stopped {
+                    assert_eq!(aside, fails.is_none(), "{when}");
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_start_finishes_every_part_of_a_database_that_was_being_set_aside() {
+        let keys = MemoryKeys::default();
+        for moved in 0..1 << 5 {
+            let dir = with_a_log(&keys);
+            let before = all_files(dir.path());
+            let folder = unfinished(dir.path());
+            for (number, (here, there)) in aside_files(dir.path(), &folder).iter().enumerate() {
+                if moved & (1 << number) != 0 {
+                    fs::rename(here, there).unwrap();
+                }
+            }
+            let aside = start_after_a_stop(dir.path(), &keys, &before, &format!("with {moved:05b} moved"));
+            assert_eq!(aside, moved != 0, "{moved:05b}");
+        }
+    }
+
+    #[test]
+    fn a_stop_before_anything_moves_changes_nothing() {
+        let keys = MemoryKeys::default();
+        let dir = with_a_log(&keys);
+        // Between making the folder and marking it, which is also how the way back can leave it.
+        let folder = dir.path().join(format!("{ASIDE} 1"));
+        fs::create_dir(&folder).unwrap();
+        let store = Store::open(dir.path(), &keys).unwrap();
+        assert_eq!(store.setting("mode").unwrap().as_deref(), Some("dark"));
+        assert!(store.aside.is_empty());
+        drop(store);
+        assert_eq!(Store::set_aside(dir.path()).unwrap(), folder);
+    }
+
+    #[test]
+    fn a_start_says_where_a_database_is_until_the_person_was_told() {
+        let keys = MemoryKeys::default();
+        let (dir, folder) = without_its_log(&keys);
+        let open = || Store::open(dir.path(), &keys);
+        struct Broken;
+        impl KeyStore for Broken {
+            fn get(&self, _: &str) -> Result<Option<Secret>, KeyError> {
+                Err(KeyError::Unavailable)
+            }
+            fn set(&self, _: &str, _: &Secret) -> Result<(), KeyError> {
+                Err(KeyError::Unavailable)
+            }
+            fn delete(&self, _: &str) -> Result<(), KeyError> {
+                Err(KeyError::Unavailable)
+            }
+        }
+        // This start moves the rest, and then fails.
+        assert!(matches!(Store::open(dir.path(), &Broken), Err(OpenError::Key(_))));
+        assert!(folder.join(FILE).exists());
+        assert_eq!(open().unwrap().aside, [&*folder]);
+        // Set aside again before anyone was told about the first one.
+        let second = Store::set_aside(dir.path()).unwrap();
+        let store = open().unwrap();
+        assert_eq!(store.aside, [folder, second]);
+        store.aside_was_told().unwrap();
+        drop(store);
+        assert!(open().unwrap().aside.is_empty());
+    }
+
+    #[test]
+    fn the_key_of_mail_that_was_set_aside_is_never_replaced() {
+        for (finished, misses) in [(false, 1), (false, 3), (true, 1), (true, 3), (true, TRIES + 1)] {
+            let keys = Forgetful::new(0, 0);
+            let (dir, folder) = without_its_log(&keys.inside);
+            if finished {
+                Store::set_aside(dir.path()).unwrap();
+            }
+            let key = keys.inside.get(KEY).unwrap();
+            *keys.misses.lock().unwrap() = misses;
+            let result = Store::open(dir.path(), &keys);
+            if misses > TRIES {
+                assert!(matches!(result, Err(OpenError::KeyMissing)));
+            } else {
+                assert_eq!(result.unwrap().aside, [&*folder]);
+            }
+            assert!(keys.inside.get(KEY).unwrap() == key, "{finished} {misses}");
+            assert_eq!(mode(&folder, &keys).as_deref(), Some("dark"));
+        }
+    }
+
+    #[test]
+    fn a_lost_key_is_replaced_only_when_asked_and_when_nothing_needs_it() {
+        let keys = MemoryKeys::default();
+        let dir = with_a_log(&keys);
+        let key = keys.get(KEY).unwrap();
+        Store::replace_lost_key(dir.path(), &keys).unwrap();
+        assert!(keys.get(KEY).unwrap() == key, "it was not lost");
+
+        keys.delete(KEY).unwrap();
+        for only in [FILE, COPY] {
+            let one = tempfile::tempdir().unwrap();
+            fs::copy(dir.path().join(only), one.path().join(only)).unwrap();
+            let result = Store::replace_lost_key(one.path(), &keys);
+            assert!(matches!(result, Err(OpenError::KeyMissing)), "{only}");
+        }
+        Store::set_aside(dir.path()).unwrap();
+        assert!(matches!(Store::open(dir.path(), &keys), Err(OpenError::KeyMissing)));
+        assert_eq!(keys.get(KEY).unwrap(), None);
+        Store::replace_lost_key(dir.path(), &keys).unwrap();
+        assert_eq!(mode(dir.path(), &keys), None);
+
+        // A database that is only partly set aside is not in place.
+        let (dir, folder) = without_its_log(&keys);
+        keys.delete(KEY).unwrap();
+        Store::replace_lost_key(dir.path(), &keys).unwrap();
+        assert!(folder.join(FILE).exists());
+    }
+
+    #[test]
+    fn a_failed_try_to_set_a_database_aside_changes_nothing() {
+        let keys = MemoryKeys::default();
+        let dir = with_a_log(&keys);
+        let before = all_files(dir.path());
+        for fails in 0..6 {
+            let step = Cell::new(0);
+            let rename = |from: &Path, to: &Path| match step.replace(step.get() + 1) {
+                now if now == fails => Err(io::ErrorKind::PermissionDenied.into()),
+                _ => fs::rename(from, to),
+            };
+            let error = move_aside(dir.path(), &rename).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            // This also fails if a folder is left.
+            assert!(before == all_files(dir.path()), "{fails}");
+        }
+        let aside = Store::set_aside(dir.path()).unwrap();
+        assert_eq!(aside, dir.path().join(format!("{ASIDE} 1")));
+        assert_eq!(all_files(&aside).len(), before.len() + 1);
+    }
+
+    #[test]
+    fn a_failed_try_moves_back_everything_it_can() {
+        let keys = MemoryKeys::default();
+        // The log is there from an earlier try. Now nothing can be finished, and the database cannot go back.
+        let (dir, folder) = without_its_log(&keys);
+        let rename = |from: &Path, to: &Path| {
+            if from == folder.join(MOVING) || from == folder.join(FILE) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(from, to)
+        };
+        move_aside(dir.path(), &rename).unwrap_err();
+        for (here, there) in aside_files(dir.path(), &folder) {
+            assert_eq!(here.exists(), !here.ends_with(FILE), "{here:?}");
+            assert_eq!(there.exists(), here.ends_with(FILE), "{there:?}");
+        }
+        assert!(folder.join(MOVING).exists());
+    }
+
+    #[test]
+    fn only_a_folder_that_can_be_made_or_is_empty_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |number| dir.path().join(format!("{ASIDE} {number}"));
+        assert_eq!(
+            new_folder(&dir.path().join("gone")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::create_dir(at(1)).unwrap();
+        fs::write(at(1).join("mail"), "").unwrap();
+        fs::write(at(2), "a file").unwrap();
+        link_to_itself(&at(3));
+        assert_eq!(new_folder(dir.path()).unwrap(), at(4));
+        assert_eq!(aside_folders(dir.path()).unwrap(), [at(1), at(3), at(4)]);
+    }
+
+    #[test]
+    fn a_second_try_uses_the_same_folder() {
+        let keys = MemoryKeys::default();
+        let dir = with_a_log(&keys);
+        let before = all_files(dir.path());
+        let step = Cell::new(0);
+        // From the third step on, nothing can be moved, not even back.
+        let rename = |from: &Path, to: &Path| match step.replace(step.get() + 1) {
+            0..2 => fs::rename(from, to),
+            _ => Err(io::ErrorKind::PermissionDenied.into()),
+        };
+        move_aside(dir.path(), &rename).unwrap_err();
+        assert!(dir.path().join(format!("{ASIDE} 1")).join(MOVING).exists());
+        Store::set_aside(dir.path()).unwrap();
+        assert!(start_after_a_stop(dir.path(), &keys, &before, "after a second try"));
+    }
+
+    #[test]
+    fn setting_aside_never_replaces_a_file() {
+        let keys = MemoryKeys::default();
+        for name in ["heron.db", "heron.db-wal", COPY] {
+            let dir = with_a_log(&keys);
+            let (before, folder) = (all_files(dir.path()), unfinished(dir.path()));
+            fs::write(folder.join(name), "another").unwrap();
+            for _ in 0..2 {
+                assert!(matches!(Store::set_aside(dir.path()), Err(OpenError::File(_))));
+                assert!(matches!(Store::open(dir.path(), &keys), Err(OpenError::File(_))));
+            }
+            assert_eq!(fs::read(folder.join(name)).unwrap(), b"another");
+            assert_eq!(all_files(&folder).len(), 2);
+            fs::remove_dir_all(&folder).unwrap();
+            assert!(before == all_files(dir.path()), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_start_finishes_nothing_while_another_heron_runs() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let _store = Store::open(dir.path(), &keys).unwrap();
+        let folder = unfinished(dir.path());
+        fs::write(folder.join(COPY), "copy").unwrap();
+        assert!(matches!(Store::open(dir.path(), &keys), Err(OpenError::InUse)));
+        assert!(matches!(
+            Store::replace_lost_key(dir.path(), &keys),
+            Err(OpenError::InUse)
+        ));
+        assert!(folder.join(MOVING).exists());
+    }
+
+    #[test]
+    fn a_file_whose_name_cannot_be_read_is_not_left_behind() {
+        let keys = MemoryKeys::default();
+        let dir = with_a_log(&keys);
+        let log = dir.path().join("heron.db-wal");
+        fs::remove_file(&log).unwrap();
+        link_to_itself(&log);
+        assert!(matches!(Store::set_aside(dir.path()), Err(OpenError::File(_))));
+        assert!(dir.path().join(FILE).exists());
+        assert!(!dir.path().join(format!("{ASIDE} 1")).exists());
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_read_in_an_unfinished_folder_is_an_error() {
+        let keys = MemoryKeys::default();
+        for name in ["heron.db-wal", MOVING] {
+            let (dir, folder) = without_its_log(&keys);
+            // Alone in the folder, so nothing else says that it is in use.
+            fs::remove_file(folder.join(name)).unwrap();
+            link_to_itself(&folder.join(name));
+            for _ in 0..2 {
+                assert!(matches!(Store::open(dir.path(), &keys), Err(OpenError::File(_))));
+                assert!(dir.path().join(FILE).exists());
+                assert!(!dir.path().join("heron.db-wal").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_read_is_not_replaced() {
+        let keys = MemoryKeys::default();
+        let dir = with_a_log(&keys);
+        let log = unfinished(dir.path()).join("heron.db-wal");
+        link_to_itself(&log);
+        let step = Cell::new(0);
+        let rename = |from: &Path, to: &Path| {
+            step.set(step.get() + 1);
+            fs::rename(from, to)
+        };
+        move_aside(dir.path(), &rename).unwrap_err();
+        assert_eq!(step.get(), 0);
+        assert!(log.symlink_metadata().is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_shares_a_file_does_not_stop_setting_aside() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let keys = MemoryKeys::default();
+        let dir = with_a_log(&keys);
+        let before = all_files(dir.path());
+        // Read, write, and delete, as some backup programs do.
+        let _held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(7)
+            .open(dir.path().join(FILE))
+            .unwrap();
+        Store::set_aside(dir.path()).unwrap();
+        assert!(start_after_a_stop(dir.path(), &keys, &before, "while a file is shared"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setting_aside_waits_for_a_moment_when_a_file_is_held() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let keys = MemoryKeys::default();
+        let dir = with_a_log(&keys);
+        let before = all_files(dir.path());
+        let hold = || {
+            let mut how = fs::OpenOptions::new();
+            how.read(true)
+                .share_mode(0)
+                .open(dir.path().join("heron.db-shm"))
+                .unwrap()
+        };
+        let held = hold();
+        assert!(matches!(Store::set_aside(dir.path()), Err(OpenError::File(_))));
+        drop(held);
+        assert!(before == all_files(dir.path()));
+        let held = hold();
+        let release = std::thread::spawn(move || {
+            sleep(PAUSE);
+            drop(held);
+        });
+        let aside = Store::set_aside(dir.path()).unwrap();
+        release.join().unwrap();
+        assert_eq!(aside, dir.path().join(format!("{ASIDE} 1")));
     }
 
     #[test]
