@@ -1,12 +1,12 @@
 //! Downloads the pictures that a message shows. The sender chose the addresses, so each one is treated as an attack.
 
+use crate::web;
 use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
     header::ACCEPT,
     redirect::Policy,
-    Certificate, Client, ClientBuilder,
+    Client, ClientBuilder,
 };
-use rustls::{pki_types::CertificateDer, RootCertStore};
 use std::{
     error::Error,
     io,
@@ -65,10 +65,10 @@ pub enum Refused {
 }
 
 #[derive(Clone, Copy)]
-struct Limits {
-    public: fn(IpAddr) -> bool,
-    bytes: usize,
-    time: Duration,
+pub(crate) struct Limits {
+    pub public: fn(IpAddr) -> bool,
+    pub bytes: usize,
+    pub time: Duration,
 }
 
 /// The downloads of one message.
@@ -112,7 +112,7 @@ impl Pictures {
     }
 
     fn with(limits: Limits, names: Arc<dyn Names>) -> Result<Pictures, Refused> {
-        let client = client(Client::builder().tls_certs_only(roots()), limits, names).map_err(|_| Refused::Failed)?;
+        let client = client(web::client(), limits, names).map_err(|_| Refused::Failed)?;
         Ok(Pictures {
             client,
             limits,
@@ -166,27 +166,8 @@ impl Pictures {
     }
 }
 
-/// The root certificates of Mozilla and of this computer. One that cannot be read must not cost the person the others.
-fn roots() -> Vec<Certificate> {
-    usable(with_own(rustls_native_certs::load_native_certs().certs))
-}
-
-/// With those of this computer, which can hold one of a company or a virus scanner.
-fn with_own(computer: Vec<CertificateDer<'static>>) -> impl Iterator<Item = CertificateDer<'static>> {
-    let own = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned();
-    own.chain(computer)
-}
-
-fn usable(all: impl Iterator<Item = CertificateDer<'static>>) -> Vec<Certificate> {
-    let mut store = RootCertStore::empty();
-    all.filter(|root| store.add(root.clone()).is_ok())
-        .filter_map(|root| Certificate::from_der(&root).ok())
-        .collect()
-}
-
-/// A client that reaches only public addresses, and says nothing about the reader. `start` has the root certificates: Windows would ask
-/// any address that a certificate names, also in a private network, while it checks the certificate.
-fn client(start: ClientBuilder, limits: Limits, names: Arc<dyn Names>) -> reqwest::Result<Client> {
+/// A client that reaches only public addresses, and says nothing about the reader.
+pub(crate) fn client(start: ClientBuilder, limits: Limits, names: Arc<dyn Names>) -> reqwest::Result<Client> {
     start
         // A proxy would look up the name itself, and Heron could not check where it leads.
         .no_proxy()
@@ -222,7 +203,7 @@ fn why(error: reqwest::Error) -> Refused {
 }
 
 /// Checks an address before it is used. A name is checked when it is looked up, and an address in numbers never is.
-fn check(address: &Url, public: fn(IpAddr) -> bool) -> Result<(), Refused> {
+pub(crate) fn check(address: &Url, public: fn(IpAddr) -> bool) -> Result<(), Refused> {
     if !matches!(address.scheme(), "http" | "https") {
         return Err(Refused::Address);
     }
@@ -239,11 +220,11 @@ fn check(address: &Url, public: fn(IpAddr) -> bool) -> Result<(), Refused> {
     public(ip).then_some(()).ok_or(Refused::Private)
 }
 
-trait Names: Send + Sync + 'static {
+pub(crate) trait Names: Send + Sync + 'static {
     fn look_up(&self, name: String) -> Resolving;
 }
 
-struct System;
+pub(crate) struct System;
 
 impl Names for System {
     fn look_up(&self, name: String) -> Resolving {
@@ -278,7 +259,7 @@ impl Resolve for Checked {
 }
 
 /// Whether an address belongs to the public internet, and not to this computer, its network, or a special use.
-fn public(ip: IpAddr) -> bool {
+pub(crate) fn public(ip: IpAddr) -> bool {
     let general = match ip {
         IpAddr::V4(ip) => public_v4(ip),
         IpAddr::V6(ip) => public_v6(ip),
@@ -449,6 +430,7 @@ fn bitmap(bytes: &[u8], at: usize) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::Certificate;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Mutex,
@@ -951,25 +933,6 @@ mod tests {
                 let _ = size(&bytes[..end]);
             }
         }
-    }
-
-    #[test]
-    fn every_root_certificate_works_alone() {
-        let roots = roots();
-        let count = roots.len();
-        assert!(count >= webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() * 9 / 10);
-        assert!(Client::builder().tls_certs_only(roots).build().is_ok());
-        let one = webpki_root_certs::TLS_SERVER_ROOT_CERTS[0].clone();
-        let broken = CertificateDer::from(vec![0x30, 3, 1, 1, 0]);
-        let some = usable([broken.clone(), one, broken].into_iter());
-        assert_eq!(some.len(), 1);
-        // One that only this computer has.
-        let mozilla = webpki_root_certs::TLS_SERVER_ROOT_CERTS.len();
-        let company = CertificateDer::from(vec![0x30, 0]);
-        let all: Vec<_> = with_own(vec![company.clone()]).collect();
-        assert!(all.len() == mozilla + 1 && all.contains(&company));
-        let computer = rustls_native_certs::load_native_certs().certs;
-        assert_eq!(usable(with_own(computer)).len(), count);
     }
 
     /// A server for `shop.example` with a certificate that `ca` signed.
