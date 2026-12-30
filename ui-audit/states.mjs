@@ -37,7 +37,11 @@ function standIn(document_) {
       return 0;
     },
   };
-  window.__tell = (event, payload) => heard.get(event)({ event, id: 0, payload });
+  window.__tell = async (event, payload) => {
+    // The page starts to listen a moment after it shows.
+    for (const end = Date.now() + 10_000; !heard.has(event); await new Promise((done) => setTimeout(done, 20))) if (Date.now() > end) throw new Error(`The page never listened for "${event}".`);
+    heard.get(event)({ event, id: 0, payload });
+  };
 }
 
 /** A message in a frame says how tall it is, and which link is under the pointer. */
