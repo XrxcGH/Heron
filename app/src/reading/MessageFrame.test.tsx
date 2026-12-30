@@ -236,6 +236,44 @@ describe('a message in its frame', () => {
     ]);
   });
 
+  it('keeps the shape of a picture with its size in a style too, when it becomes narrower', async () => {
+    await page.viewport(420, 600);
+    const picture = (width: number, height: number, style: string, own = [width, height]) =>
+      `<img width="${width}" height="${height}" style="display:block;${style}" src="data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${own[0]}" height="${own[1]}"/>`)}">`;
+    const cases: [string, number[]][] = [
+      [picture(1200, 800, 'width:1200px;height:800px'), [420, 280]],
+      [picture(1200, 800, 'width:12.5in; height:8.3333in'), [420, 280]],
+      [picture(1200, 800, 'height:800px;width:100%'), [420, 280]],
+      // One that fits, and one that a style makes smaller.
+      [picture(300, 200, 'width:300px;height:250px'), [300, 250]],
+      [picture(1200, 800, 'width:300px;height:200px'), [300, 200]],
+      // Spaces, and a line with a wrong height that the style sets right.
+      [picture(12, 40, 'width:100%', [1, 1]), [420, 40]],
+      [picture(1, 40, 'width:100%;height:40px', [1, 1]), [420, 40]],
+      [picture(600, 1, 'width:100%;height:20px', [1, 1]), [420, 20]],
+      [picture(600, 60, 'height:auto', [600, 300]), [420, 210]],
+      [picture(600, 60, 'height: auto', [600, 300]), [420, 210]],
+      [picture(600, 60, 'height : auto', [600, 300]), [420, 210]],
+      [picture(600, 60, 'height:fit-content', [600, 300]), [420, 210]],
+      [picture(600, 60, 'width:600px;height:300px', [600, 300]), [420, 210]],
+      // A style sheet that sets a wrong height right on a narrow screen.
+      [picture(600, 100, 'width:600px;height:100px', [600, 300]).replace('<img', '<img class="fluid"'), [420, 210]],
+      // Icons that a style makes larger, and a picture that is cut on purpose.
+      [picture(48, 48, 'width:96px'), [96, 96]],
+      [picture(40, 200, 'width:100%;max-width:120px'), [120, 600]],
+      [picture(1200, 400, 'width:100%;height:300px;object-fit:cover'), [420, 300]],
+      // Not loaded.
+      [picture(1200, 800, 'width:1200px;height:800px').replace(/src="[^"]*"/, 'src="data:image/png,"'), [420, 280]],
+    ];
+    const heard: { sizes?: number[][] }[] = [];
+    const listen = (event: MessageEvent) => heard.push(event.data as { sizes?: number[][] });
+    window.addEventListener('message', listen);
+    await draw(made(`<style>@media (max-width: 600px) { .fluid { width: 100% !important; height: auto !important } }</style>${cases.map(([html]) => html).join('')}<script>addEventListener('load', () => parent.postMessage({ sizes: [...document.images].map((one) => [Math.round(one.getBoundingClientRect().width), Math.round(one.getBoundingClientRect().height)]) }, '*'))</script>`));
+    const found = await vi.waitFor(() => heard.find((one) => one.sizes)?.sizes ?? Promise.reject(new Error('no sizes yet')));
+    window.removeEventListener('message', listen);
+    expect(found).toEqual(cases.map(([, size]) => size));
+  });
+
   it('writes addresses as the cleaner does, so that every link is found again', () => {
     const link = document.createElement('a');
     const all = addresses.trim().split('\n');
