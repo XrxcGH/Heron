@@ -103,7 +103,7 @@ pub(crate) async fn post(address: &Url, mut form: Zeroizing<String>, bytes: usiz
 }
 
 pub(crate) async fn read(mut answer: Response, most: usize) -> Option<Zeroizing<String>> {
-    // All of the space at once, because a list that grows leaves copies behind.
+    // All the space at once, because a list that grows leaves copies behind.
     let mut bytes = Zeroizing::new(Vec::with_capacity(most));
     while let Some(more) = answer.chunk().await.ok()? {
         if bytes.len() + more.len() > most {

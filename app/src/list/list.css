@@ -116,7 +116,7 @@
   display: none;
 }
 
-/* Just enough for all of the marks on the top line. They stand closer, so that text with wide spacing has room too. */
+/* Just enough for all the marks on the top line. They stand closer, so that text with wide spacing has room too. */
 @container message-list (21.5em <= width < 23em) {
   .row-top,
   .row-marks {
@@ -124,7 +124,7 @@
   }
 }
 
-/* Too narrow for all of the marks on the top line, whatever the date is. They move beside the subject, where the tile alone stands for
+/* Too narrow for all the marks on the top line, whatever the date is. They move beside the subject, where the tile alone stands for
    the account. The name stays for a screen reader. An em is the size of the text in a row. */
 @container message-list (width < 21.5em) {
   .row {
