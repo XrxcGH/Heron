@@ -2,7 +2,7 @@
 //   npx tauri build --debug --no-bundle && npm run test:app
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createSocket } from 'node:dgram';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -11,8 +11,8 @@ import { chromium } from 'playwright';
 
 const app = process.argv[2] ?? 'target/debug/heron.exe';
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
-const until = async (what, ready) => {
-  for (let i = 0; i < 100; i++) {
+const until = async (what, ready, tries = 100) => {
+  for (let i = 0; i < tries; i++) {
     const value = await ready();
     if (value) return value;
     await wait(100);
@@ -64,19 +64,21 @@ let browser;
 /** The process of WebView2 that this test started. */
 let webview;
 let step = 'start the app';
+/** On a computer that has never run WebView2, the first start can take much longer than later ones. */
+const FIRST_START = 600;
 // A test that hangs has failed.
 const deadline = setTimeout(() => {
-  console.error(`Stopped after two minutes, at: ${step}.`);
+  console.error(`Stopped after three minutes, at: ${step}.`);
   heron.kill();
   process.exit(1);
-}, 120_000);
+}, 180_000);
 try {
-  browser = await until('the app', () => chromium.connectOverCDP(`http://127.0.0.1:${debugPort}`).catch(() => null));
-  const page = await until('the window', () => browser.contexts()[0]?.pages().find((p) => p.url().startsWith('http://tauri.localhost')));
+  browser = await until('the app', () => chromium.connectOverCDP(`http://127.0.0.1:${debugPort}`).catch(() => null), FIRST_START);
+  const page = await until('the window', () => browser.contexts()[0]?.pages().find((p) => p.url().startsWith('http://tauri.localhost')), FIRST_START);
   page.setDefaultTimeout(10_000);
   const faults = [];
   page.on('pageerror', (error) => faults.push(error.stack ?? String(error)));
-  await page.getByRole('option').first().waitFor();
+  await page.getByRole('option').first().waitFor({ timeout: 60_000 });
 
   step = 'read how WebView2 was started';
   const command = execFileSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like '*${debugPort}*' -and $_.CommandLine -notlike '*--type=*' } | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`], { encoding: 'utf8', timeout: 30_000 });
@@ -221,6 +223,11 @@ try {
   console.log(`The app kept the message in. Tried from inside: ${Object.keys(attack).join(', ')}.`);
 } catch (error) {
   console.error(`Failed at: ${step}.\n${error.stack}`);
+  if (step === 'start the app') {
+    const count = spawnSync('powershell', ['-NoProfile', '-Command', '@(Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count'], { encoding: 'utf8', timeout: 30_000 }).stdout?.trim();
+    const state = heron.exitCode === null ? 'still runs' : `ended with ${heron.exitCode}`;
+    console.error(`The app ${state}. WebView2 has ${count} processes, and its debugging port is ${existsSync(join(data, 'EBWebView', 'DevToolsActivePort')) ? '' : 'not '}open.`);
+  }
   process.exitCode = 1;
 } finally {
   // First the app: closing the connection waits for an answer from it.
