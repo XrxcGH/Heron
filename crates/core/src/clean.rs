@@ -2085,6 +2085,8 @@ fn sites_in(word: &str, reading: Reading) -> Vec<String> {
     let mut found = sites_as_written(word, reading);
     // These also stand between words where nobody writes spaces, so they are read in both ways.
     if word.contains(|c| narrow(c) != c) {
+        // A circle at an end is a bullet.
+        let word = word.trim_matches(['\u{25cb}', '\u{25ef}']);
         let word: String = word.chars().map(narrow).collect();
         let more = sites_as_written(&word, reading);
         // `9.99` after such an `@` is a price, and not the short form of a number of a computer.
@@ -2094,7 +2096,7 @@ fn sites_in(word: &str, reading: Reading) -> Vec<String> {
     found
 }
 
-/// The ordinary form of a wide or small sign, as in Chinese and Japanese text.
+/// The ordinary form of a wide or small sign, as in Chinese and Japanese text, and of a circle.
 fn narrow(c: char) -> char {
     match c {
         '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
@@ -2102,8 +2104,8 @@ fn narrow(c: char) -> char {
         '\u{fe56}' => '?',
         '\u{fe5f}' => '#',
         '\u{fe6b}' => '@',
-        // A circle looks like the letter too.
-        '\u{25cb}' | '\u{25ef}' => '\u{3007}',
+        // Circles, which look like the letter.
+        '\u{25cb}' | '\u{25ef}' => 'o',
         _ => c,
     }
 }
@@ -2305,8 +2307,8 @@ const LOOKALIKES: &[&str] = &[
 fn only_words(name: &str, end: &str, host: &str) -> bool {
     /// Short forms have no more letters. With more, it can be a name that people know.
     const SHORT: usize = 3;
-    /// Ends of countries whose languages put such letters at the start of a word. `fr` is not here because of words like `fr\u{fc}h`.
-    const COMMON: [&str; 6] = ["at", "ch", "de", "eu", "it", "nl"];
+    /// Few short forms stand before a word that starts with these and an umlaut. `fr` is not here because of `fr\u{fc}h`.
+    const COMMON: [&str; 5] = ["at", "ch", "de", "eu", "nl"];
     let script = |c: char| match c.to_lowercase().next().unwrap_or(c) {
         'a'..='z' | '\u{df}'..='\u{17f}' => Some('a'),
         '\u{390}' | '\u{3ac}'..='\u{3ce}' => Some('\u{3b1}'),
@@ -2367,10 +2369,14 @@ fn only_words(name: &str, end: &str, host: &str) -> bool {
     let lower = name.to_lowercase();
     let mut after = lower.split('.').skip(1).flat_map(|label| label.split(['-', '_']));
     let plain = |text: &str| text.chars().filter(char::is_ascii_alphabetic).collect::<String>();
-    // `dhl.de` and a word directly after it. In small letters, few words start with these and a letter with an accent.
+    // `dhl.de` and a word directly after it that starts with an umlaut, which can be two characters.
     let joined = |label: &str| {
-        let more = COMMON.iter().find_map(|end| label.strip_prefix(end));
-        more.is_some_and(|more| more.starts_with(|c: char| !c.is_ascii() && !accent(&c)))
+        let more = COMMON.iter().find_map(|end| label.strip_prefix(end)).unwrap_or("");
+        let mut more = more.chars().flat_map(char::to_lowercase);
+        matches!(
+            (more.next(), more.next()),
+            (Some('\u{e4}' | '\u{f6}' | '\u{fc}'), _) | (Some('a' | 'o' | 'u'), Some('\u{308}'))
+        )
     };
     if name.split('.').skip(1).any(joined) {
         return false;
@@ -4382,6 +4388,15 @@ mod tests {
             own("Hello.\u{2009}In the shop"),
             own("\u{25cb}shop.example"),
             own("\u{25cb}Price: 9.99"),
+            own("shop.example\u{25cb}"),
+            link_to("shop.com", "shop.com\u{25cb}"),
+            link_to("shop.com", "www.shop.com\u{25cb}"),
+            link_to("shop.com", "shop.com\u{25cb}Info"),
+            own("Sale.\u{25cb}New"),
+            own("<b>Sale.</b><b>\u{25cb}</b><b>New</b>"),
+            own("Mo.\u{25cb}Di.\u{25cb}Mi."),
+            own("node.js\u{25cb}npm"),
+            own("<table><tr><td>Size.</td><td>\u{25cb}</td><td>Red</td></tr></table>"),
             own("2.\u{516c}\u{53f8}\u{7b80}\u{4ecb}"),
             own("\u{4e00}.\u{7f51}\u{7ad9}\u{5efa}\u{8bbe}"),
             format!("<table><tr><td>Shop Inc.</td><td>{}</td></tr></table>", own("Support")),
@@ -4641,6 +4656,9 @@ mod tests {
             "St.Po\u{308}lten",
             "Dr.De\u{e1}k",
             "z.b.fr\u{fc}h",
+            "np.ch\u{142}odny",
+            "n.ch\u{e8}que",
+            "yht.it\u{e4}\u{e4}n",
             "Sr.Garc\u{ed}a",
             "\u{443}\u{43b}.\u{41b}\u{435}\u{43d}\u{438}\u{43d}\u{430}",
             "12.12.2026\u{433}.",
@@ -4681,6 +4699,8 @@ mod tests {
             "dhl.c\u{f3}ml\u{f3}gin",
             "dhl.\u{f0}rg",
             "dhl.de\u{f6}ffnen",
+            "dhl.de\u{d6}ffnen",
+            "dhl.deo\u{308}ffnen",
             "dhl.de\u{fc}ber/login",
             "\u{440}\u{430}\u{443}\u{440}\u{430}\u{406}.\u{441}\u{43e}\u{442}",
             "\u{434}\u{43c}.\u{441}\u{43e}\u{442}",
