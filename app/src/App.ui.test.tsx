@@ -144,6 +144,7 @@ it('keeps accounts closed after a restart and after Reset all settings', async (
   await render(<App />);
   const account = () => document.querySelector<HTMLElement>('.nav-account button')!;
   account().click();
+  await settle();
   await render(<App />);
   expect(account().getAttribute('aria-expanded')).toBe('false');
   await openSettings();

@@ -167,7 +167,7 @@ it('keeps the choice in place when the words are long', async () => {
   for (const width of [1280, 480]) {
     await page.viewport(width, 800);
     if (width === 1280) await page.getByRole('button', { name: 'Settings', exact: true }).click();
-    const left = () => page.getByRole('radiogroup', { name: 'Updates' }).element().getBoundingClientRect().left;
+    const left = () => page.getByRole('radiogroup', { name: 'Heron updates' }).element().getBoundingClientRect().left;
     say({ is: 'unknown' });
     await settle();
     const before = left();
@@ -209,7 +209,7 @@ it('believes news over an older answer', async () => {
   let answer = (_: unknown) => {};
   app.choose.mockImplementationOnce(() => new Promise((done) => (answer = done as typeof answer)));
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
-  await page.getByRole('radiogroup', { name: 'Updates' }).getByRole('radio', { name: 'Never check' }).click();
+  await page.getByRole('radiogroup', { name: 'Heron updates' }).getByRole('radio', { name: 'Never check' }).click();
   await vi.waitFor(() => expect(app.choose.mock.lastCall).toEqual(['never']));
   say({ is: 'unknown' });
   answer({ is: 'downloading', version: '1.3.0' });
@@ -226,7 +226,7 @@ it('says that a build cannot update itself', async () => {
 it('passes the choice in Settings on, and shows there how it went', async () => {
   expect(app.choose.mock.calls).toEqual([['auto']]);
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
-  const row = page.getByRole('radiogroup', { name: 'Updates' });
+  const row = page.getByRole('radiogroup', { name: 'Heron updates' });
   await row.getByRole('radio', { name: 'Tell me first' }).click();
   await vi.waitFor(() => expect(app.choose.mock.lastCall).toEqual(['ask']));
   await row.getByRole('radio', { name: 'Never check' }).click();
@@ -248,7 +248,7 @@ it('says that Heron does not look once the person chose never', async () => {
 
 it.each([['quit', 'Quit', () => app.quit], ['check for updates', 'Check for updates', () => app.check]] as const)('finds %s in the search box', async (words, title, called) => {
   await page.getByRole('combobox').fill(words);
-  await expect.element(page.getByRole('option', { name: title })).toBeVisible();
+  await expect.element(page.getByRole('option').getByText(title)).toBeVisible();
   await userEvent.keyboard('{Enter}');
   expect(called()).toHaveBeenCalledOnce();
 });

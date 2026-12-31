@@ -148,7 +148,7 @@ describe('after a change to the panes', () => {
     ['View', 'Reading pane at the right'],
     ['View', 'Message list'],
     ['View', 'Message list'],
-    ['View', 'Gmail-style'],
+    ['View', 'Gmail-style view'],
     ['View', 'Three panes'],
   ];
 

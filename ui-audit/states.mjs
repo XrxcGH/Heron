@@ -225,7 +225,7 @@ async function frameStates(page, open, state) {
   await update('refused');
   await state('update refused');
   await openSettings(page);
-  await page.getByRole('radiogroup', { name: 'Updates' }).scrollIntoViewIfNeeded();
+  await page.getByRole('radiogroup', { name: 'Heron updates' }).scrollIntoViewIfNeeded();
   await update('ready');
   await state('settings: update ready');
   // Alone, because the checks cannot look into a frame.
