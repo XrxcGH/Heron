@@ -16,6 +16,7 @@ vi.mock('../native', () => ({
   quit: null,
   setUnread: () => {},
   setWindowMode: () => {},
+  storage: null,
   tray: null,
   updates: {
     ...app,

@@ -2085,12 +2085,18 @@ fn sites_in(word: &str, reading: Reading) -> Vec<String> {
     let mut found = sites_as_written(word, reading);
     // These also stand between words where nobody writes spaces, so they are read in both ways.
     if word.contains(|c| narrow(c) != c) {
-        // A circle at an end is a bullet.
-        let word = word.trim_matches(['\u{25cb}', '\u{25ef}']);
-        let word: String = word.chars().map(narrow).collect();
-        let more = sites_as_written(&word, reading);
+        // A circle at an end of a word, or after a sign such as a colon, is a bullet. In an address, it is a letter.
+        let circles = ['\u{25cb}', '\u{25ef}'];
+        let mut read = String::new();
+        for c in word.trim_end_matches(circles).chars() {
+            let before = read.chars().last().unwrap_or(' ');
+            if !circles.contains(&c) || in_a_name(before) || "/@".contains(before) {
+                read.push(narrow(c));
+            }
+        }
+        let more = sites_as_written(&read, reading);
         // `9.99` after such an `@` is a price, and not the short form of a number of a computer.
-        let number = |site: &String| site.parse::<std::net::Ipv4Addr>().is_ok() && !word.contains(&**site);
+        let number = |site: &String| site.parse::<std::net::Ipv4Addr>().is_ok() && !read.contains(&**site);
         found.extend(more.into_iter().filter(|site| !number(site)));
     }
     found
@@ -4392,6 +4398,7 @@ mod tests {
             link_to("shop.com", "shop.com\u{25cb}"),
             link_to("shop.com", "www.shop.com\u{25cb}"),
             link_to("shop.com", "shop.com\u{25cb}Info"),
+            link_to("shop.com", "Info:\u{25cb}shop.com"),
             own("Sale.\u{25cb}New"),
             own("<b>Sale.</b><b>\u{25cb}</b><b>New</b>"),
             own("Mo.\u{25cb}Di.\u{25cb}Mi."),
@@ -4543,6 +4550,8 @@ mod tests {
             assert!(asks(&link_to("bad.example", text)), "{text}");
         }
         for text in [
+            "pay\u{25cb}pal.com",
+            "https://\u{25cb}pal.com",
             "pay\u{5b4}pal.com",
             "pay\u{4e00}pal.com",
             "pay\u{e50}pal.com",

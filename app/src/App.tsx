@@ -25,7 +25,7 @@ import type { LinkQuestion } from './reading/frames';
 import { LinkDialog } from './reading/LinkDialog';
 import { ReadingPane } from './reading/ReadingPane';
 import { useUpdates } from './updates/updates';
-import { frames, quit, setUnread, setWindowMode, tray } from './native';
+import { frames, quit, setUnread, setWindowMode, storage, tray, type Stored } from './native';
 import { ROWS, type RowId } from './settings/rows';
 import { DENSITIES, keepSame, loadSettings, MODES, saveSettings, watchSettings, type Settings } from './settings/settings';
 import { SettingsPage } from './settings/SettingsPage';
@@ -35,6 +35,7 @@ import { Menu, type MenuItem } from './shell/Menu';
 import { PANE_NAMES, PaneFrame } from './shell/PaneFrame';
 import { SearchBox } from './shell/SearchBox';
 import { Splitter } from './shell/Splitter';
+import { answered, StorageDialog } from './shell/StorageDialog';
 import { TrayDialog } from './shell/TrayDialog';
 import { applyTheme, MODE_COLORS, modeOf } from './theme/applyTheme';
 import './shell/shell.css';
@@ -111,6 +112,8 @@ export function App() {
   const [help, setHelp] = useState<HelpTopic | null>(null);
   const [question, setQuestion] = useState<LinkQuestion | null>(null);
   useEffect(() => frames?.onQuestion(setQuestion), []);
+  const [stored, setStored] = useState<Stored>({ is: 'ready' });
+  useEffect(() => void (storage && answered(storage.open()).then(setStored)), []);
   /** Whether the window waits to close until the person knows about the tray. */
   const [closing, setClosing] = useState(false);
   useEffect(() => tray?.onClosing(() => setClosing(true)), []);
@@ -231,7 +234,7 @@ export function App() {
     if (event.ctrlKey && event.key.toLowerCase() === 'f') {
       event.preventDefault();
       document.getElementById('search')?.focus();
-    } else if (event.key === 'Escape' && !event.defaultPrevented && reading && page === 'mail' && help === null && question === null && !closing) backToList();
+    } else if (event.key === 'Escape' && !event.defaultPrevented && reading && page === 'mail' && help === null && question === null && !closing && stored.is === 'ready') backToList();
   }
 
   // Keys work even when nothing in the page has focus.
@@ -580,6 +583,7 @@ export function App() {
         <span>{conversations.length.toLocaleString('en-US')} conversations</span>
       </footer>
       {question && frames && <LinkDialog question={question} onOpen={frames.open} onClose={() => setQuestion(null)} />}
+      {stored.is !== 'ready' && <StorageDialog stored={stored} onChange={setStored} />}
       {closing && tray && quit && (
         <TrayDialog
           onShown={tray.explained}

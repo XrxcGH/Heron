@@ -36,6 +36,22 @@ export const updates: Updates | null = inApp
     }
   : null;
 
+/** What the app says about its stored mail. */
+export type Stored =
+  | { is: 'ready' }
+  | { is: 'unreadable' | 'keyMissing' | 'inUse' | 'newer' }
+  | { is: 'aside'; folders: string[] }
+  | { is: 'failed'; reason: string };
+
+export const storage = inApp
+  ? {
+      open: () => invoke<Stored>('open_mail', {}),
+      startAgain: () => invoke<Stored>('start_again', {}),
+      showAside: () => invoke<void>('show_aside', {}),
+      asideTold: () => invoke<void>('aside_told', {}),
+    }
+  : null;
+
 /** Stops Heron. Closing the window only hides it. */
 export const quit = inApp ? () => void invoke('quit', {}) : null;
 

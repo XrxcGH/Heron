@@ -13,6 +13,10 @@ fn main() {
         "check_for_updates",
         "download_update",
         "restart_to_update",
+        "open_mail",
+        "start_again",
+        "show_aside",
+        "aside_told",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(commands)).expect("Heron could not be built");
 }

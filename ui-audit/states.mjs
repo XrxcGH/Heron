@@ -33,6 +33,7 @@ function standIn(document_) {
     async invoke(command, values) {
       if (command === 'show_message') return { id: ++id, address: document_, links: ['https://example.net/plan'], waiting: !values.pictures, plain: false };
       if (command === 'choose_updates') return { is: 'unknown' };
+      if (command === 'open_mail') return JSON.parse(sessionStorage.getItem('ui-audit-stored') ?? '{"is":"ready"}');
       if (command === 'plugin:event|listen') heard.set(values.event, calls[values.handler]);
       return 0;
     },
@@ -43,6 +44,14 @@ function standIn(document_) {
     heard.get(event)({ event, id: 0, payload });
   };
 }
+
+/** What the app can say about its stored mail. The other answers look like the last one. */
+const STORED = [
+  { is: 'unreadable' },
+  { is: 'keyMissing' },
+  { is: 'aside', folders: [`C:\\Users\\Public\\${'com.example.heron.'.repeat(6)}\\mail\\Damaged mail 1`] },
+  { is: 'failed', reason: 'Access is denied.' },
+];
 
 /** A message in a frame says how tall it is, and which link is under the pointer. */
 const FRAME = `data:text/html,${encodeURIComponent('<!doctype html><html lang="en"><title>Message</title><body style="margin:0;font:14px/20px Arial"><p>Hello</p><script>parent.postMessage({ height: 300 }, "*"); parent.postMessage({ link: "https://example.net/plan" }, "*")</script>')}`;
@@ -181,6 +190,13 @@ async function frameStates(page, open, state) {
   await page.evaluate(() => window.__tell('closing', null));
   await page.getByRole('dialog', { name: 'Heron keeps running' }).waitFor();
   await state('dialog: the first close');
+  for (const stored of STORED) {
+    await page.evaluate((answer) => sessionStorage.setItem('ui-audit-stored', answer), JSON.stringify(stored));
+    await open();
+    await page.getByRole('dialog').waitFor();
+    await state(`dialog: stored mail ${stored.is}`);
+  }
+  await page.evaluate(() => sessionStorage.removeItem('ui-audit-stored'));
   // An update, in the status bar and in Settings.
   await open();
   const update = (is) => page.evaluate((progress) => window.__tell('update', progress), { is, version: '10.20.30-beta.40' });

@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 heron-core = { path = "../../crates/core" }
 heron-net = { path = "../../crates/net" }
+heron-store = { path = "../../crates/store" }
 open = { version = "5", features = ["shellexecute-on-windows"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
@@ -34,6 +35,7 @@ base64 = "0.22"
 minisign = "0.7"
 tauri = { version = "2", features = ["test"] }
 sha2 = "0.10"
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 
 [lints]
