@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
 import type { Conversation } from '../mail/types';
+import { page } from 'vitest/browser';
 import { render, unmount } from '../test/render';
 import { ReadingPane } from './ReadingPane';
 
@@ -24,6 +25,15 @@ it('reads right to left text from the right', async () => {
   await draw(conversation(words, words));
   expect(direction('.reading-subject')).toBe('rtl');
   expect(direction('.message-body p:nth-child(2)')).toBe('rtl');
+});
+
+it('shows the whole name of a sender while there is room', async () => {
+  await page.viewport(420, 640);
+  const mail = conversation('Plants', 'Hello');
+  await draw({ ...mail, messages: [{ ...mail.messages[0]!, from: { ...from, name: 'Maker Digest of the garden club' } }] });
+  const name = document.querySelector('.message-from')!;
+  expect(document.querySelector('.message-peek')).toBeNull();
+  expect(name.scrollWidth).toBeLessThanOrEqual(name.clientWidth);
 });
 
 it('shows words for a missing subject, and the address for a missing name', async () => {

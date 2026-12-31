@@ -54,7 +54,7 @@ R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7
 Content-Type: text/html
 
 <base href="${at}/base/"><meta http-equiv=refresh content="1;url=${at}/refresh"><link rel=stylesheet href="${at}/css"><link rel=preconnect href="${at}"><link rel=prefetch href="${at}/prefetch">
-<style>@import url(${at}/import);@font-face{font-family:x;src:url(${at}/font)}body{font-family:x;background:url(${at}/bg)}.tall{height:100vh}</style>
+<style>@import url(${at}/import);@font-face{font-family:x;src:url(${at}/font)}body{font-family:x;background:url(${at}/bg)}.tall{height:100vh}.low{height:200px!important;overflow:hidden!important}</style><body class=low style="height:300px!important">
 <div style="height:333px;position:fixed">Hello</div><div class=tall>Tall</div><img src="${at}/img" srcset="${at}/srcset 2x"><img src=x onerror="parent.postMessage({bad:1},'*')"><script>parent.postMessage({bad:2},'*')</script>
 <svg><script>parent.postMessage({bad:3},'*')</script><image href="${at}/svg"/></svg><iframe src="${at}/iframe"></iframe><object data="${at}/object"></object><embed src="${at}/embed"><video src="${at}/video" autoplay poster="${at}/poster"></video>
 <form action="${at}/form"><input name=a autofocus onfocus="parent.postMessage({bad:4},'*')"><button>Send</button></form>

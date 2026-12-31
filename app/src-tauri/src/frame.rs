@@ -309,6 +309,9 @@ fn nothing() -> Answer {
     answer
 }
 
+/// The page has the height of the message, whatever the message says. In the elements themselves, at the end, nothing in a message can win over it.
+const GUARD: &str = "display:block!important;height:auto!important;min-height:0!important;max-height:none!important;overflow:visible!important";
+
 /// `look` is for a message without colors of its own. Any other one is shown on white, which is what its sender saw.
 fn document(message: &Cleaned, look: Option<&Look>) -> String {
     let (theme, own) = look.and_then(own_look).unwrap_or(("light", String::new()));
@@ -334,7 +337,7 @@ fn document(message: &Cleaned, look: Option<&Look>) -> String {
     // The box holds what floats, and scrolls what is too wide. It has a name of its own, so that a style of the message for its own
     // boxes does not change it.
     format!(
-        "<!doctype html><html data-theme=\"{theme}\" style=\"{own}\"><head><meta charset=\"utf-8\"><style>{TOKENS}{STYLE}</style><style>{css}</style><style>html,body{{display:block!important;height:auto!important;min-height:0!important;max-height:none!important;overflow:visible!important}}</style></head><body{names} style=\"{body}\"><heron-box{dir} style=\"display:block;overflow:auto hidden\">{html}</heron-box><script>{SCRIPT}</script></body></html>"
+        "<!doctype html><html data-theme=\"{theme}\" style=\"{own};{GUARD}\"><head><meta charset=\"utf-8\"><style>{TOKENS}{STYLE}</style><style>{css}</style></head><body{names} style=\"{body};{GUARD}\"><heron-box{dir} style=\"display:block!important;height:auto!important;max-height:none!important;overflow:auto hidden!important\">{html}</heron-box><script>{SCRIPT}</script></body></html>"
     )
 }
 
@@ -472,14 +475,16 @@ mod tests {
     #[test]
     fn the_body_keeps_its_names_and_its_end_can_be_reached() {
         let frames = Frames::new().unwrap();
-        let raw = html("<body class=dark id='a\"><script>' style=overflow:hidden>Hi");
+        let raw = html("<body class=dark id='a\"><script>' style='overflow:hidden!important'>Hi");
         let shown = show(&frames, &raw, true);
         let page = page(&frames, &shown);
         assert!(
-            page.contains("<body class=\"dark\" id=\"a&quot;>&lt;script>\" style=\"overflow:hidden\">"),
+            page.contains(&format!(
+                "<body class=\"dark\" id=\"a&quot;>&lt;script>\" style=\"overflow:hidden!important;{GUARD}\">"
+            )),
             "{page}"
         );
-        assert!(page.contains("overflow:visible!important}</style></head>"), "{page}");
+        assert!(page.contains(&format!(";{GUARD}\"><head>")), "{page}");
     }
 
     #[test]
@@ -607,12 +612,10 @@ mod tests {
     fn plain_text_follows_the_look_of_the_app_and_html_does_not() {
         let frames = Frames::new().unwrap();
         let plain = show(&frames, "Content-Type: text/plain\r\n\r\nHi", true);
-        assert!(
-            page(&frames, &plain).contains("<html data-theme=\"dark\" style=\"--accent:#ffcc00;--text-scale:1.25\">")
-        );
+        assert!(page(&frames, &plain).contains("<html data-theme=\"dark\" style=\"--accent:#ffcc00;--text-scale:1.25;"));
         let own = show(&frames, &html("<body style='color:red\"><script>'>Hi"), true);
         assert!(
-            page(&frames, &own).contains("<html data-theme=\"light\" style=\"\">")
+            page(&frames, &own).contains(&format!("<html data-theme=\"light\" style=\";{GUARD}\">"))
                 && page(&frames, &own).contains("<body style=\"color:red&quot;")
                 && !page(&frames, &own).contains("\"><script>'")
         );

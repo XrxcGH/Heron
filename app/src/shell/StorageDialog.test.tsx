@@ -103,7 +103,7 @@ const pressInDialog = async (name: string) => {
 it.each<Stored>([{ is: 'newer' }, { is: 'failed', reason: 'Access is denied.' }])('looks for an update and installs it while $is', async (stored) => {
   await start(stored);
   const said = () => [...open()!.querySelectorAll('[role="status"]')].map((each) => each.textContent).join('');
-  expect(said().trim()).toBe('Not checked yet.');
+  expect(said().trim()).toBe('Heron has not looked for updates yet.');
   await press('Check for updates');
   expect(native.updates.check).toHaveBeenCalledOnce();
   const look = button('Check for updates');

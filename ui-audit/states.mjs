@@ -211,6 +211,15 @@ async function frameStates(page, open, state) {
   await openSettings(page);
   await page.getByRole('radiogroup', { name: 'Start with Windows' }).scrollIntoViewIfNeeded();
   await state('settings: start with Windows');
+  await open();
+  const view = page.getByRole('button', { name: 'Gmail-style view', exact: true });
+  if ((await view.getAttribute('aria-disabled')) === 'true') {
+    // The reason shows only to someone who uses the keyboard.
+    await page.keyboard.press('Tab');
+    await view.focus();
+    await page.locator('.button-why').waitFor();
+    await state('why the view cannot change');
+  }
   // An update, in the status bar and in Settings.
   await open();
   const update = (is) => page.evaluate((progress) => window.__tell('update', progress), { is, version: '10.20.30-beta.40' });
@@ -224,6 +233,8 @@ async function frameStates(page, open, state) {
   await state('update broken');
   await update('refused');
   await state('update refused');
+  await update('unstarted');
+  await state('update that did not start');
   await openSettings(page);
   await page.getByRole('radiogroup', { name: 'Heron updates' }).scrollIntoViewIfNeeded();
   await update('ready');

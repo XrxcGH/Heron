@@ -132,9 +132,12 @@
   background: var(--panel-hover);
 }
 .message-head .message-from {
-  max-width: 45%;
   min-width: 4em;
   font-weight: 600;
+}
+/* Leaves room for the start of the message, which only a closed one shows. */
+.message-head .message-from:has(+ .message-peek) {
+  max-width: 45%;
 }
 .message-head .message-peek {
   flex: 1;

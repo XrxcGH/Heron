@@ -200,7 +200,8 @@ impl Updates {
         }
     }
 
-    /// Finds the download that an earlier run kept. It asks nobody, so this works with every choice and without a connection.
+    /// Finds the download that an earlier run kept. It asks nobody, so this works with every choice and without a connection. Known limit: a
+    /// version that was taken back still installs, if the person restarts or quits before Heron reads the list again.
     async fn restore<R: Runtime>(&self, app: &AppHandle<R>, source: &Source) {
         let Some(folder) = self.kept.get() else { return };
         let _turn = self.turn.lock().await;

@@ -18,7 +18,7 @@ export type Updates = {
 };
 
 const WORDS: Record<Progress['is'], (version: string) => string> = {
-  unknown: () => 'Not checked yet.',
+  unknown: () => 'Heron has not looked for updates yet.',
   unable: () => 'This build of Heron does not update itself.',
   checking: () => 'Looking for a newer Heron.',
   newest: () => 'This is the newest Heron.',
@@ -99,7 +99,7 @@ export function useUpdates(choice: Settings['updates']): UpdateState | null {
   };
   const version = 'version' in progress ? progress.version : '';
   return {
-    // After "Never check", an offer is forgotten, and "Not checked yet" would not be true.
+    // After "Never check", an offer is forgotten, and "has not looked yet" would not be true.
     words:
       progress.is === 'unknown' && choice === 'never'
         ? 'Heron does not check for updates unless you ask.'

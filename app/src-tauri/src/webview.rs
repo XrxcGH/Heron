@@ -9,6 +9,7 @@ use tauri::{Manager, WebviewWindow};
 use webview2_com::{
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
     },
@@ -33,6 +34,8 @@ struct Failures {
     /// When Heron last did something about one.
     acted: Option<Instant>,
     given_up: bool,
+    /// When it last loaded the page again because the process of a message ended.
+    message: Option<Instant>,
     /// Since when the page has not answered, and when that was last said.
     silent: Option<(Instant, Instant)>,
 }
@@ -53,6 +56,15 @@ impl Failures {
                     return None;
                 }
                 Recovery::Reload
+            }
+            // The message is blank. Both processes can end together, so this one never counts against the page itself.
+            COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED => {
+                let soon = |at: Option<Instant>| at.is_some_and(|at| now - at < SOON);
+                if self.given_up || soon(self.acted) || soon(self.message) {
+                    return None;
+                }
+                self.message = Some(now);
+                return Some(Recovery::Reload);
             }
             // The others leave the window as it is.
             _ => return None,
@@ -121,6 +133,7 @@ mod tests {
 
     const BROWSER: COREWEBVIEW2_PROCESS_FAILED_KIND = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
     const EXITED: COREWEBVIEW2_PROCESS_FAILED_KIND = COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED;
+    const MESSAGE: COREWEBVIEW2_PROCESS_FAILED_KIND = COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED;
     const SILENT: COREWEBVIEW2_PROCESS_FAILED_KIND = COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE;
 
     #[test]
@@ -136,6 +149,18 @@ mod tests {
         // Again within a minute, and Heron stops trying for good.
         assert_eq!(failures.answer(EXITED, start + SOON + HUNG), None);
         assert_eq!(failures.answer(EXITED, start + 10 * SOON), None);
+    }
+
+    #[test]
+    fn a_message_that_ended_does_not_count_against_the_page() {
+        let start = Instant::now();
+        let mut failures = Failures::default();
+        assert_eq!(failures.answer(MESSAGE, start), Some(Recovery::Reload));
+        assert_eq!(failures.answer(MESSAGE, start + HUNG), None);
+        // The process of the page ends with it, before or after.
+        assert_eq!(failures.answer(EXITED, start + HUNG), Some(Recovery::Reload));
+        assert_eq!(failures.answer(MESSAGE, start + SOON), None);
+        assert_eq!(failures.answer(EXITED, start + HUNG + SOON), Some(Recovery::Reload));
     }
 
     #[test]
