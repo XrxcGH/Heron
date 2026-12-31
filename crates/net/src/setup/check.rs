@@ -4,7 +4,7 @@ use super::{Security, Server, Servers};
 use crate::web;
 use base64::{prelude::BASE64_STANDARD, Engine};
 use rustls::{pki_types::ServerName, AlertDescription};
-use std::{io, time::Duration};
+use std::{future::Future, io, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
@@ -14,6 +14,8 @@ use tokio_rustls::{client::TlsStream, TlsConnector};
 use zeroize::Zeroizing;
 
 const LONGEST: Duration = Duration::from_secs(30);
+/// For an address of a server that has more of them, so that one that says nothing does not use up the whole time.
+const LONGEST_ADDRESS: Duration = Duration::from_secs(3);
 /// For the answer that can follow when a server says that it leaves.
 const LONGEST_BYE: Duration = Duration::from_secs(2);
 const LONGEST_LINE: u64 = 8 << 10;
@@ -94,9 +96,12 @@ pub(super) async fn connect(server: &Server, kind: Kind) -> Result<Secure, Check
 }
 
 async fn connect_with(server: &Server, kind: Kind, tls: &TlsConnector) -> Result<Secure, CheckError> {
-    let stream = TcpStream::connect((server.host.as_str(), server.port))
+    let addresses = tokio::net::lookup_host((server.host.as_str(), server.port))
         .await
         .map_err(|_| CheckError::Unreachable)?;
+    let stream = reach(addresses, TcpStream::connect)
+        .await
+        .ok_or(CheckError::Unreachable)?;
     let name = ServerName::try_from(server.host.clone()).map_err(|_| CheckError::Certificate)?;
     if server.security == Security::Tls {
         let mut wire = Wire::new(tls.connect(name, stream).await.map_err(why)?);
@@ -132,6 +137,25 @@ async fn connect_with(server: &Server, kind: Kind, tls: &TlsConnector) -> Result
         return Err(CheckError::Unexpected);
     }
     Ok(Wire::new(tls.connect(name, wire.0.into_inner()).await.map_err(why)?))
+}
+
+/// A connection to the first address that answers.
+async fn reach<A, T, F: Future<Output = io::Result<T>>>(
+    addresses: impl IntoIterator<Item = A>,
+    connect: impl Fn(A) -> F,
+) -> Option<T> {
+    let mut addresses = addresses.into_iter().peekable();
+    while let Some(address) = addresses.next() {
+        let longest = if addresses.peek().is_some() {
+            LONGEST_ADDRESS
+        } else {
+            LONGEST
+        };
+        if let Ok(Ok(stream)) = timeout(longest, connect(address)).await {
+            return Some(stream);
+        }
+    }
+    None
 }
 
 fn why(error: io::Error) -> CheckError {
@@ -171,9 +195,21 @@ async fn imap_sign_in(wire: &mut Secure, name: &str, password: &str) -> Result<(
     } else if offered("LOGINDISABLED") {
         return Err(CheckError::NoPasswords);
     } else if name.is_ascii() && password.is_ascii() {
-        let quoted = |text: &str| Zeroizing::new(text.replace('\\', "\\\\").replace('"', "\\\""));
-        let command = format!("a LOGIN \"{}\" \"{}\"", *quoted(name), *quoted(password));
-        wire.send(&Zeroizing::new(command)).await?;
+        // All the space at once, here and below, because a text that grows leaves copies of the password behind.
+        let longest = "a LOGIN \"\" \"\"".len() + 2 * (name.len() + password.len());
+        let mut command = Zeroizing::new(String::with_capacity(longest));
+        command.push_str("a LOGIN");
+        for text in [name, password] {
+            command.push_str(" \"");
+            for c in text.chars() {
+                if matches!(c, '\\' | '"') {
+                    command.push('\\');
+                }
+                command.push(c);
+            }
+            command.push('"');
+        }
+        wire.send(&command).await?;
         wire.imap_answer().await?
     } else {
         return Err(CheckError::Characters);
@@ -211,7 +247,10 @@ async fn smtp_sign_in(wire: &mut Secure, name: &str, password: &str) -> Result<(
         .unwrap_or_default();
     let has = |way: &str| ways.split([' ', '=']).any(|word| word == way);
     let code = if has("PLAIN") {
-        let command = Zeroizing::new(format!("AUTH PLAIN {}", *plain(name, password)));
+        let secret = plain(name, password);
+        let mut command = Zeroizing::new(String::with_capacity("AUTH PLAIN ".len() + secret.len()));
+        command.push_str("AUTH PLAIN ");
+        command.push_str(&secret);
         wire.smtp(&command).await?.0
     } else if has("LOGIN") {
         let mut code = wire.smtp("AUTH LOGIN").await?.0;
@@ -236,8 +275,14 @@ async fn smtp_sign_in(wire: &mut Secure, name: &str, password: &str) -> Result<(
 }
 
 fn plain(name: &str, password: &str) -> Zeroizing<String> {
-    let all = Zeroizing::new(format!("\0{name}\0{password}"));
-    Zeroizing::new(BASE64_STANDARD.encode(all.as_bytes()))
+    let mut all = Zeroizing::new(String::with_capacity(name.len() + password.len() + 2));
+    for text in [name, password] {
+        all.push('\0');
+        all.push_str(text);
+    }
+    let mut encoded = Zeroizing::new(String::with_capacity(all.len().div_ceil(3) * 4));
+    BASE64_STANDARD.encode_string(all.as_bytes(), &mut encoded);
+    encoded
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,7 +303,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     }
 
     async fn send(&mut self, line: &str) -> Result<(), CheckError> {
-        let all = Zeroizing::new(format!("{line}\r\n"));
+        let mut all = Zeroizing::new(String::with_capacity(line.len() + 2));
+        all.push_str(line);
+        all.push_str("\r\n");
         self.0
             .write_all(all.as_bytes())
             .await
@@ -471,6 +518,26 @@ mod tests {
         let _ = timeout(Duration::from_secs(5), served).await;
         let lines = log.lock().unwrap().clone();
         (result, lines)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_address_does_not_use_up_the_time() {
+        let start = Instant::now();
+        let found = reach([1u8, 2], |address: u8| async move {
+            if address == 1 {
+                std::future::pending::<()>().await;
+            }
+            Ok(address)
+        })
+        .await;
+        assert_eq!(found, Some(2));
+        assert!(start.elapsed() < LONGEST_ADDRESS * 2);
+        // A server with one address can be slow.
+        let slow = |address: u8| async move {
+            tokio::time::sleep(LONGEST_ADDRESS * 2).await;
+            Ok(address)
+        };
+        assert_eq!(reach([1], slow).await, Some(1));
     }
 
     const NAME: &str = "ana@example.com";

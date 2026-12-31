@@ -35,6 +35,8 @@ struct Part {
     text: Text,
     /// Nothing in it would show. It still counts when no other part has text, because this is not always known.
     empty: bool,
+    /// Its tags show as they are, so any other form is better.
+    enriched: bool,
 }
 
 /// The text in one part and in those inside it, in order.
@@ -56,7 +58,8 @@ fn texts(message: &Stored, place: usize, growth: &mut Growth) -> Vec<Part> {
                     Text::Html(html) => shows_nothing(html, growth),
                     Text::Plain(text) => text.trim().is_empty(),
                 };
-                vec![Part { text, empty }]
+                let enriched = kind == "text/enriched" || kind == "text/richtext";
+                vec![Part { text, empty, enriched }]
             }
             _ => vec![],
         };
@@ -72,7 +75,8 @@ fn texts(message: &Stored, place: usize, growth: &mut Growth) -> Vec<Part> {
         return each.flatten().filter(|part| !any || !part.empty).collect();
     }
     // The same text in several ways, with the best one last.
-    each.reduce(|best, next| if html(&best) && !html(&next) { best } else { next })
+    let rank = |parts: &[Part]| (html(parts), !parts.iter().any(|part| part.enriched));
+    each.reduce(|best, next| if rank(&next) >= rank(&best) { next } else { best })
         .unwrap_or_default()
 }
 
@@ -124,6 +128,19 @@ mod tests {
             (parts("alternative", &[HTML, PLAIN]), "<p>html</p>", false),
             (parts("alternative", &[PLAIN, amp, HTML]), "<p>html</p>", false),
             (parts("alternative", &[PLAIN, empty]), "[plain]", true),
+            (
+                parts(
+                    "alternative",
+                    &[PLAIN, "Content-Type: text/enriched\r\n\r\n<bold>x</bold>"],
+                ),
+                "[plain]",
+                true,
+            ),
+            (
+                parts("alternative", &[PLAIN, "Content-Type: text/plain\r\n\r\nmore"]),
+                "[plain]",
+                true,
+            ),
             (
                 parts("alternative", &[PLAIN, &parts("related", &[HTML, PICTURE])]),
                 "<p>html</p>",
