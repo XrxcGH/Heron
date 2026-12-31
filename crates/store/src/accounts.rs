@@ -102,7 +102,8 @@ impl Store {
     /// Stores a secret in Windows under a new name. The database has the name first, so a secret that no account gets is found again.
     fn keep_sign_in(&self, keys: &dyn KeyStore, secret: &Secret) -> Result<String, MailError> {
         let sql = "INSERT INTO stray_sign_in VALUES ('Sign-in ' || lower(hex(randomblob(16)))) RETURNING name";
-        let name: String = self.db.query_row(sql, [], |row| row.get(0))?;
+        // Not `query_row`, which does not see that the row could not be stored.
+        let name: String = self.db.query_one(sql, [], |row| row.get(0))?;
         keys.set(&name, secret)?;
         Ok(name)
     }
@@ -410,14 +411,41 @@ mod tests {
     }
 
     #[test]
+    fn windows_gets_no_sign_in_when_its_name_was_not_stored() {
+        let (_dir, mut store) = store();
+        let refuse = "CREATE TABLE refused (a REFERENCES account (id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER refuse AFTER INSERT ON stray_sign_in BEGIN INSERT INTO refused VALUES (7); END;";
+        store.db.execute_batch(refuse).unwrap();
+        let keys = Keys::default();
+        let added = store.add_account("Studio", "ana@example.com", "imap", "{}", &keys, &secret("made-up"));
+        assert!(matches!(added, Err(MailError::Database(_))));
+        assert_eq!((rows(&store, "stray_sign_in"), keys.sign_ins().len()), (0, 0));
+    }
+
+    #[test]
     fn mail_from_before_sign_ins_had_names_is_kept() {
         let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
-        crate::open(dir.path(), &keys, &crate::UPGRADES[..1])
-            .unwrap()
-            .set_setting("mode", "dark")
-            .unwrap();
+        let mut store = crate::open(dir.path(), &keys, &crate::UPGRADES[..1]).unwrap();
+        let sql = "INSERT INTO account (uid, position, name, address, kind, servers) VALUES ('old', 1, 'Old', 'sam@example.com', 'imap', '[1]')";
+        store.db.execute(sql, []).unwrap();
+        fill(&mut store, "old");
+        drop(store);
         let mut store = Store::open(dir.path(), &keys).unwrap();
-        assert_eq!(store.setting("mode").unwrap().as_deref(), Some("dark"));
+        let old = Account {
+            uid: "old".into(),
+            name: "Old".into(),
+            address: "sam@example.com".into(),
+            kind: "imap".into(),
+            servers: "[1]".into(),
+            sign_in: None,
+            removing: false,
+        };
+        assert_eq!(store.accounts().unwrap(), [old]);
+        assert_eq!((files(&store), store.count_messages("old").unwrap()), (3, 3));
+        store
+            .change_account("old", "Old", "imap", "[2]", &keys, &secret("made-up"))
+            .unwrap();
+        assert!(store.accounts().unwrap()[0].sign_in.is_some());
         add(&mut store, "Studio");
     }
 

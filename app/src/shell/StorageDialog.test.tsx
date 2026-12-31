@@ -34,7 +34,8 @@ beforeEach(async () => {
 afterEach(unmount);
 
 const FOLDER = `C:\\Users\\Public\\AppData\\Local\\${'com.example.heron.'.repeat(8)}\\mail\\Damaged mail 1`;
-const aside: Stored = { is: 'aside', folders: [FOLDER] };
+const aside: Stored = { is: 'aside', folders: [FOLDER], copies: [], older: false };
+const COPY = `${FOLDER}\\heron.db.before-upgrade`;
 
 async function start(stored: Stored) {
   native.storage.open.mockResolvedValue(stored);
@@ -68,6 +69,9 @@ it.each<[Stored, string, string[]]>([
   [{ is: 'keyMissing' }, 'The key to your stored mail is missing', AGAIN],
   [{ is: 'keyDamaged' }, 'The key to your stored mail is damaged', STOP],
   [aside, 'Your old mail was set aside', ['Continue', 'Open folder']],
+  [{ ...aside, copies: [COPY] }, 'Your old mail was set aside', ['Continue', 'Open folder']],
+  [{ ...aside, older: true }, 'Heron opened an older copy of your mail', ['Continue', 'Open folder']],
+  [{ ...aside, folders: [], older: true }, 'Heron opened an older copy of your mail', ['Continue']],
   [{ is: 'inUse' }, 'Heron is already open somewhere else', STOP],
   [{ is: 'newer' }, 'This mail needs a newer Heron', LOOK],
   [{ is: 'failed', reason: 'Access is denied.' }, 'Heron could not open its stored mail', LOOK],
@@ -205,6 +209,20 @@ it('starts again only by its button, and then says where the old mail is', async
   expect(native.storage.asideTold).not.toHaveBeenCalled();
   await press('Continue');
   expect(native.storage.asideTold).toHaveBeenCalledOnce();
+  expect(open()).toBe(null);
+});
+
+it('names a copy that Heron can still read, and says what is missing from an older one', async () => {
+  await start({ ...aside, copies: [COPY] });
+  expect(open()!.textContent).toContain(COPY);
+  expect(open()!.textContent).toContain('so keep it');
+  await press('Continue');
+  await unmount();
+  await start({ is: 'aside', folders: [], copies: [], older: true });
+  expect(open()!.textContent).toContain('Anything that Heron stored after that is not in it.');
+  expect(open()!.textContent).not.toContain('It is here');
+  expect(open()!.querySelector('li')).toBe(null);
+  await press('Continue');
   expect(open()).toBe(null);
 });
 

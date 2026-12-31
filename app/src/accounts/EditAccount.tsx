@@ -148,8 +148,9 @@ export function EditAccount({ accounts, account, signInAgain, onSaved, onClose }
       {google && <Google accounts={accounts} address={account.address} onSignedIn={signedIn} />}
       {drafts && !google && (
         <>
-          {details?.signIn === 'google' && <p>{GOOGLE_APP_PASSWORD}</p>}
           <ServerList drafts={drafts} open errors={errors} failure={failure} failureId={failureId} onChange={setDrafts} />
+          {/* Here, because the dialog opens at the password. */}
+          {details?.signIn === 'google' && <p>{GOOGLE_APP_PASSWORD}</p>}
           <Field
             ref={password}
             data-first={mustSignIn ? true : undefined}

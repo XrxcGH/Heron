@@ -6,7 +6,7 @@ import { render, settle, unmount } from '../test/render';
 import { AccountsPage } from './AccountsPage';
 import { account, details, found, made, server } from './made';
 import type { CheckError, SignInError } from './source';
-import { CHECK, NO_SERVERS, NOT_REMOVED, SIGN_IN, TAKEN } from './words';
+import { CHECK, GOOGLE_APP_PASSWORD, NO_SERVERS, NOT_REMOVED, SIGN_IN, TAKEN } from './words';
 
 beforeEach(async () => {
   await page.viewport(1280, 800);
@@ -507,7 +507,7 @@ it('changes a Google account from the browser to an app password', async () => {
   await press('Edit Studio');
   await press('Use an app password');
   expect(label()).toBe('App password');
-  expect(text()).toContain('2-Step Verification');
+  await expect.element(page.getByText(GOOGLE_APP_PASSWORD)).toBeInViewport({ ratio: 1 });
   expect(text()).not.toContain('Leave the password empty');
   await press('Save changes');
   expect(text()).toContain('Type the password');
@@ -551,6 +551,14 @@ it('says that mail can be gone when a removal fails, and finishes it', async () 
   expect(text()).toContain(NOT_REMOVED.what);
   expect(text()).toContain('can already be gone');
   expect(text()).not.toContain('Keep account');
+  let fail!: (reason: string) => void;
+  app.remove.mockImplementationOnce(() => new Promise<void>((_, refuse) => (fail = refuse)));
+  await press('Remove account');
+  expect(text()).toContain('Removing the account.');
+  expect(text()).toContain('can already be gone');
+  expect(text()).not.toContain('Keep account');
+  await act(async () => fail('no'));
+  await settle();
   await press('Close');
   expect(text()).toContain(NOT_REMOVED.what);
   await expect.element(button('Edit Studio')).not.toBeInTheDocument();

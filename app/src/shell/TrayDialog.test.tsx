@@ -60,7 +60,7 @@ const PROMISE = 'so that mail can keep arriving';
 
 it.each<[Stored, boolean]>([
   [{ is: 'ready' }, true],
-  [{ is: 'aside', folders: [] }, true],
+  [{ is: 'aside', folders: [], copies: [], older: false }, true],
   [{ is: 'inUse' }, false],
   [{ is: 'failed', reason: 'Access is denied.' }, false],
 ])('promises arriving mail only while the stored mail is open: %j', async (stored, promises) => {

@@ -16,9 +16,12 @@ use tauri::{async_runtime::spawn_blocking, AppHandle, Manager, State};
 #[serde(tag = "is", rename_all = "camelCase")]
 pub enum Stored {
     Ready,
-    /// The database is open, and the person was not told yet about mail that was set aside.
+    /// The database is open, and the person was not told yet about mail that was set aside, or that this is an older copy.
     Aside {
         folders: Vec<String>,
+        /// Copies in those folders that Heron can still read.
+        copies: Vec<String>,
+        older: bool,
     },
     Unreadable,
     KeyMissing,
@@ -109,10 +112,8 @@ impl Storage {
 
     fn aside_told(&self) {
         if let Some(store) = self.store().as_mut() {
-            // Kept after an error, so that the next start says it.
-            if store.aside_was_told().is_ok() {
-                store.aside.clear();
-            }
+            // After an error, the next start says it again.
+            let _ = store.aside_was_told();
         }
     }
 
@@ -144,12 +145,14 @@ fn opened(store: &mut Option<Store>, dir: &Path, keys: &dyn KeyStore) -> Stored 
             Err(error) => return problem(error),
         },
     };
-    if open.aside.is_empty() {
-        Stored::Ready
-    } else {
-        Stored::Aside {
-            folders: open.aside.iter().map(|folder| folder.display().to_string()).collect(),
-        }
+    if open.aside.is_empty() && !open.older {
+        return Stored::Ready;
+    }
+    let shown = |paths: &[PathBuf]| paths.iter().map(|path| path.display().to_string()).collect();
+    Stored::Aside {
+        folders: shown(&open.aside),
+        copies: shown(&open.copies),
+        older: open.older,
     }
 }
 
@@ -264,7 +267,25 @@ mod tests {
     fn aside(dir: &Path) -> Stored {
         Stored::Aside {
             folders: vec![dir.join("Damaged mail 1").display().to_string()],
+            copies: vec![],
+            older: false,
         }
+    }
+
+    #[test]
+    fn an_older_copy_is_said_until_told() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), Keys::default());
+        assert_eq!(storage(dir.path(), &keys).open(), Stored::Ready);
+        fs::rename(dir.path().join("heron.db"), dir.path().join("heron.db.before-upgrade")).unwrap();
+        let mail = storage(dir.path(), &keys);
+        let older = Stored::Aside {
+            folders: vec![],
+            copies: vec![],
+            older: true,
+        };
+        assert_eq!(mail.open(), older);
+        mail.aside_told();
+        assert_eq!(mail.open(), Stored::Ready);
     }
 
     /// A folder with a database that nothing can read, and a key.

@@ -11,8 +11,9 @@
   overflow-wrap: anywhere;
 }
 .account-dialog .dialog-body {
-  /* Room for the focus rings. */
+  /* Room for the focus rings, also after scrolling to a field. */
   padding: var(--space-1);
+  scroll-padding: var(--space-1);
   font-size: var(--t-body);
 }
 .account-field {

@@ -67,12 +67,15 @@ function standIn(document_) {
   };
 }
 
+const ASIDE = `C:\\Users\\Public\\${'com.example.heron.'.repeat(6)}\\mail\\Damaged mail 1`;
 /** Every answer about stored mail that shows a dialog. */
 const STORED = [
   { is: 'unreadable' },
   { is: 'keyMissing' },
   { is: 'keyDamaged' },
-  { is: 'aside', folders: [`C:\\Users\\Public\\${'com.example.heron.'.repeat(6)}\\mail\\Damaged mail 1`] },
+  { is: 'aside', folders: [ASIDE], copies: [], older: false },
+  { is: 'aside', folders: [ASIDE], copies: [`${ASIDE}\\heron.db.before-upgrade`], older: false, also: ' with a good copy' },
+  { is: 'aside', folders: [ASIDE], copies: [], older: true, also: ' from an older copy' },
   { is: 'inUse' },
   { is: 'newer' },
   { is: 'failed', reason: 'Access is denied.' },
@@ -219,7 +222,7 @@ async function frameStates(page, open, state) {
     await page.evaluate((answer) => sessionStorage.setItem('ui-audit-stored', answer), JSON.stringify(stored));
     await open();
     await page.getByRole('dialog').waitFor();
-    await state(`dialog: stored mail ${stored.is}`);
+    await state(`dialog: stored mail ${stored.is}${stored.also ?? ''}`);
   }
   await page.evaluate(() => sessionStorage.removeItem('ui-audit-stored'));
   await page.evaluate(() => sessionStorage.setItem('ui-audit-startup', 'off'));

@@ -23,6 +23,15 @@ const TITLES: Record<Problem['is'], string> = {
   failed: 'Heron could not open its stored mail',
 };
 
+const Paths = ({ paths }: { paths: string[] }) =>
+  paths.length > 0 && (
+    <ul>
+      {paths.map((path) => (
+        <li key={path}>{path}</li>
+      ))}
+    </ul>
+  );
+
 function words(stored: Problem) {
   switch (stored.is) {
     case 'unreadable':
@@ -49,13 +58,18 @@ function words(stored: Problem) {
     case 'aside':
       return (
         <>
-          <p>Heron could not read it, and started with a new, empty place for mail. Nothing was deleted. The old mail is here:</p>
-          <ul>
-            {stored.folders.map((folder) => (
-              <li key={folder}>{folder}</li>
-            ))}
-          </ul>
-          <p>Its attachments stay in the folder "attachments" beside it.</p>
+          {stored.older ? (
+            <>
+              <p>The mail on this computer was gone, so Heron opened the copy that it made before its last upgrade. Anything that Heron stored after that is not in it. The mail on your servers stays as it is.</p>
+              {stored.folders.length > 0 && <p>Heron kept what it could not use. Nothing was deleted. It is here:</p>}
+            </>
+          ) : (
+            <p>Heron could not read it, and started with a new, empty place for mail. Nothing was deleted. The old mail is here:</p>
+          )}
+          <Paths paths={stored.folders} />
+          {stored.copies.length > 0 && <p>Heron can still read this copy from before an upgrade, so keep it:</p>}
+          <Paths paths={stored.copies} />
+          {!stored.older && <p>Its attachments stay in the folder "attachments" beside it.</p>}
         </>
       );
     case 'inUse':
@@ -124,7 +138,7 @@ export function StorageDialog({ stored, updates, onChange }: Props) {
     stored.is === 'aside'
       ? [
           ['Continue', goOn],
-          ['Open folder', openFolder],
+          ...(stored.folders.length ? [['Open folder', openFolder] as [string, () => unknown]] : []),
         ]
       : [
           ['Try again', tryAgain],
@@ -145,7 +159,7 @@ export function StorageDialog({ stored, updates, onChange }: Props) {
         if (stored.is === 'aside') void goOn();
       }}
     >
-      <h2 id="storage-title">{TITLES[stored.is]}</h2>
+      <h2 id="storage-title">{stored.is === 'aside' && stored.older ? 'Heron opened an older copy of your mail' : TITLES[stored.is]}</h2>
       <div className="dialog-body" role="group" aria-labelledby="storage-title" tabIndex={0}>
         {words(stored)}
         {update && <p role="status">{update.words}</p>}

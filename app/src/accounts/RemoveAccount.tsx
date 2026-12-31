@@ -16,8 +16,8 @@ export function RemoveAccount({ accounts, account, onChanged, onClose }: Props) 
   const [working, once] = useOneAtATime();
   const [progress, setProgress] = useState<[number, number] | null>(null);
   const [failed, setFailed] = useState(false);
-  /** Part of the mail can be gone, so the account can no longer be kept as it was. */
-  const started = account.removing || failed;
+  /** Part of the mail can be gone, so the account can no longer be kept as it was. Stays so while another try runs. */
+  const [started, setStarted] = useState(account.removing);
 
   const remove = () =>
     once(async () => {
@@ -29,6 +29,7 @@ export function RemoveAccount({ accounts, account, onChanged, onClose }: Props) 
       } catch {
         setProgress(null);
         setFailed(true);
+        setStarted(true);
         onChanged();
       }
     });

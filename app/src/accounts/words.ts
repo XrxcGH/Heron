@@ -40,7 +40,7 @@ export const ONE_SERVER: Words = {
   todo: 'Type the other one below. The help pages of your provider list it.',
 };
 
-export const TAKEN: Words = { what: 'Heron already has this account.', todo: 'To change how it signs in, close this and choose Edit.' };
+export const TAKEN: Words = { what: 'Heron already has this account.', todo: 'Close this and find it in the list. There you can change how it signs in, or finish removing it.' };
 
 export const GOOGLE_APP_PASSWORD =
   'An app password is a separate password for one app. Make one in your Google Account under App passwords. Google offers this only with 2-Step Verification on.';
