@@ -88,13 +88,14 @@ pub fn run() {
                     NewWindowResponse::Deny
                 })
                 .build()?;
-            tray::add(app)?;
+            tray::add(app.handle())?;
             if hidden {
                 tray::start_hidden(app.handle());
             }
             Ok(())
         })
         .on_window_event(tray::on_window_event)
+        .on_menu_event(tray::on_menu_event)
         .build(tauri::generate_context!())
         .expect("Heron could not start")
         // Every way out comes by here, also a restart. Only the installer of an update ends Heron without it.
