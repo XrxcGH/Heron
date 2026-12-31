@@ -58,7 +58,7 @@ export function RemoveAccount({ accounts, account, onChanged, onClose }: Props) 
       </p>
       <p role="status">{working && 'Removing the account. Keep Heron open.'}</p>
       {working && <progress aria-label="Removing the account" value={progress?.[0]} max={progress?.[1]} />}
-      {failed && <Told words={NOT_REMOVED} />}
+      {failed && <Told late words={NOT_REMOVED} />}
     </Dialog>
   );
 }

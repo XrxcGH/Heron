@@ -330,7 +330,6 @@ async function accountStates(page, open, state) {
   await state('dialog: app password');
   await press('Sign in and add');
   await page.getByRole('alert').first().waitFor();
-  await page.getByRole('alert').first().scrollIntoViewIfNeeded();
   await state('dialog: a call that fails');
   await find({ find_servers: found({ signIn: 'google' }), has_google_client: true, google_sign_in: 'waits' });
   await page.getByRole('button', { name: 'Sign in with Google' }).waitFor();

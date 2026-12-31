@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { Field, Told, useGone } from './parts';
+import { Field, scrollTo, Told, useGone } from './parts';
 import type { Accounts, SignInError } from './source';
 import { FAILED, SIGN_IN, type Words } from './words';
 
@@ -100,11 +100,11 @@ export function Google({ accounts, address, onSignedIn }: Props) {
       )}
       <p role="status">{state === 'waiting' ? 'Finish signing in with your browser.' : state === 'saving' ? 'Saving the account' : ''}</p>
       {state === 'waiting' && (
-        <button type="button" className="btn" onClick={stopWaiting}>
+        <button ref={scrollTo} type="button" className="btn" onClick={stopWaiting}>
           Stop waiting
         </button>
       )}
-      {failure && <Told words={failure} />}
+      {failure && <Told late words={failure} />}
     </div>
   );
 }

@@ -263,7 +263,7 @@ export function AddAccount({ accounts, taken, onAdded, onClose }: Props) {
               />
               <FailureText at="password" failure={failure} open={open} id={failureId} />
               <p role="status">{saving ? 'Saving the account' : working ? 'Checking the sign-in' : ''}</p>
-              {failed && <Told words={failed} />}
+              {failed && <Told late words={failed} />}
             </>
           )}
         </>

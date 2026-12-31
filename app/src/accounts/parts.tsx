@@ -2,9 +2,13 @@ import { useEffect, useId, useRef, useState, type InputHTMLAttributes, type Ref 
 import type { CheckError, Login, Security, Server, Servers, Side } from './source';
 import { CHECK, SIDES, type Words } from './words';
 
-export function Told({ id, words }: { id?: string; words: Words }) {
+/** For what appears after a click, which a small window can cut off. As a `ref`, it runs once. */
+export const scrollTo = (element: HTMLElement | null) => element?.scrollIntoView({ block: 'nearest' });
+
+/** `late` when it appears after a click. */
+export function Told({ id, words, late }: { id?: string; words: Words; late?: boolean }) {
   return (
-    <div id={id} className="account-failure" role="alert">
+    <div ref={late ? scrollTo : undefined} id={id} className="account-failure" role="alert">
       <p>{words.what}</p>
       <p>{words.todo}</p>
     </div>

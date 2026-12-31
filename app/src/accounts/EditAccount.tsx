@@ -164,7 +164,7 @@ export function EditAccount({ accounts, account, signInAgain, onSaved, onClose }
         </>
       )}
       <p role="status">{saving ? 'Saving the account' : working ? 'Checking the sign-in' : ''}</p>
-      {failed && <Told words={failed} />}
+      {failed && <Told late words={failed} />}
     </Dialog>
   );
 }

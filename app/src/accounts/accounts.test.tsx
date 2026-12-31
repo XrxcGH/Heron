@@ -562,3 +562,22 @@ it('says that mail can be gone when a removal fails, and finishes it', async () 
   expect(dialog()).toBe(null);
   expect(text()).toContain('No accounts yet');
 });
+
+it('scrolls to what appears after a click in a small window', async () => {
+  await page.viewport(480, 320);
+  const app = made();
+  app.check.mockRejectedValue('no');
+  await lookUp(app);
+  await type('Password', 'made-up');
+  await press('Sign in and add');
+  await expect.element(page.getByText('Heron could not do this.')).toBeInViewport({ ratio: 1 });
+  await escape();
+  app.findServers.mockResolvedValue([found({ signIn: 'google' })]);
+  app.googleSignIn.mockReturnValue(new Promise(() => {}));
+  await press('Add account');
+  await type('Account name', 'Studio');
+  await type('Email address', 'ana@example.com');
+  await press('Find servers');
+  await press('Sign in with Google');
+  await expect.element(button('Stop waiting')).toBeInViewport({ ratio: 1 });
+});
