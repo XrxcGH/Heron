@@ -99,14 +99,16 @@ impl Store {
         }
         let folder = self.folder()?;
         // The files come first. If Heron stops before the database has them, they are leftovers, and nothing is missing.
-        let mut files = vec![];
+        let (mut files, mut committing) = (vec![], false);
         let result = write_all(&folder, &message.stored, &mut files).and_then(|()| {
             let work = self.db.transaction()?;
             let id = insert(&work, message, arrived, &files)?;
+            committing = true;
             work.commit()?;
             Ok(id)
         });
-        if result.is_err() {
+        // A commit that fails can still be in the log, and come back at the next start. Then the message needs its files.
+        if result.is_err() && !committing {
             for (name, _) in files.iter().flatten() {
                 let _ = fs::remove_file(folder.join(name));
             }
@@ -144,6 +146,7 @@ impl Store {
     fn folder(&self) -> Result<PathBuf, MailError> {
         let name = "SELECT value FROM setting WHERE key = 'attachment folder'";
         let name: String = self.db.query_row(name, [], |row| row.get(0))?;
+        intact(&self.db)?;
         Ok(self.files.join(name))
     }
 
@@ -170,6 +173,7 @@ impl Store {
                 |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
+        intact(&self.db)?;
         let (headers, file, key) = found.ok_or(MailError::Unknown)?;
         Ok(content(&headers, &read(&self.folder()?, file, key)?))
     }
@@ -212,6 +216,7 @@ impl Store {
             )?
             .query_map([old.message], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
+        intact(&work)?;
         if files.is_empty() {
             return Ok(false);
         }
@@ -240,6 +245,8 @@ impl Store {
             .prepare("SELECT file FROM attachment WHERE file IS NOT NULL")?
             .query_map([], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
+        // With a list that was cut short, files that messages need would be deleted.
+        intact(&self.db)?;
         let mut removed = 0;
         for entry in entries {
             let entry = entry?;
@@ -290,8 +297,19 @@ impl Store {
                 },
             });
         }
+        intact(&self.db)?;
         Ok(stored)
     }
+}
+
+/// SQLCipher blanks a damaged page, and SQLite can take that for the normal end of a long text. Call this after reading one.
+pub(crate) fn intact(db: &Connection) -> rusqlite::Result<()> {
+    let status: String = db.query_row("PRAGMA cipher_status", [], |row| row.get(0))?;
+    if status == "1" {
+        return Ok(());
+    }
+    let damaged = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
+    Err(rusqlite::Error::SqliteFailure(damaged, None))
 }
 
 /// The name of the file and its key, for each part that is an attachment.
@@ -729,6 +747,57 @@ mod tests {
         let count = "SELECT (SELECT count(*) FROM message) + (SELECT count(*) FROM conversation)";
         let count: i64 = store.db.query_row(count, [], |row| row.get(0)).unwrap();
         assert_eq!((files(&store).len(), count), (0, 0));
+    }
+
+    #[test]
+    fn a_commit_that_fails_keeps_the_files() {
+        let (_dir, mut store) = store();
+        // A check that SQLite makes only at the commit.
+        store
+            .db
+            .execute_batch(
+                "CREATE TEMP TABLE wanted (id INTEGER PRIMARY KEY);
+                 CREATE TEMP TABLE missing (id REFERENCES wanted DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TEMP TRIGGER refuse AFTER INSERT ON place BEGIN INSERT INTO missing VALUES (1); END;",
+            )
+            .unwrap();
+        let message = parse(&with_pdf("a", ""));
+        assert!(matches!(
+            store.add_message(&message, arrived(1, 1)),
+            Err(MailError::Database(_))
+        ));
+        assert_eq!(files(&store).len(), 1);
+        // The log did not bring it back, so the file is a leftover.
+        assert_eq!(store.remove_leftovers().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_damaged_page_of_a_long_text_is_noticed() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let mut store = Store::open(dir.path(), &keys).unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO account (id, position, name, address, kind, servers) VALUES (1, 1, 'Studio', 'sam@example.com', 'imap', '{}');
+                 INSERT INTO folder (id, account_id, path, role) VALUES (1, 1, 'INBOX', 'inbox');",
+            )
+            .unwrap();
+        let raw = format!("Subject: Long\r\n\r\n{}", "x".repeat(9000));
+        let id = add(&mut store, 1, raw.as_bytes(), 0);
+        let last = "SELECT pageno FROM dbstat WHERE name = 'part' AND pagetype = 'overflow' ORDER BY path DESC LIMIT 1";
+        let page: i64 = store.db.query_row(last, [], |row| row.get(0)).unwrap();
+        drop(store);
+        let file = dir.path().join("heron.db");
+        let mut bytes = fs::read(&file).unwrap();
+        bytes[(page as usize - 1) * 4096 + 2000] ^= 1;
+        fs::write(&file, bytes).unwrap();
+        let store = Store::open(dir.path(), &keys).unwrap();
+        let result = store.original(id);
+        assert!(
+            matches!(&result, Err(MailError::Database(error)) if crate::is_damage(error)),
+            "{:?}",
+            result.map(|bytes| bytes.len())
+        );
     }
 
     #[test]
