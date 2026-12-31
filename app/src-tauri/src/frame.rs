@@ -26,7 +26,8 @@ const PICTURES: &str = "pic://localhost/";
 /// The same colors and sizes as in the app.
 const TOKENS: &str = include_str!("../../src/theme/tokens.css");
 const STYLE: &str = include_str!("frame.css");
-/// The only script that runs in the frame. It reports how tall the message is, and which link is in use.
+/// The only script that runs in the frame. It reports how tall the message is, which link is in use, and the keys
+/// Escape and Ctrl+F.
 const SCRIPT: &str = include_str!("frame.js");
 /// The policy allows the script by this. A test prints the right one when the script changes.
 const SCRIPT_HASH: &str = "sha256-hKU+1+c222uD5jhCYsgmuPc45F43OYbCPgxcw4UH0WA=";
@@ -312,15 +313,28 @@ fn nothing() -> Answer {
 fn document(message: &Cleaned, look: Option<&Look>) -> String {
     let (theme, own) = look.and_then(own_look).unwrap_or(("light", String::new()));
     let Cleaned {
-        html, css, body, dir, ..
+        html,
+        css,
+        body,
+        class,
+        id,
+        dir,
+        ..
     } = message;
     // The box scrolls to the side that the message reads to.
     let dir = dir.map_or(String::new(), |dir| format!(" dir=\"{dir}\""));
-    let body = body.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+    let escape = |value: &str| value.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+    let named = |name: &str, value: &str| match value {
+        "" => String::new(),
+        _ => format!(" {name}=\"{}\"", escape(value)),
+    };
+    // The styles of the message can go by these. Those of Heron do not.
+    let names = named("class", class) + &named("id", id);
+    let body = escape(body);
     // The box holds what floats, and scrolls what is too wide. It has a name of its own, so that a style of the message for its own
     // boxes does not change it.
     format!(
-        "<!doctype html><html data-theme=\"{theme}\" style=\"{own}\"><head><meta charset=\"utf-8\"><style>{TOKENS}{STYLE}</style><style>{css}</style><style>html,body{{display:block!important;height:auto!important;min-height:0!important;max-height:none!important}}</style></head><body style=\"{body}\"><heron-box{dir} style=\"display:block;overflow:auto hidden\">{html}</heron-box><script>{SCRIPT}</script></body></html>"
+        "<!doctype html><html data-theme=\"{theme}\" style=\"{own}\"><head><meta charset=\"utf-8\"><style>{TOKENS}{STYLE}</style><style>{css}</style><style>html,body{{display:block!important;height:auto!important;min-height:0!important;max-height:none!important;overflow:visible!important}}</style></head><body{names} style=\"{body}\"><heron-box{dir} style=\"display:block;overflow:auto hidden\">{html}</heron-box><script>{SCRIPT}</script></body></html>"
     )
 }
 
@@ -453,6 +467,19 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    #[test]
+    fn the_body_keeps_its_names_and_its_end_can_be_reached() {
+        let frames = Frames::new().unwrap();
+        let raw = html("<body class=dark id='a\"><script>' style=overflow:hidden>Hi");
+        let shown = show(&frames, &raw, true);
+        let page = page(&frames, &shown);
+        assert!(
+            page.contains("<body class=\"dark\" id=\"a&quot;>&lt;script>\" style=\"overflow:hidden\">"),
+            "{page}"
+        );
+        assert!(page.contains("overflow:visible!important}</style></head>"), "{page}");
     }
 
     #[test]
