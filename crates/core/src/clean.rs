@@ -101,8 +101,8 @@ const TAGS: &[&str] = &[
 ];
 /// These go with everything in them. Other tags go alone, so their text stays.
 const WITH_CONTENT: &[&str] = &[
-    "applet", "audio", "canvas", "embed", "frameset", "iframe", "math", "noembed", "noframes", "object", "script",
-    "select", "style", "svg", "template", "textarea", "title", "video", "xmp",
+    "applet", "audio", "canvas", "embed", "frameset", "iframe", "math", "noembed", "noframes", "noscript", "object",
+    "script", "select", "style", "svg", "template", "textarea", "title", "video", "xmp",
 ];
 const ATTRIBUTES: &[&str] = &[
     "align",
@@ -120,6 +120,7 @@ const ATTRIBUTES: &[&str] = &[
     "dir",
     "face",
     "height",
+    "hidden",
     "hspace",
     "id",
     "lang",
@@ -192,11 +193,14 @@ const FILES: &str = "cab cc dot fish java map md ml mm mov properties ps pub py 
 const CODE: &str =
     "box call cards case data date docs events global host menu name new next now open play post read run save search \
     select show style target zone";
-/// These look like a site, and people write them about programs.
+/// These look like a site, and people write them about programs, companies, and degrees.
 const NO_SITES: &[&str] = &[
     "ado.net",
     "asp.net",
+    "b.sc",
+    "co.kg",
     "configure.ac",
+    "m.sc",
     "makefile.am",
     "makefile.in",
     "socket.io",
@@ -235,6 +239,7 @@ const RAW_ENDS: &[&str] = &[
     "</iframe",
     "</noembed",
     "</noframes",
+    "</noscript",
 ];
 /// The text of a tangled message is split into pieces of this length.
 const PIECE: usize = 512;
@@ -271,8 +276,12 @@ pub struct Cleaned {
     pub html: String,
     /// What belongs inside one `style` element before it.
     pub css: String,
-    /// The style of the message's own `body`.
+    /// The style of the message's own `html` and `body`.
     pub body: String,
+    /// The classes of the message's own `html` and `body`.
+    pub class: String,
+    /// The id of the message's own `body`.
+    pub id: String,
     /// By number.
     pub pictures: Vec<Picture>,
     /// Whether pictures from the network are left out.
@@ -288,6 +297,8 @@ struct Part {
     safe: String,
     css: String,
     body: String,
+    class: String,
+    id: String,
     dir: Option<&'static str>,
 }
 
@@ -311,7 +322,10 @@ impl Ways {
         let mut ways = Ways::default();
         // Whether something finds its own side, and whether there are letters that go from right to left.
         let (mut auto, mut letters) = (false, false);
-        for Part { safe, css, body, dir } in parts {
+        for Part {
+            safe, css, body, dir, ..
+        } in parts
+        {
             ways.styled |= !css.is_empty();
             ways.apart |= css.to_ascii_lowercase().contains("unicode-bidi");
             ways.from_right |= *dir == Some("rtl");
@@ -452,6 +466,12 @@ pub fn clean(texts: &[impl AsRef<str>], pictures: Pictures) -> Cleaned {
         if all.body.is_empty() {
             all.body = part.body;
         }
+        if all.class.is_empty() {
+            all.class = part.class;
+        }
+        if all.id.is_empty() {
+            all.id = part.id;
+        }
         if place == 0 {
             all.dir = part.dir.or_else(|| first_side(&part.safe).filter(|_| alone));
         }
@@ -518,6 +538,15 @@ fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>, growth: &mut Growth) -> Pa
     let inside = finder.clone();
     let find = move |address: &str| inside.lock().unwrap().replace(address);
     let (mut css, mut body, mut dir) = (String::new(), String::new(), None);
+    // The frame has its own `html`, so the style of the message's one goes to the body too, before that one, which wins.
+    let mut root = String::new();
+    let (mut root_class, mut body_class, mut id) = (String::new(), String::new(), String::new());
+    // As in a browser, a second tag adds only what the first one does not have.
+    let keep = |to: &mut String, from: Option<&str>| {
+        if to.is_empty() {
+            to.push_str(from.unwrap_or(""));
+        }
+    };
     // The style element that is open: when it applies, and its text so far.
     let mut style: Option<(String, String)> = None;
     let tokens = read(html, true);
@@ -528,6 +557,14 @@ fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>, growth: &mut Growth) -> Pa
             if tag.kind == TagKind::StartTag && ["html", "body"].contains(&&*tag.name) {
                 let named = attribute(tag, "dir").unwrap_or("").trim().to_ascii_lowercase();
                 dir = ["ltr", "rtl", "auto"].into_iter().find(|dir| *dir == named).or(dir);
+                let of_body = &*tag.name == "body";
+                let class = if of_body { &mut body_class } else { &mut root_class };
+                keep(class, attribute(tag, "class"));
+                if of_body {
+                    keep(&mut id, attribute(tag, "id"));
+                } else if let Some(style) = attribute(tag, "style").filter(|_| root.is_empty()) {
+                    root = format!("{style};");
+                }
             }
         }
         match token {
@@ -550,12 +587,19 @@ fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>, growth: &mut Growth) -> Pa
                         let _ = write!(body, "{property}:{}{color};", if hex { "#" } else { "" });
                     }
                 }
-                body = clean_css(&(body + attribute(tag, "style").unwrap_or("")), &find);
+                if let Some(address) = attribute(tag, "background").filter(|address| !address.is_empty()) {
+                    // In `url()`, so that it goes the way of every other picture.
+                    body.push_str("background-image:url(");
+                    let _ = cssparser::serialize_string(address, &mut body);
+                    body.push_str(");");
+                }
+                body.push_str(attribute(tag, "style").unwrap_or(""));
             }
             _ => {}
         }
     }
     add_css(&mut css, &style_element(style, &find));
+    let body = clean_css(&(root + &body), &find);
     // Again for all of it, in case the parts say together what none of them says alone.
     let css = closed(&css);
     // A short value can become a long one, and the same tag can be there many times.
@@ -590,7 +634,15 @@ fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>, growth: &mut Growth) -> Pa
         growth.bytes -= grown;
         safe
     };
-    Part { safe, css, body, dir }
+    let class = [root_class, body_class].join(" ").trim().to_string();
+    Part {
+        safe,
+        css,
+        body,
+        class,
+        id,
+        dir,
+    }
 }
 
 /// What stays of any HTML. Browsers show nothing of `rp` either.
@@ -1015,7 +1067,9 @@ fn finish(safe: &str, ways: Ways, tried: &mut Tried) -> (String, Vec<Link>) {
                             to: shared(&mut targets, address, &url, ways),
                             names: None,
                         });
-                        open = Some((url, Said::default()));
+                        let mut said = Said::default();
+                        said.label(tag);
+                        open = Some((url, said));
                         html.push_str(" target=\"_blank\" rel=\"noopener noreferrer\"");
                     }
                 }
@@ -1142,6 +1196,7 @@ impl Word {
     }
 
     /// Whether what comes after the edge of a cell looks like the same word, as `.com` after `bank`.
+    /// Known limit: a name that is cut inside its end, as `paypal.c` and `om` in links in two cells, does not ask.
     fn goes_on(&self, next: &str, from_right: bool) -> bool {
         let word = next
             .split(|c: char| !c.is_alphanumeric())
@@ -1343,7 +1398,10 @@ impl Word {
                 let named = |parts| {
                     lead.to
                         .other(&text(parts), Reading::default())
-                        .is_some_and(|other| site.ends_with(&other))
+                        // Only with the same owner, because `l.com` beside `paypa` does not say `paypal.com`.
+                        .is_some_and(|other| {
+                            site.ends_with(&other) && psl::domain(site.as_bytes()) == psl::domain(other.as_bytes())
+                        })
                 };
                 if !rest.any(named) {
                     lead.names = Some(site);
@@ -1408,6 +1466,8 @@ fn orders(count: usize) -> Vec<Vec<usize>> {
 struct Said {
     /// With a space for each new line and box.
     spaced: String,
+    /// The `aria-label` and `title` of the link and of what is in it.
+    labels: Vec<String>,
     /// Between the tags that a style can hide or put beside another.
     pieces: Vec<Piece>,
     /// The open tags, and whether a style can hide them.
@@ -1499,7 +1559,14 @@ impl Said {
         });
     }
 
+    /// A screen reader says these, or the pointer shows them, so they can name a site as the text does.
+    fn label(&mut self, tag: &Tag) {
+        let labels = ["aria-label", "title"].iter().filter_map(|name| attribute(tag, name));
+        self.labels.extend(labels.map(String::from));
+    }
+
     fn pass(&mut self, tag: &Tag, styled: bool) {
+        self.label(tag);
         let name = &*tag.name;
         if name == "wbr" {
             return;
@@ -1528,7 +1595,10 @@ impl Said {
             ended > 0
         } else {
             // The small text above a word is not part of it, and it can be empty.
-            let edge = styled || ["font", "rt"].contains(&name) || attribute(tag, "style").is_some();
+            let edge = styled
+                || ["font", "rt", "ruby"].contains(&name)
+                || attribute(tag, "style").is_some()
+                || attribute(tag, "hidden").is_some();
             if !EMPTY.contains(&name) {
                 self.open.push((name.to_string(), edge));
                 self.hidden += usize::from(edge);
@@ -1877,37 +1947,48 @@ fn other_site(to: &Target, said: &Said, ways: Ways, tried: &mut Tried) -> Option
             pieces.push(Bit::new(text, piece, mem::take(&mut was_apart)));
         }
     }
-    let spaced = plain(&said.spaced);
-    let words = || {
-        spaced
-            .split(between_words)
-            .filter(|word| word.contains(char::is_alphanumeric))
+    // Each text is read alone, so that a label cannot change how the words of the link are read.
+    let named_in = |text: &str| {
+        let words = || {
+            text.split(between_words)
+                .filter(|word| word.contains(char::is_alphanumeric))
+        };
+        let reading = Reading {
+            whole: words().nth(1).is_none(),
+            ..Reading::default()
+        };
+        words().find_map(|word| to.other(word, reading))
     };
-    let whole = words().nth(1).is_none();
-    let reading = Reading {
-        whole,
-        ..Reading::default()
-    };
-    let named = words().find_map(|word| to.other(word, reading));
+    let named = named_in(&plain(&said.spaced));
     let pieces: Vec<&Bit> = pieces.iter().collect();
-    named.or_else(|| join_pieces(&pieces, to, tried)).or_else(|| {
-        // The first cell of a row stands on the right.
-        let backward: Vec<&Bit> = pieces
-            .chunk_by(|a, b| a.cell == b.cell)
-            .rev()
-            .flatten()
-            .copied()
-            .collect();
-        if said.cell == 0 || !(ways.from_right || said.floats) {
-            return None;
-        }
-        join_pieces(&backward, to, tried).or_else(|| {
-            let cells = backward.chunk_by(|a, b| a.cell == b.cell);
-            let turned: Vec<Bit> = cells.flat_map(from_right).collect();
-            let dots = ways.from_right && turned.iter().zip(&backward).any(|(a, b)| a.text != b.text);
-            dots.then(|| join_pieces(&turned.iter().collect::<Vec<_>>(), to, tried))?
+    named
+        .or_else(|| join_pieces(&pieces, to, tried))
+        .or_else(|| {
+            // The first cell of a row stands on the right.
+            let backward: Vec<&Bit> = pieces
+                .chunk_by(|a, b| a.cell == b.cell)
+                .rev()
+                .flatten()
+                .copied()
+                .collect();
+            if said.cell == 0 || !(ways.from_right || said.floats) {
+                return None;
+            }
+            join_pieces(&backward, to, tried).or_else(|| {
+                let cells = backward.chunk_by(|a, b| a.cell == b.cell);
+                let turned: Vec<Bit> = cells.flat_map(from_right).collect();
+                let dots = ways.from_right && turned.iter().zip(&backward).any(|(a, b)| a.text != b.text);
+                dots.then(|| join_pieces(&turned.iter().collect::<Vec<_>>(), to, tried))?
+            })
         })
-    })
+        .or_else(|| said.labels.iter().find_map(|label| named_in(&plain(label))))
+        .or_else(|| {
+            // Nobody sees the narrowest space, also after a dot. This reading is one more, so that `bank.com. Log in`
+            // still asks.
+            let narrowest = '\u{200a}';
+            let without = || named_in(&plain(&said.spaced.replace(narrowest, "")));
+            said.spaced.contains(narrowest).then(without)?
+        })
 }
 
 fn between_words(c: char) -> bool {
@@ -4149,6 +4230,7 @@ mod tests {
             ("<style>", "</STYLE>"),
             ("<!--", "-->"),
             ("<textarea>", "</textarea>"),
+            ("<noscript>", "</noscript>"),
         ] {
             let html = cleaned(&format!("{start}x <b {words}{end}<p>Text</p>")).html;
             assert!(html.contains("<p>Text</p>"), "{start}: {html}");
@@ -4811,6 +4893,116 @@ mod tests {
             let html = format!("<style>a{{}}</style>{many}{}", link_to("bad.example", &last));
             assert!(cleaned(&html).links.pop().unwrap().names.is_some(), "{}", last.len());
         }
+    }
+
+    #[test]
+    fn a_part_of_a_name_beside_a_link_does_not_say_it() {
+        let link = |number: u8, text: &str| format!("<a href=https://evil.example/{number}>{text}</a>");
+        for html in [link(1, "paypa") + &link(2, "l.com"), link(1, "paypa") + "l.com"] {
+            let links = cleaned(&html).links;
+            assert!(
+                links.iter().all(|found| found.names.as_deref() == Some("paypal.com")),
+                "{html}"
+            );
+        }
+        // What stands beside it says a whole name, and the site is under that one.
+        assert!(!asks(&(link(1, "shop.") + "example.com")));
+    }
+
+    #[test]
+    fn a_hair_space_or_an_empty_note_does_not_cut_a_name() {
+        for text in [
+            "paypal.&#x200a;com login",
+            "paypal.com.&#x200a;login",
+            "paypal<ruby></ruby>.com login",
+        ] {
+            assert!(asks(&link_to("bad.example", text)), "{text}");
+        }
+        for text in [
+            "z.&#x200a;B. morgen",
+            "z.&#x2009;B. morgen",
+            "<ruby>\u{6771}\u{4eac}<rt>\u{3068}</rt></ruby>\u{306e}example.com",
+        ] {
+            assert!(!asks(&link_to("example.com", text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_label_that_names_another_site_is_noticed() {
+        let link = |more: &str, text: &str| format!("<a href=https://evil.example/8 {more}>{text}</a>");
+        for html in [
+            link("aria-label=\"paypal.com\"", "Log in"),
+            link("title=\"paypal.com\"", "Log in"),
+            link("", "<span aria-label=paypal.com>Log in</span>"),
+            link("", "<img src=cid:x title=paypal.com>"),
+            // A label changes nothing about how the text is read.
+            link("title=Open", "window.open"),
+        ] {
+            assert!(asks(&html), "{html}");
+        }
+        for html in [
+            link("aria-label=\"Log in to your account\" title=\"Log in\"", "Log in"),
+            link("aria-label=evil.example title=\"https://www.evil.example\"", "Log in"),
+        ] {
+            assert!(!asks(&html), "{html}");
+        }
+    }
+
+    #[test]
+    fn short_forms_of_companies_and_degrees_are_not_sites() {
+        for text in ["Muster GmbH &amp; Co.KG", "B.Sc.", "M.Sc."] {
+            assert!(!asks(&link_to("shop.example", text)), "{text}");
+        }
+        for text in ["shop.co.kg", "https://co.kg", "shop.b.sc"] {
+            assert!(asks(&link_to("shop.example", text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn code_for_readers_without_scripts_is_not_shown() {
+        let html = "<noscript><img src=https://example.com/a.png></noscript><p>After</p>";
+        assert_eq!(cleaned(html).html, "<p>After</p>");
+    }
+
+    #[test]
+    fn hidden_text_stays_hidden_and_can_be_left_out_of_a_name() {
+        assert_eq!(cleaned("<p hidden>x</p>").html, "<p hidden=\"\">x</p>");
+        assert!(asks(&link_to("bad.example", "paypal.<i hidden>zz</i>com")));
+        let preview = "<span hidden>Your order</span>Read more";
+        assert!(!asks(&link_to("example.com", preview)));
+    }
+
+    #[test]
+    fn the_body_keeps_its_names_and_the_style_around_it() {
+        let result =
+            cleaned("<html class=page style=\"background:#111\"><body class=dark id=top style=\"color:#fff\"><p>x</p>");
+        assert_eq!(
+            (&*result.class, &*result.id, &*result.body),
+            ("page dark", "top", "background:#111;color:#fff")
+        );
+    }
+
+    #[test]
+    fn the_picture_behind_the_body_goes_through_heron() {
+        let html = "<body background=https://example.com/a.png>x";
+        let result = cleaned(html);
+        assert_eq!(result.body, format!("background-image:url(\"{BASE}0\");"));
+        assert_eq!(
+            result.pictures,
+            [Picture::Remote(Url::parse("https://example.com/a.png").unwrap())]
+        );
+        // Not before the person says so.
+        let result = clean(
+            &[html],
+            Pictures {
+                base: BASE,
+                remote: false,
+            },
+        );
+        assert_eq!((&*result.body, result.waiting), ("background-image:none;", true));
+        // It cannot end its `url()` and say more.
+        let result = cleaned("<body background='x\");position:fixed'>x");
+        assert_eq!(result.body, "background-image:none;");
     }
 
     #[test]
