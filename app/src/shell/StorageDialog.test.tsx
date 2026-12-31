@@ -214,7 +214,8 @@ it('starts again only by its button, and then says where the old mail is', async
 
 it('names a copy that Heron can still read, and says what is missing from an older one', async () => {
   await start({ ...aside, copies: [COPY] });
-  expect(open()!.textContent).toContain(COPY);
+  // Beside the folder, and not beside the copy.
+  expect(open()!.textContent).toMatch(/Damaged mail 1Its attachments stay in the folder "attachments" beside it\..*before-upgrade/);
   expect(open()!.textContent).toContain('so keep it');
   await press('Continue');
   await unmount();

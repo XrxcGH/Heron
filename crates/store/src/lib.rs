@@ -357,13 +357,15 @@ fn remove_if_unused(dir: &Path, folder: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// The first free one of `Damaged mail 1`, `Damaged mail 2`, and so on. An empty one is free, because Heron can stop just after it makes one.
+/// The first free one of `Damaged mail 1`, `Damaged mail 2`, and so on. One without mail is free, because Heron can stop
+/// just after it makes one, or fail to move anything there.
 fn new_folder(dir: &Path) -> io::Result<PathBuf> {
     for number in 1.. {
         let folder = dir.join(format!("{ASIDE} {number}"));
         match fs::create_dir(&folder) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_none()) {
+                let empty = |entry: io::Result<fs::DirEntry>| entry.is_ok_and(|entry| entry.file_name() == UNTOLD);
+                if fs::read_dir(&folder).is_ok_and(|mut entries| entries.all(empty)) {
                     return Ok(folder);
                 }
             }
@@ -869,6 +871,27 @@ mod tests {
             let store = Store::open(dir.path(), &keys).unwrap();
             assert!(!store.older && store.aside.is_empty());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_log_that_is_held_gets_one_folder_however_often_heron_tries() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        drop(Store::open(dir.path(), &keys).unwrap());
+        fs::rename(dir.path().join(FILE), dir.path().join(COPY)).unwrap();
+        let log = dir.path().join("heron.db-wal");
+        fs::write(&log, "left over").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&log).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(Store::open(dir.path(), &keys), Err(OpenError::File(_))));
+        }
+        drop(held);
+        let folder = dir.path().join(format!("{ASIDE} 1"));
+        let store = Store::open(dir.path(), &keys).unwrap();
+        assert_eq!((&store.aside, store.older), (&vec![folder.clone()], true));
+        assert_eq!(aside_folders(dir.path()).unwrap(), [&*folder]);
+        assert_eq!(fs::read_to_string(folder.join("heron.db-wal")).unwrap(), "left over");
     }
 
     #[test]

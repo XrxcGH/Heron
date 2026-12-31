@@ -67,9 +67,9 @@ function words(stored: Problem) {
             <p>Heron could not read it, and started with a new, empty place for mail. Nothing was deleted. The old mail is here:</p>
           )}
           <Paths paths={stored.folders} />
+          {!stored.older && <p>Its attachments stay in the folder "attachments" beside it.</p>}
           {stored.copies.length > 0 && <p>Heron can still read this copy from before an upgrade, so keep it:</p>}
           <Paths paths={stored.copies} />
-          {!stored.older && <p>Its attachments stay in the folder "attachments" beside it.</p>}
         </>
       );
     case 'inUse':
