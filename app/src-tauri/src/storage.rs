@@ -55,6 +55,13 @@ pub fn name() -> &'static str {
     }
 }
 
+/// Where a downloaded update waits for the next start. A test has its own folder here too.
+pub fn updates_folder(data: &Path) -> PathBuf {
+    env::var_os(TEST_FOLDER)
+        .map_or_else(|| data.to_path_buf(), PathBuf::from)
+        .join("updates")
+}
+
 /// The test of the finished app sets HERON_TEST_FOLDER, so that it never touches real mail or the real key.
 pub fn for_app(data: PathBuf) -> Storage {
     let dir = env::var_os(TEST_FOLDER).map_or_else(|| data.join("mail"), PathBuf::from);

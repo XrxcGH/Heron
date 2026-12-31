@@ -197,6 +197,13 @@ it('does nothing twice while Heron is busy', async () => {
   expect(app.download).toHaveBeenCalledOnce();
 });
 
+it('says by itself that an installer did not start, and offers another try', async () => {
+  say({ is: 'unstarted', version: '1.3.0' });
+  await barSays('Heron 1.3.0 was not installed, because its installer did not start.');
+  await bar().getByRole('button', { name: 'Try again' }).click();
+  expect(app.download).toHaveBeenCalledOnce();
+});
+
 it('believes news over an older answer', async () => {
   let answer = (_: unknown) => {};
   app.choose.mockImplementationOnce(() => new Promise((done) => (answer = done as typeof answer)));

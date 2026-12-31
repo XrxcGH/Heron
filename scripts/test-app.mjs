@@ -307,7 +307,7 @@ try {
   // Playwright keeps a page awake that nobody can see, so the rest goes without it.
   assert.deepEqual(faults, [], 'the page of the app had an error');
   await browser.close();
-  const ask = await connect(faults);
+  let ask = await connect(faults);
   /** How many pictures the page draws in a second. */
   const drawn = () =>
     ask(async () => {
@@ -376,6 +376,17 @@ try {
   await wait(500);
   assert.deepEqual(reached, [], 'the message reached the network');
   assert.deepEqual(faults, [], 'the page of the app had an error');
+  step = 'end the process that draws the page';
+  await ask(() => void (window.beforeTheEnd = true));
+  // Only those that the WebView2 of this test started.
+  const ended = execFileSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe' AND ParentProcessId=${webview}" | Where-Object { $_.CommandLine -like '*--type=renderer*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force; $_.ProcessId }`], { encoding: 'utf8', timeout: 30_000 }).trim();
+  assert.ok(ended, 'no process draws the page');
+  // A page that is gone may never answer, so each try has a limit.
+  const back = async () => {
+    const again = await connect(faults);
+    return (await again(() => !window.beforeTheEnd && document.querySelector('[role=option]') !== null)) && again;
+  };
+  ask = await until('the page to come back', () => Promise.race([back().catch(() => null), wait(1000)]));
   step = 'quit from the menu';
   await press('File');
   await until('the menu', () => ask(() => document.querySelector('[role=menu]') !== null));

@@ -12,7 +12,7 @@ const HIDDEN: &str = "--hidden";
 /// After a restart that the person asked for, the window shows. The installer of an update passes on the arguments of the Heron that ran, so
 /// this one takes back HIDDEN.
 pub const SHOWN: &str = "--shown";
-/// The same for a restart of Heron by itself, which cannot add an argument.
+/// The same for a restart of Heron by itself, which cannot change its arguments. 0 asks for no window.
 const SHOWN_VARIABLE: &str = "HERON_SHOWN";
 
 /// Whether these arguments ask for no window.
@@ -27,14 +27,21 @@ pub fn asks_hidden<T: AsRef<OsStr>>(args: impl IntoIterator<Item = T>) -> bool {
     hidden
 }
 
-/// Whether this Heron starts without its window.
+/// Whether this Heron starts without its window. Only the first call knows.
 pub fn starts_hidden() -> bool {
-    env::var_os(SHOWN_VARIABLE).is_none() && asks_hidden(env::args_os())
+    let told = env::var_os(SHOWN_VARIABLE);
+    // So that it does not reach the installer of an update, and through it the next version.
+    env::remove_var(SHOWN_VARIABLE);
+    hidden(told.as_deref(), env::args_os())
 }
 
-/// Before Heron starts itself again, so that the new one shows its window.
-pub fn show_after_restart() {
-    env::set_var(SHOWN_VARIABLE, "1");
+fn hidden<T: AsRef<OsStr>>(told: Option<&OsStr>, args: impl IntoIterator<Item = T>) -> bool {
+    told.map_or_else(|| asks_hidden(args), |told| told == "0")
+}
+
+/// Before Heron starts itself again, so that the new one has its window or not.
+pub fn restart_with_window(shown: bool) {
+    env::set_var(SHOWN_VARIABLE, if shown { "1" } else { "0" });
 }
 
 fn is_on(user: &Key, name: &str) -> bool {
@@ -148,5 +155,12 @@ mod tests {
         assert!(!asks_hidden(["heron.exe"]));
         // After the person chose Restart for an update.
         assert!(!asks_hidden(["heron.exe", HIDDEN, SHOWN]));
+    }
+
+    #[test]
+    fn a_restart_by_itself_can_keep_the_window_away() {
+        assert!(hidden(None, ["heron.exe", HIDDEN]));
+        assert!(!hidden(Some(OsStr::new("1")), ["heron.exe", HIDDEN]));
+        assert!(hidden(Some(OsStr::new("0")), ["heron.exe"]));
     }
 }

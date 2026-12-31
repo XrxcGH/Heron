@@ -5,7 +5,7 @@ import type { Settings } from '../settings/settings';
 /** Where an update is. The app sends this. */
 export type Progress =
   | { is: 'unknown' | 'unable' | 'checking' | 'newest' | 'unchecked' }
-  | { is: 'offered' | 'downloading' | 'ready' | 'broken' | 'refused'; version: string };
+  | { is: 'offered' | 'downloading' | 'ready' | 'broken' | 'refused' | 'unstarted'; version: string };
 
 export type Updates = {
   /** Tells the app what the person chose. Answers with where things are now. */
@@ -28,6 +28,7 @@ const WORDS: Record<Progress['is'], (version: string) => string> = {
   unchecked: () => 'Heron could not look for updates. Check your connection and try again.',
   broken: (version) => `Heron ${version} could not be downloaded. Check your connection, or try again later.`,
   refused: (version) => `Heron ${version} did not pass its safety check, so it was not installed.`,
+  unstarted: (version) => `Heron ${version} was not installed, because its installer did not start. Try again, or download it from the release page.`,
 };
 /** How long the status bar shows an answer that needs nothing from the person. Settings keeps showing it. */
 const ANSWER_TIME = 30_000;
@@ -94,13 +95,14 @@ export function useUpdates(choice: Settings['updates']): UpdateState | null {
     broken: { label: 'Try again', run: download },
     refused: { label: 'Try again', run: download },
     ready: { label: 'Restart to update', run: app.restart },
+    unstarted: { label: 'Try again', run: download },
   };
   const version = 'version' in progress ? progress.version : '';
   return {
     words: `${failed && version ? 'Heron could not look for a newer version. ' : ''}${WORDS[progress.is](version)}`,
     action: actions[progress.is] ?? null,
     busy: progress.is === 'checking' || progress.is === 'downloading',
-    shows: progress.is === 'offered' || progress.is === 'ready' || (asked && progress.is !== 'unknown'),
+    shows: ['offered', 'ready', 'unstarted'].includes(progress.is) || (asked && progress.is !== 'unknown'),
     check,
   };
 }

@@ -3,6 +3,10 @@ mod startup;
 mod storage;
 mod tray;
 mod updates;
+// It calls WebView2, which has no safe way in.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod webview;
 
 use frame::Frames;
 use tauri::{
@@ -62,9 +66,11 @@ pub fn run() {
         .setup(|app| {
             let window = app.config().app.windows[0].clone();
             let handle = app.handle().clone();
-            app.manage(storage::for_app(app.path().app_local_data_dir()?));
+            let data = app.path().app_local_data_dir()?;
+            app.state::<updates::Updates>().keep_in(storage::updates_folder(&data));
+            app.manage(storage::for_app(data));
             let hidden = startup::starts_hidden();
-            WebviewWindowBuilder::from_config(app, &window)?
+            let main = WebviewWindowBuilder::from_config(app, &window)?
                 .visible(!hidden)
                 .additional_browser_args(if tauri::is_dev() { BROWSER_DEV } else { BROWSER })
                 // The window shows Heron's own page and nothing else.
@@ -88,6 +94,8 @@ pub fn run() {
                     NewWindowResponse::Deny
                 })
                 .build()?;
+            #[cfg(windows)]
+            webview::watch(&main)?;
             tray::add(app.handle())?;
             if hidden {
                 tray::start_hidden(app.handle());
