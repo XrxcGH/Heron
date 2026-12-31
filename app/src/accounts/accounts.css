@@ -80,6 +80,13 @@
   background: var(--panel-2);
   color: var(--muted);
 }
+/* The rule for every unavailable control is weaker than the one above. */
+@media (forced-colors: active) {
+  .btn.primary[aria-disabled='true'] {
+    border-color: GrayText;
+    color: GrayText;
+  }
+}
 .account-add {
   margin-bottom: var(--space-4);
 }
