@@ -428,6 +428,10 @@ dialog dt {
 dialog dd {
   margin: 0;
 }
+/* Paths of folders have long parts without a space. */
+dialog li {
+  overflow-wrap: anywhere;
+}
 
 @media (max-width: 760px) {
   .topbar {

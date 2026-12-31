@@ -18,6 +18,10 @@
     "allow-choose-updates",
     "allow-check-for-updates",
     "allow-download-update",
-    "allow-restart-to-update"
+    "allow-restart-to-update",
+    "allow-open-mail",
+    "allow-start-again",
+    "allow-show-aside",
+    "allow-aside-told"
   ]
 }

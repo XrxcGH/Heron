@@ -1700,6 +1700,7 @@ dependencies = [
  "base64 0.22.1",
  "heron-core",
  "heron-net",
+ "heron-store",
  "minisign",
  "open",
  "semver",
@@ -1710,6 +1711,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
  "url",
 ]

@@ -1,4 +1,5 @@
 mod frame;
+mod storage;
 mod tray;
 mod updates;
 
@@ -45,11 +46,16 @@ pub fn run() {
             updates::choose_updates,
             updates::check_for_updates,
             updates::download_update,
-            updates::restart_to_update
+            updates::restart_to_update,
+            storage::open_mail,
+            storage::start_again,
+            storage::show_aside,
+            storage::aside_told
         ])
         .setup(|app| {
             let window = app.config().app.windows[0].clone();
             let handle = app.handle().clone();
+            app.manage(storage::for_app(app.path().app_local_data_dir()?));
             WebviewWindowBuilder::from_config(app, &window)?
                 .additional_browser_args(if tauri::is_dev() { BROWSER_DEV } else { BROWSER })
                 // The window shows Heron's own page and nothing else.

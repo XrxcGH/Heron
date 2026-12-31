@@ -2,7 +2,7 @@
 //   npx tauri build --debug --no-bundle && npm run test:app
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createSocket } from 'node:dgram';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -87,7 +87,15 @@ async function connect(faults) {
 }
 
 const data = mkdtempSync(join(tmpdir(), 'heron-test-'));
-const heron = spawn(app, { env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: data, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${debugPort}` }, stdio: 'inherit' });
+/** Damaged mail, in a folder of the test and with a key name of its own, so that real mail is never touched. */
+const mail = join(data, 'mail');
+const damaged = Buffer.alloc(8192, 7);
+mkdirSync(mail);
+writeFileSync(join(mail, 'heron.db'), damaged);
+/** A key that an earlier run left behind. cmdkey reads its command line as it is. */
+const forgetKey = () => spawnSync('cmdkey', ['/delete:"Heron test: Database key"'], { windowsVerbatimArguments: true });
+forgetKey();
+const heron = spawn(app, { env: { ...process.env, HERON_TEST_FOLDER: mail, WEBVIEW2_USER_DATA_FOLDER: data, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${debugPort}` }, stdio: 'inherit' });
 let browser;
 /** The process of WebView2 that this test started. */
 let webview;
@@ -107,6 +115,18 @@ try {
   const faults = [];
   page.on('pageerror', (error) => faults.push(error.stack ?? String(error)));
   await page.getByRole('option').first().waitFor({ timeout: 60_000 });
+
+  step = 'set damaged mail aside';
+  const missing = page.getByRole('dialog', { name: 'The key to your stored mail is missing' });
+  await missing.waitFor();
+  assert.deepEqual(readFileSync(join(mail, 'heron.db')), damaged, 'the damaged mail moved before the person chose that');
+  await missing.getByRole('button', { name: 'Set aside and start again' }).click();
+  const moved = page.getByRole('dialog', { name: 'Your old mail was set aside' });
+  await moved.waitFor();
+  assert.deepEqual(readFileSync(join(mail, 'Damaged mail 1', 'heron.db')), damaged, 'the mail that was set aside changed');
+  assert.ok(existsSync(join(mail, 'heron.db')), 'there is no new database');
+  await moved.getByRole('button', { name: 'OK' }).click();
+  await moved.waitFor({ state: 'detached' });
 
   step = 'read how WebView2 was started';
   const command = execFileSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like '*${debugPort}*' -and $_.CommandLine -notlike '*--type=*' } | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`], { encoding: 'utf8', timeout: 30_000 });
@@ -349,6 +369,7 @@ try {
 } finally {
   // First the app: closing the connection waits for an answer from it.
   heron.kill();
+  forgetKey();
   // WebView2 can stay for many seconds without its app, and keeps its folder until it ends.
   if (webview) spawnSync('taskkill', ['/PID', String(webview), '/T', '/F']);
   await Promise.race([browser?.close().catch(() => {}), wait(3000)]);
