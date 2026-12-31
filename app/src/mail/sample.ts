@@ -26,7 +26,7 @@ const SENDERS: Record<Exclude<Tab, 'people'>, Person[]> = {
 
 type Text = { subject: string; body: string[]; reply?: string[]; file?: string; raw?: string };
 
-/** A newsletter as it is really sent, with a table, colors, links, and a picture. */
+/** A newsletter as it is really sent, with a table, colors, and links. */
 const NEWSLETTER = `Content-Type: text/html; charset=utf-8
 
 <body style="margin:0;background:#f1ede4"><style>.card td { padding: 14px 24px }</style>

@@ -161,7 +161,7 @@ const Row = memo(function Row(props: RowProps) {
   const latest = messages.at(-1)!;
   // In Sent and Drafts, every message is from the same person: whoever is reading.
   const outgoing = folder === 'sent' || folder === 'drafts';
-  const who = outgoing ? `To ${latest.to.map((person) => person.name).join(', ')}` : latest.from.name;
+  const who = outgoing ? `To ${latest.to.map((person) => person.name || person.address).join(', ')}` : latest.from.name || latest.from.address;
   const attached = messages.some((message) => message.attachment);
   return (
     <div
@@ -181,7 +181,7 @@ const Row = memo(function Row(props: RowProps) {
       {/* A screen reader reads the row's own text, so marks that are only drawn also have words. */}
       {(unread || justRead) && <span className="sr-only">Unread, </span>}
       <span className="row-top">
-        <span className="row-from cut">{who}</span>
+        <span className="row-from cut" dir="auto">{who}</span>
         {messages.length > 1 && (
           <span className="row-count">
             {messages.length}
@@ -195,7 +195,7 @@ const Row = memo(function Row(props: RowProps) {
             </span>
           )}
           {attached && <Mark icon="clip" words="Has attachment, " />}
-          {account && (show.edges || show.accountName) && (
+          {account && show.edges && (
             <span className="tile" style={account.style} aria-hidden="true">
               {account.letter}
             </span>
@@ -204,8 +204,8 @@ const Row = memo(function Row(props: RowProps) {
         </span>
         <span className="row-date">{shortDate(latest.date, now)}</span>
       </span>
-      <span className="row-subject cut">{subject}</span>
-      <span className="row-snippet cut">{latest.body.join(' ')}</span>
+      <span className="row-subject cut" dir="auto">{subject || 'No subject'}</span>
+      <span className="row-snippet cut" dir="auto">{latest.body.join(' ')}</span>
     </div>
   );
 });

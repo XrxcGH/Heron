@@ -66,7 +66,7 @@ export function ReadingPane({ account, conversation, unreadIds, frames, askPictu
   return (
     <div className="reading">
       <div className="reading-title">
-        <Subject subject={subject} />
+        <Subject subject={subject || 'No subject'} />
         <p className="reading-account">
           <span className="tile" style={account.style} aria-hidden="true">
             {account.letter}
@@ -79,8 +79,8 @@ export function ReadingPane({ account, conversation, unreadIds, frames, askPictu
           <article key={message.id} ref={index === messages.length - 1 ? newest : null} className="message">
             <h4>
               <button type="button" className="message-head" aria-expanded={open.has(message.id)} onClick={() => toggle(message.id)}>
-                <span className="message-from cut" title={message.from.name}>{message.from.name}</span>
-                {!open.has(message.id) && <span className="message-peek cut" title={message.body.join(' ')}>{message.body.join(' ')}</span>}
+                <span className="message-from cut" dir="auto" title={message.from.name || message.from.address}>{message.from.name || message.from.address}</span>
+                {!open.has(message.id) && <span className="message-peek cut" dir="auto" title={message.body.join(' ')}>{message.body.join(' ')}</span>}
                 <time className="message-date" dateTime={new Date(message.date).toISOString()}>
                   {fullDate(message.date)}
                 </time>
@@ -123,7 +123,7 @@ function Subject({ subject }: { subject: string }) {
   const label = whole ? 'Show less of the subject' : 'Show the whole subject';
   return (
     <div className="reading-heading">
-      <h3 ref={heading} className={`reading-subject${whole ? ' whole' : ''}`} title={cut && !whole ? subject : undefined}>
+      <h3 ref={heading} dir="auto" className={`reading-subject${whole ? ' whole' : ''}`} title={cut && !whole ? subject : undefined}>
         {subject}
       </h3>
       {(cut || whole) && (
@@ -142,12 +142,16 @@ function Body({ message, frames, askPictures, onSize }: BodyProps) {
   return (
     <div className="message-body">
       <p className="message-to">
-        {message.from.address} to {message.to.map((person) => person.name).join(', ')}
+        {message.from.address} to {message.to.map((person) => person.name || person.address).join(', ')}
       </p>
       {frames && message.raw ? (
-        <MessageFrame frames={frames} raw={message.raw} title={`Message from ${message.from.name}`} askPictures={askPictures} onSize={onSize} />
+        <MessageFrame frames={frames} raw={message.raw} title={`Message from ${message.from.name || message.from.address}`} askPictures={askPictures} onSize={onSize} />
       ) : (
-        message.body.map((paragraph) => <p key={paragraph}>{paragraph}</p>)
+        message.body.map((paragraph) => (
+          <p key={paragraph} dir="auto">
+            {paragraph}
+          </p>
+        ))
       )}
       {message.attachment && (
         <p className="attachment">
@@ -164,7 +168,9 @@ function Body({ message, frames, askPictures, onSize }: BodyProps) {
           {quoted && (
             <blockquote>
               {message.quoted.map((paragraph) => (
-                <p key={paragraph}>{paragraph}</p>
+                <p key={paragraph} dir="auto">
+                  {paragraph}
+                </p>
               ))}
             </blockquote>
           )}

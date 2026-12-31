@@ -222,6 +222,8 @@ blockquote {
   border: 1px solid var(--border-strong);
   border-radius: 0 var(--radius-sm) 0 0;
   background: var(--panel);
+  /* It lies over the message, so a click on a link under it must reach the link. */
+  pointer-events: none;
   color: var(--text);
   font-size: var(--t-hint);
   overflow-wrap: anywhere;

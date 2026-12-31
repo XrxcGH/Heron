@@ -1,19 +1,20 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { keepInside } from './keepInside';
 
-export type MenuItem =
-  | 'line'
-  | {
-      label: string;
-      onSelect?(): void;
-      /** Set for an item that is on or off. */
-      checked?: boolean;
-      /** One of a group where a single item is on. */
-      radio?: boolean;
-      /** Why the item cannot be used yet. */
-      unavailable?: string;
-      hint?: string;
-    };
+type Entry = {
+  label: string;
+  onSelect?(): void;
+  /** Set for an item that is on or off. */
+  checked?: boolean;
+  /** One of a group where a single item is on. */
+  radio?: boolean;
+  /** Why the item cannot be used yet. */
+  unavailable?: string;
+  hint?: string;
+};
+
+/** A `group` is the name that a screen reader says for its items. `named` shows it above them too. */
+export type MenuItem = 'line' | Entry | { group: string; named?: boolean; items: Entry[] };
 
 type Props = {
   label: string;
@@ -79,8 +80,39 @@ export function Menu({ label, children, className = 'btn ghost', items, align = 
     if (event.key !== 'Tab') event.preventDefault();
   }
 
+  const entry = (item: Entry) => (
+    <button
+      key={item.label}
+      type="button"
+      tabIndex={-1}
+      role={item.checked === undefined ? 'menuitem' : item.radio ? 'menuitemradio' : 'menuitemcheckbox'}
+      aria-checked={item.checked}
+      aria-disabled={item.unavailable ? true : undefined}
+      onClick={() => {
+        if (item.unavailable) return;
+        setOpen(false);
+        button.current?.focus();
+        item.onSelect?.();
+      }}
+    >
+      <span className="menu-check" aria-hidden="true">
+        {item.checked ? '\u2713' : ''}
+      </span>
+      <span>{item.label}</span>
+      {(item.unavailable ?? item.hint) && <span className="menu-hint">{item.unavailable ?? item.hint}</span>}
+    </button>
+  );
+
   return (
-    <div className="menu" ref={root} onKeyDown={onKeyDown}>
+    <div
+      className="menu"
+      ref={root}
+      onKeyDown={onKeyDown}
+      // Ctrl+F, for one, takes focus elsewhere, and it must stay there.
+      onBlur={(event) => {
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) setOpen(false);
+      }}
+    >
       <button
         ref={button}
         type="button"
@@ -99,27 +131,18 @@ export function Menu({ label, children, className = 'btn ghost', items, align = 
           {items.map((item, index) =>
             item === 'line' ? (
               <div key={index} role="separator" className="menu-line" />
+            ) : 'group' in item ? (
+              <div key={index} role="group" aria-label={item.group}>
+                {item.named && (
+                  <div className="menu-name label" aria-hidden="true">
+                    <span className="menu-check" />
+                    {item.group}
+                  </div>
+                )}
+                {item.items.map(entry)}
+              </div>
             ) : (
-              <button
-                key={index}
-                type="button"
-                tabIndex={-1}
-                role={item.checked === undefined ? 'menuitem' : item.radio ? 'menuitemradio' : 'menuitemcheckbox'}
-                aria-checked={item.checked}
-                aria-disabled={item.unavailable ? true : undefined}
-                onClick={() => {
-                  if (item.unavailable) return;
-                  setOpen(false);
-                  button.current?.focus();
-                  item.onSelect?.();
-                }}
-              >
-                <span className="menu-check" aria-hidden="true">
-                  {item.checked ? '\u2713' : ''}
-                </span>
-                <span>{item.label}</span>
-                {(item.unavailable ?? item.hint) && <span className="menu-hint">{item.unavailable ?? item.hint}</span>}
-              </button>
+              entry(item)
             ),
           )}
         </div>

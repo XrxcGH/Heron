@@ -44,7 +44,8 @@
 /* The sender gives way first, down to a width that still tells who it is. After that, the account's name does. */
 .row-top > .row-from {
   flex: 0 1000 auto;
-  min-width: calc(64px * var(--text-scale));
+  /* A name that is shorter than that takes only its own width. */
+  min-width: calc-size(max-content, min(size, calc(64px * var(--text-scale))));
 }
 .row-count {
   flex: none;
@@ -103,7 +104,7 @@
   display: inline-block;
   width: calc(8px * var(--text-scale));
   height: calc(8px * var(--text-scale));
-  margin-right: var(--space-2);
+  margin-inline-end: var(--space-2);
   border-radius: var(--radius-pill);
   background: var(--accent);
   content: '';

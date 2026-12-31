@@ -50,6 +50,7 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
   const page = useRef<HTMLElement>(null);
   const keep = useRef<HTMLButtonElement>(null);
   const resetAll = useRef<HTMLButtonElement>(null);
+  const ids = useId();
 
   /** Focuses what sets a setting, or its row when there is nothing to press. */
   function focusRow(id: RowId) {
@@ -145,7 +146,7 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
                     <span className="tile" aria-hidden="true">
                       {marks[account.id]!.letter}
                     </span>
-                    <span className="account-look-name cut">{account.name}</span>
+                    <span className="account-look-name cut" title={account.name}>{account.name}</span>
                     <input
                       type="color"
                       aria-label={`Color for ${account.name}`}
@@ -175,7 +176,6 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
         },
         {
           id: 'hiddenTabs',
-          words: Object.values(tabNames).join(' '),
           control: (
             <Checks
               label="Inbox tabs"
@@ -215,15 +215,17 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
         ...(startup ? [{ id: 'startup' as const, control: <Startup /> }] : []),
         {
           id: 'updates',
+          // Beside the words, an offer and its button would squeeze them.
+          stacked: true,
           control: (
             <div className="updates">
-              <Choice label="Updates" options={UPDATES} value={settings.updates} name={(option) => UPDATE_NAMES[option]} onChange={(choice) => onChange({ updates: choice })} />
+              <Choice label="Heron updates" options={UPDATES} value={settings.updates} name={(option) => UPDATE_NAMES[option]} onChange={(choice) => onChange({ updates: choice })} />
               {updates && (
                 <div className="updates-now">
                   {/* The status bar says it when it shows it. */}
                   <p role={updates.shows ? undefined : 'status'}>{updates.words}</p>
                   <button type="button" className="btn" aria-disabled={updates.busy || undefined} onClick={() => !updates.busy && (updates.action?.run ?? updates.check)()}>
-                    {updates.action?.label ?? 'Check now'}
+                    {updates.action?.label ?? (updates.busy ? 'Working' : 'Check for updates')}
                   </button>
                 </div>
               )}
@@ -281,15 +283,23 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
               const id = row.id === 'startup' ? null : row.id;
               const changed = id !== null && !same(settings[id], DEFAULT_SETTINGS[id]);
               return (
-                <div key={row.id} data-row={row.id} tabIndex={-1} className={`setting${row.stacked ? ' stacked' : ''}`}>
+                <div
+                  key={row.id}
+                  data-row={row.id}
+                  tabIndex={-1}
+                  className={`setting${row.stacked ? ' stacked' : ''}`}
+                  // With nothing to press, the row itself takes focus, so it needs a role and a name.
+                  {...(row.control === null && { role: 'group', 'aria-labelledby': `${ids}-${row.id}` })}
+                >
                   <div className="setting-text">
                     <div className="setting-title">
-                      <h3>{title}</h3>
+                      <h3 id={`${ids}-${row.id}`}>{title}</h3>
                       {id && (
                         <button
                           type="button"
                           className="btn ghost setting-reset"
-                          aria-label={`Reset ${title.toLowerCase()}`}
+                          // The name of the app keeps its capital.
+                          aria-label={`Reset ${title.startsWith('Heron') ? title : title.toLowerCase()}`}
                           // Kept in place, so nothing moves when a setting changes.
                           style={{ visibility: changed ? 'visible' : 'hidden' }}
                           onClick={() => {
@@ -314,18 +324,23 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
         <div className="reset-all">
           {asking ? (
             <>
-              <p role="status">Reset every setting, including the layout and account marks?</p>
+              <p id={`${ids}-reset`}>
+                Reset every setting, including the layout and account marks?
+                {/* Windows holds that one, so a reset leaves it. */}
+                {startup && ' Start with Windows stays as it is.'}
+              </p>
               <button
                 type="button"
                 className="btn"
                 onClick={() => {
-                  onChange({ ...DEFAULT_SETTINGS, trayExplained: settings.trayExplained, startupOffered: settings.startupOffered });
+                  const { trayExplained, startupOffered, closedAccounts } = settings;
+                  onChange({ ...DEFAULT_SETTINGS, trayExplained, startupOffered, closedAccounts });
                   ask(false);
                 }}
               >
                 Reset all settings
               </button>
-              <button ref={keep} type="button" className="btn" onClick={() => ask(false)}>
+              <button ref={keep} type="button" className="btn" aria-describedby={`${ids}-reset`} onClick={() => ask(false)}>
                 Keep them
               </button>
             </>

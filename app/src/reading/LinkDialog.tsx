@@ -58,11 +58,11 @@ export function LinkDialog({ question: { address, names, unknown }, onOpen, onCl
             </dd>
           </dl>
         )}
-        {names && !mail && <p>Senders do this to count clicks, but thieves do it to steal passwords. If you did not expect this message, do not open it.</p>}
+        {names && !mail && <p>Senders do this to count clicks, but thieves do it to steal passwords. If you did not expect this message, do not open the link.</p>}
         {names && !mail && <p className="link-whole" data-user-text>{address}</p>}
         {mail && !names && site && <p className="link-whole" data-user-text>{site}</p>}
         {mail && <p>{site ? 'Heron cannot write mail yet. You can use the address in another app.' : 'This link starts a new message without an address.'}</p>}
-        {unknown && <p>This address is not in the message as Heron checked it.</p>}
+        {unknown && <p>This address is not in the message as Heron checked it. Open the message again and select the link there once more.</p>}
         {unknown && <p className="link-whole" data-user-text>{address}</p>}
         <p role="status">{copied === 'yes' ? 'Copied.' : copied === 'no' ? 'Windows did not allow copying. Select the address and press Ctrl+C.' : ''}</p>
       </div>

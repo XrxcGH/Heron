@@ -1,0 +1,34 @@
+import { afterEach, expect, it } from 'vitest';
+import type { Conversation } from '../mail/types';
+import { render, unmount } from '../test/render';
+import { ReadingPane } from './ReadingPane';
+
+afterEach(unmount);
+
+const account = { name: 'Home', letter: 'H', className: 'pattern-1', style: {} };
+const from = { name: '', address: 'ana@example.com' };
+const conversation = (subject: string, body: string): Conversation => ({
+  id: '1',
+  accountId: 'home',
+  folder: 'inbox',
+  tab: 'people',
+  subject,
+  starred: false,
+  messages: [{ id: '1', from, to: [from], date: 0, body: [body], quoted: [body], read: true }],
+});
+const draw = (mail: Conversation) => render(<ReadingPane account={account} conversation={mail} unreadIds={[]} frames={null} askPictures={false} />);
+const direction = (at: string) => getComputedStyle(document.querySelector(at)!).direction;
+
+it('reads right to left text from the right', async () => {
+  const words = '\u05E9\u05DC\u05D5\u05DD';
+  await draw(conversation(words, words));
+  expect(direction('.reading-subject')).toBe('rtl');
+  expect(direction('.message-body p:nth-child(2)')).toBe('rtl');
+});
+
+it('shows words for a missing subject, and the address for a missing name', async () => {
+  await draw(conversation('', 'Hello'));
+  expect(document.querySelector('.reading-subject')!.textContent).toBe('No subject');
+  expect(document.querySelector('.message-from')!.textContent).toBe('ana@example.com');
+  expect(document.querySelector('.message-to')!.textContent).toContain('to ana@example.com');
+});
