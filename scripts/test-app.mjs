@@ -125,7 +125,7 @@ try {
   await moved.waitFor();
   assert.deepEqual(readFileSync(join(mail, 'Damaged mail 1', 'heron.db')), damaged, 'the mail that was set aside changed');
   assert.ok(existsSync(join(mail, 'heron.db')), 'there is no new database');
-  await moved.getByRole('button', { name: 'OK' }).click();
+  await moved.getByRole('button', { name: 'Continue' }).click();
   await moved.waitFor({ state: 'detached' });
 
   step = 'read how WebView2 was started';

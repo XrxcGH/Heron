@@ -55,7 +55,7 @@ const STOP = ['Try again', 'Quit Heron'];
 it.each<[Stored, string, string[]]>([
   [{ is: 'unreadable' }, 'Heron cannot read its stored mail', AGAIN],
   [{ is: 'keyMissing' }, 'The key to your stored mail is missing', AGAIN],
-  [aside, 'Your old mail was set aside', ['OK', 'Open folder']],
+  [aside, 'Your old mail was set aside', ['Continue', 'Open folder']],
   [{ is: 'inUse' }, 'Heron is already open somewhere else', STOP],
   [{ is: 'newer' }, 'This mail needs a newer Heron', STOP],
   [{ is: 'failed', reason: 'Access is denied.' }, 'Heron could not open its stored mail', STOP],
@@ -86,16 +86,16 @@ it('starts again only by its button, and then says where the old mail is', async
   await press('Set aside and start again');
   expect(native.storage.startAgain).toHaveBeenCalledOnce();
   expect(open()!.textContent).toContain(FOLDER);
-  expect(focused()).toBe('OK');
+  expect(focused()).toBe('Continue');
   await press('Open folder');
   expect(native.storage.showAside).toHaveBeenCalledOnce();
   expect(native.storage.asideTold).not.toHaveBeenCalled();
-  await press('OK');
+  await press('Continue');
   expect(native.storage.asideTold).toHaveBeenCalledOnce();
   expect(open()).toBe(null);
 });
 
-it('takes Escape as OK once the old mail is set aside', async () => {
+it('takes Escape as Continue once the old mail is set aside', async () => {
   await start(aside);
   await escape();
   expect(native.storage.asideTold).toHaveBeenCalledOnce();

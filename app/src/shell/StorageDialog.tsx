@@ -83,7 +83,7 @@ export function StorageDialog({ stored, onChange }: Props) {
     setWorking(false);
     onChange(next);
   }
-  const ok = () =>
+  const goOn = () =>
     run(async () => {
       await storage!.asideTold();
       return { is: 'ready' };
@@ -99,7 +99,7 @@ export function StorageDialog({ stored, onChange }: Props) {
   const buttons: [string, () => unknown][] =
     stored.is === 'aside'
       ? [
-          ['OK', ok],
+          ['Continue', goOn],
           ['Open folder', openFolder],
         ]
       : [
@@ -115,7 +115,7 @@ export function StorageDialog({ stored, onChange }: Props) {
       closedby={stored.is === 'aside' ? undefined : 'none'}
       onCancel={(event) => {
         event.preventDefault();
-        if (stored.is === 'aside') void ok();
+        if (stored.is === 'aside') void goOn();
       }}
     >
       <h2 id="storage-title">{TITLES[stored.is]}</h2>

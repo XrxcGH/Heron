@@ -49,8 +49,8 @@ function standIn(document_) {
 const STORED = [
   { is: 'unreadable' },
   { is: 'keyMissing' },
-  { is: 'aside', folders: [`C:\\Users\\Public\\AppData\\Local\\${'com.example.heron.'.repeat(6)}\\mail\\Damaged mail 1`] },
-  { is: 'failed', reason: 'Access is denied. (os error 5)' },
+  { is: 'aside', folders: [`C:\\Users\\Public\\${'com.example.heron.'.repeat(6)}\\mail\\Damaged mail 1`] },
+  { is: 'failed', reason: 'Access is denied.' },
 ];
 
 /** A message in a frame says how tall it is, and which link is under the pointer. */
