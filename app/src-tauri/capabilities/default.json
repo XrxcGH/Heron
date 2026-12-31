@@ -24,6 +24,17 @@
     "allow-show-aside",
     "allow-aside-told",
     "allow-starts-with-windows",
-    "allow-set-start-with-windows"
+    "allow-set-start-with-windows",
+    "allow-list-accounts",
+    "allow-account-details",
+    "allow-find-servers",
+    "allow-check-sign-in",
+    "allow-has-google-client",
+    "allow-read-google-client",
+    "allow-google-sign-in",
+    "allow-stop-google-sign-in",
+    "allow-add-account",
+    "allow-edit-account",
+    "allow-remove-account"
   ]
 }

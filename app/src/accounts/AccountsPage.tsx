@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import '../settings/settings.css';
+import { Icon } from '../shell/Icon';
 import './accounts.css';
 import { AddAccount } from './AddAccount';
 import { EditAccount } from './EditAccount';
@@ -12,7 +13,7 @@ type Open = { is: 'add' } | { is: 'edit' | 'signIn' | 'remove'; account: Account
 
 const when = (time: number) => new Date(time).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
 
-export function AccountsPage({ accounts }: { accounts: Accounts }) {
+export function AccountsPage({ accounts, onClose }: { accounts: Accounts; onClose(): void }) {
   const [list, setList] = useState<Account[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState<Open | null>(null);
@@ -42,6 +43,10 @@ export function AccountsPage({ accounts }: { accounts: Accounts }) {
   return (
     <main className="settings" aria-label="Accounts">
       <div className="settings-inner">
+        <button type="button" className="btn ghost settings-back" onClick={onClose}>
+          <Icon name="back" />
+          Back to settings
+        </button>
         <h1 ref={heading} tabIndex={-1}>
           Accounts
         </h1>
@@ -96,7 +101,7 @@ export function AccountsPage({ accounts }: { accounts: Accounts }) {
           </section>
         )}
       </div>
-      {open?.is === 'add' && <AddAccount accounts={accounts} onAdded={changed} onClose={close} />}
+      {open?.is === 'add' && <AddAccount accounts={accounts} taken={list?.map((account) => account.address) ?? []} onAdded={changed} onClose={close} />}
       {(open?.is === 'edit' || open?.is === 'signIn') && (
         <EditAccount accounts={accounts} account={open.account} signInAgain={open.is === 'signIn'} onSaved={changed} onClose={close} />
       )}

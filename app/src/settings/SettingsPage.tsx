@@ -31,6 +31,8 @@ type Props = {
   updates: UpdateState | null;
   onChange(change: Partial<Settings>): void;
   onClose(): void;
+  /** Opens the page of the accounts. `null` where there is no app to hold them. */
+  onAccounts: (() => void) | null;
   /** The setting to go to, when the page was opened to find one. */
   goTo: { row: RowId } | null;
 };
@@ -43,7 +45,7 @@ type Row = { id: RowId; /** More words that find it. */ words?: string; control:
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-export function SettingsPage({ settings, accounts, marks, tabNames, updates, onChange, onClose, goTo }: Props) {
+export function SettingsPage({ settings, accounts, marks, tabNames, updates, onChange, onClose, onAccounts, goTo }: Props) {
   const [query, setQuery] = useState('');
   const [asking, setAsking] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -133,6 +135,18 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
     {
       name: 'Mail',
       rows: [
+        ...(onAccounts
+          ? [
+              {
+                id: 'manage' as const,
+                control: (
+                  <button type="button" className="btn" onClick={onAccounts}>
+                    Manage accounts
+                  </button>
+                ),
+              },
+            ]
+          : []),
         {
           id: 'accounts',
           words: accounts.map((account) => account.name).join(' '),
@@ -279,8 +293,8 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
             <h2>{group.name}</h2>
             {group.rows.map((row) => {
               const { title, about } = ROWS[row.id];
-              // Windows holds this one, so it has no default to go back to.
-              const id = row.id === 'startup' ? null : row.id;
+              // Windows and the mail database hold these, so they have no default to go back to.
+              const id = row.id === 'startup' || row.id === 'manage' ? null : row.id;
               const changed = id !== null && !same(settings[id], DEFAULT_SETTINGS[id]);
               return (
                 <div

@@ -1,3 +1,4 @@
+mod accounts;
 mod frame;
 mod startup;
 mod storage;
@@ -32,6 +33,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::Updates::default())
         .manage(tray::Tray::default())
+        .manage(accounts::SigningIn::default())
         .manage(Frames::new().expect("Heron could not prepare its picture downloads"))
         .register_uri_scheme_protocol("mail", |app, request| {
             app.app_handle().state::<Frames>().document(request.uri().path())
@@ -61,7 +63,18 @@ pub fn run() {
             storage::show_aside,
             storage::aside_told,
             startup::starts_with_windows,
-            startup::set_start_with_windows
+            startup::set_start_with_windows,
+            accounts::list_accounts,
+            accounts::account_details,
+            accounts::find_servers,
+            accounts::check_sign_in,
+            accounts::has_google_client,
+            accounts::read_google_client,
+            accounts::google_sign_in,
+            accounts::stop_google_sign_in,
+            accounts::add_account,
+            accounts::edit_account,
+            accounts::remove_account
         ])
         .setup(|app| {
             let window = app.config().app.windows[0].clone();

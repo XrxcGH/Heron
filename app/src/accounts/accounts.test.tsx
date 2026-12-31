@@ -1,6 +1,6 @@
 import axe from 'axe-core';
 import { act } from 'react';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { render, settle, unmount } from '../test/render';
 import { AccountsPage } from './AccountsPage';
@@ -43,8 +43,9 @@ function held<T>() {
   return { promise, answer: (value: T) => act(async () => answer(value)) };
 }
 
+const closed = vi.fn();
 async function start(app = made()) {
-  await render(<AccountsPage accounts={app} />);
+  await render(<AccountsPage accounts={app} onClose={closed} />);
   return app;
 }
 /** To the step after the address. */
@@ -428,4 +429,11 @@ it.each(['light', 'dark'])('passes axe and fits a small window with large text i
   await userEvent.fill(dialog()!.querySelectorAll<HTMLInputElement>('fieldset input')[3]!, 'smtp.example.org');
   await press('Sign in and add');
   await good();
+});
+
+it('refuses an address that it already has', async () => {
+  const app = await lookUp(made([account()]), 'Ana@Example.com');
+  expect(app.findServers).not.toHaveBeenCalled();
+  expect(text()).toContain('Heron already has this account.');
+  expect(label()).toBe('Email address');
 });

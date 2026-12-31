@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
+import { AccountsPage } from './accounts/AccountsPage';
 import type { Command } from './commands/commands';
 import {
   arrangePanes,
@@ -26,7 +27,7 @@ import type { LinkQuestion } from './reading/frames';
 import { LinkDialog } from './reading/LinkDialog';
 import { ReadingPane } from './reading/ReadingPane';
 import { useUpdates } from './updates/updates';
-import { frames, quit, setUnread, setWindowMode, startup, storage, tray, type Stored } from './native';
+import { accounts, frames, quit, setUnread, setWindowMode, startup, storage, tray, type Stored } from './native';
 import { ROWS, type RowId } from './settings/rows';
 import { DENSITIES, keepSame, loadSettings, MODES, saveSettings, watchSettings, type Settings } from './settings/settings';
 import { SettingsPage } from './settings/SettingsPage';
@@ -113,7 +114,7 @@ export function App() {
   /** In Gmail-style view, whether the message is showing in place of the list. */
   const [messageOpen, setMessageOpen] = useState(false);
   const [readIds, setReadIds] = useState<ReadonlySet<string>>(new Set());
-  const [page, setPage] = useState<'mail' | 'settings'>('mail');
+  const [page, setPage] = useState<'mail' | 'settings' | 'accounts'>('mail');
   const [help, setHelp] = useState<HelpTopic | null>(null);
   const [question, setQuestion] = useState<LinkQuestion | null>(null);
   useEffect(() => frames?.onQuestion(setQuestion), []);
@@ -224,6 +225,12 @@ export function App() {
       return 'settings';
     });
   }, []);
+  const openAccounts = useCallback(() => {
+    setPage((old) => {
+      if (old === 'mail') opener.current = document.activeElement as HTMLElement | null;
+      return 'accounts';
+    });
+  }, []);
   function closeSettings() {
     // The mail has to show again before anything in it can take focus.
     flushSync(() => setPage('mail'));
@@ -246,7 +253,10 @@ export function App() {
 
   function escape(from: EventTarget) {
     if (page === 'settings') closeSettings();
-    else if (navOpen) {
+    else if (page === 'accounts') {
+      // A dialog of that page closes by itself, right after this.
+      if (!document.querySelector('dialog[open]')) openSettings('manage');
+    } else if (navOpen) {
       setNavOpen(false);
       focusContent();
     } else if (reading) backToList();
@@ -355,7 +365,7 @@ export function App() {
       { id: 'about', title: 'About Heron', group: 'Command', keywords: 'help version license', run: () => setHelp('about') },
       ...(check ? [{ id: 'check', title: 'Check for updates', group: 'Command', keywords: 'upgrade new version', run: check } satisfies Command] : []),
       ...(quit ? [{ id: 'quit', title: 'Quit', group: 'Command', keywords: 'exit close stop', run: quit } satisfies Command] : []),
-      ...(Object.keys(ROWS) as RowId[]).filter((id) => startup || id !== 'startup').map((id): Command => ({ id: `row-${id}`, title: ROWS[id].title, group: 'Setting', keywords: ROWS[id].words, run: () => openSettings(id) })),
+      ...(Object.keys(ROWS) as RowId[]).filter((id) => (startup || id !== 'startup') && (accounts || id !== 'manage')).map((id): Command => ({ id: `row-${id}`, title: ROWS[id].title, group: 'Setting', keywords: ROWS[id].words, run: () => (id === 'manage' ? openAccounts() : openSettings(id)) })),
       ...MODES.map((mode): Command => ({ id: mode, title: `Mode: ${capital(mode)}`, group: 'Setting', keywords: 'theme appearance', run: () => change({ mode }) })),
       ...DENSITIES.map((density): Command => ({ id: density, title: `Density: ${capital(density)}`, group: 'Setting', keywords: 'spacing rows', run: () => change({ density }) })),
       ...['all', ...box.accounts.map((a) => a.id)].flatMap((account) =>
@@ -373,7 +383,7 @@ export function App() {
         }),
       ),
     ];
-  }, [box, change, cramped, fit.tight, goTo, openSettings, roomRight, roomBottom, setLayout, single]);
+  }, [box, change, cramped, fit.tight, goTo, openAccounts, openSettings, roomRight, roomBottom, setLayout, single]);
 
   function paneMenu(id: PaneId): MenuItem[] {
     const [before, after] = drawn.stacked && id !== 'nav' ? ['Move up', 'Move down'] : ['Move left', 'Move right'];
@@ -619,10 +629,11 @@ export function App() {
       </header>
       <div className="column" ref={pageRef}>
         {page === 'settings' && (
-          <SettingsPage settings={settings} accounts={box.accounts} marks={marks} tabNames={TAB_NAMES} updates={updates} onChange={change} onClose={closeSettings} goTo={row} />
+          <SettingsPage settings={settings} accounts={box.accounts} marks={marks} tabNames={TAB_NAMES} updates={updates} onChange={change} onClose={closeSettings} onAccounts={accounts && openAccounts} goTo={row} />
         )}
-        {/* Stays behind Settings, so the list keeps its place and the messages stay open. */}
-        <main className={`panes${page === 'settings' ? ' behind' : ''}`} aria-label="Mail" style={{ gridTemplate: gridTemplate(drawn, fit.sizes) }}>
+        {page === 'accounts' && accounts && <AccountsPage accounts={accounts} onClose={() => openSettings('manage')} />}
+        {/* Stays behind the other pages, so the list keeps its place and the messages stay open. */}
+        <main className={`panes${page !== 'mail' ? ' behind' : ''}`} aria-label="Mail" style={{ gridTemplate: gridTemplate(drawn, fit.sizes) }}>
           <h1 className="sr-only">Mail</h1>
           {parts}
         </main>

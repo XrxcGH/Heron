@@ -147,6 +147,31 @@ try {
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await page.getByRole('radiogroup', { name: 'Start with Windows' }).getByRole('radio', { name: 'Off' }).click();
   await until('Windows to forget Heron', () => startsWithWindows().status !== 0);
+
+  step = 'add and remove an account';
+  /** Whether Windows keeps a password for an account of this test. */
+  const keepsSignIn = () => spawnSync('cmdkey', ['/list'], { encoding: 'utf8' }).stdout.includes('Heron test: Sign-in ');
+  await page.getByRole('button', { name: 'Manage accounts' }).click();
+  await page.getByText('No accounts yet.').waitFor();
+  assert.ok(!keepsSignIn(), 'Windows has a password from an earlier test');
+  // Without the page, which would ask a server first.
+  await page.evaluate(() => {
+    const server = (host, port) => ({ host, port, security: 'tls', login: 'address' });
+    const signIn = { servers: { imap: server('imap.example.com', 993), smtp: server('smtp.example.com', 465) }, reading: 'ana@example.com', sending: 'ana@example.com', password: 'made-up' };
+    return window.__TAURI_INTERNALS__.invoke('add_account', { account: { name: 'Studio', address: 'ana@example.com', with: 'password', signIn } });
+  });
+  assert.ok(keepsSignIn(), 'Windows does not have the password');
+  await page.getByRole('button', { name: 'Back to settings' }).click();
+  await page.getByRole('button', { name: 'Manage accounts' }).click();
+  await page.getByRole('button', { name: 'Edit Studio' }).click();
+  await page.getByRole('dialog').getByLabel('Server').first().waitFor();
+  assert.equal(await page.getByRole('dialog').getByLabel('Server').first().inputValue(), 'imap.example.com');
+  await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
+  await page.getByRole('button', { name: 'Remove Studio' }).click();
+  await page.getByRole('button', { name: 'Remove account' }).click();
+  await page.getByText('No accounts yet.').waitFor();
+  assert.ok(!keepsSignIn(), 'Windows still has the password');
+  await page.getByRole('button', { name: 'Back to settings' }).click();
   await page.getByRole('button', { name: 'Back to mail' }).click();
 
   step = 'read how WebView2 was started';

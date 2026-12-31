@@ -283,7 +283,7 @@ fn on_the_web(address: &Url) -> bool {
 }
 
 /// On a thread of its own, because Windows can take seconds to start a browser.
-fn open_in_browser(address: &Url) {
+pub fn open_in_browser(address: &Url) {
     let address = address.clone();
     thread::spawn(move || {
         let _ = open::that_detached(address.as_str());

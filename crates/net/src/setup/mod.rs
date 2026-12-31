@@ -14,6 +14,7 @@ use hickory_resolver::{
     proto::rr::{RData, RecordType},
     TokioResolver,
 };
+use serde::{Deserialize, Serialize};
 use std::{future::Future, net::IpAddr, pin::pin, time::Duration};
 use tokio::{
     join, select,
@@ -27,7 +28,8 @@ const LONGEST: Duration = Duration::from_secs(8);
 /// For everything together. The last `LONGEST` of it is for the usual names, so they always get their turn.
 const LONGEST_SEARCH: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Security {
     Tls,
     /// The connection starts without encryption, and nothing is said before that has changed.
@@ -35,7 +37,8 @@ pub enum Security {
 }
 
 /// The name that the server expects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Login {
     /// The whole address.
     Address,
@@ -45,7 +48,8 @@ pub enum Login {
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Server {
     pub host: String,
     pub port: u16,
@@ -53,7 +57,8 @@ pub struct Server {
     pub login: Login,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum SignIn {
     Password,
     /// A password for one app, which the person makes on the site of the provider.
@@ -66,7 +71,8 @@ pub enum SignIn {
     Browser,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Servers {
     pub imap: Server,
     pub smtp: Server,
@@ -125,7 +131,8 @@ impl Half {
 }
 
 /// Where the settings come from, in the order in which Heron looks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Source {
     Known,
     Published,
@@ -134,7 +141,8 @@ pub enum Source {
     Guessed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Found {
     /// Missing if only the other one was found. Then the person has to type it.
     pub imap: Option<Server>,

@@ -13,6 +13,7 @@ const app = vi.hoisted(() => ({
   quit: vi.fn(),
 }));
 vi.mock('../native', () => ({
+  accounts: null,
   startup: null,
   frames: null,
   quit: app.quit,

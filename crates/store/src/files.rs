@@ -143,7 +143,7 @@ impl Store {
     }
 
     /// The folder with the attachments of this database. If a damaged database is set aside and a new one made, each keeps its own.
-    fn folder(&self) -> Result<PathBuf, MailError> {
+    pub(crate) fn folder(&self) -> Result<PathBuf, MailError> {
         let name = "SELECT value FROM setting WHERE key = 'attachment folder'";
         let name: String = self.db.query_row(name, [], |row| row.get(0))?;
         intact(&self.db)?;

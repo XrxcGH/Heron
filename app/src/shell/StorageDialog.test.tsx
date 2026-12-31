@@ -24,7 +24,7 @@ const native = vi.hoisted(() => ({
     asideTold: vi.fn(async () => {}),
   },
 }));
-vi.mock('../native', () => ({ frames: null, tray: null, startup: null, setUnread: () => {}, setWindowMode: () => {}, ...native }));
+vi.mock('../native', () => ({ accounts: null, frames: null, tray: null, startup: null, setUnread: () => {}, setWindowMode: () => {}, ...native }));
 
 beforeEach(async () => {
   localStorage.clear();

@@ -4,6 +4,7 @@ use super::{Security, Server, Servers};
 use crate::web;
 use base64::{prelude::BASE64_STANDARD, Engine};
 use rustls::{pki_types::ServerName, AlertDescription};
+use serde::Serialize;
 use std::{future::Future, io, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -21,14 +22,16 @@ const LONGEST_BYE: Duration = Duration::from_secs(2);
 const LONGEST_LINE: u64 = 8 << 10;
 const MOST_LINES: usize = 200;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Side {
     Reading,
     Sending,
 }
 
 /// Why a server did not accept the sign-in. These never hold what the server or the person wrote, because errors end up in logs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum CheckError {
     #[error("the server cannot be reached")]
     Unreachable,

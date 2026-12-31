@@ -19,6 +19,17 @@ fn main() {
         "aside_told",
         "starts_with_windows",
         "set_start_with_windows",
+        "list_accounts",
+        "account_details",
+        "find_servers",
+        "check_sign_in",
+        "has_google_client",
+        "read_google_client",
+        "google_sign_in",
+        "stop_google_sign_in",
+        "add_account",
+        "edit_account",
+        "remove_account",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(commands)).expect("Heron could not be built");
 }

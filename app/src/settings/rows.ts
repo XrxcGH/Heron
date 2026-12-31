@@ -1,7 +1,7 @@
 import type { Settings } from './settings';
 
 /** One row of the Settings page. The search box in the window finds the same titles and words. */
-export type RowId = Exclude<keyof Settings, 'trayExplained' | 'startupOffered' | 'closedAccounts'> | 'startup';
+export type RowId = Exclude<keyof Settings, 'trayExplained' | 'startupOffered' | 'closedAccounts'> | 'startup' | 'manage';
 
 export const ROWS: Record<RowId, { title: string; about: string; words: string }> = {
   mode: {
@@ -33,6 +33,11 @@ export const ROWS: Record<RowId, { title: string; about: string; words: string }
     title: 'Corners',
     about: 'The shape of buttons, menus, and cards.',
     words: 'round square shape radius',
+  },
+  manage: {
+    title: 'Accounts',
+    about: 'Add an account, change how it signs in, or remove it.',
+    words: 'email address password server google sign in add remove',
   },
   accounts: {
     title: 'Account marks',

@@ -1716,6 +1716,7 @@ dependencies = [
  "url",
  "webview2-com",
  "windows-registry",
+ "zeroize",
 ]
 
 [[package]]

@@ -17,7 +17,7 @@ const native = vi.hoisted(() => ({
     asideTold: vi.fn(async () => {}),
   },
 }));
-vi.mock('../native', () => ({ frames: null, updates: null, tray: null, setUnread: () => {}, setWindowMode: () => {}, ...native }));
+vi.mock('../native', () => ({ accounts: null, frames: null, updates: null, tray: null, setUnread: () => {}, setWindowMode: () => {}, ...native }));
 
 /** What Windows holds. */
 let on = false;

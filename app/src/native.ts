@@ -1,4 +1,5 @@
 // What the app asks of its own window. In a plain browser, as in tests, there is no window to ask.
+import type { Accounts } from './accounts/source';
 import type { Frames, LinkQuestion } from './reading/frames';
 import type { Mode } from './settings/settings';
 import type { Progress, Updates } from './updates/updates';
@@ -58,6 +59,28 @@ export const startup = inApp
   ? {
       isOn: () => invoke<boolean>('starts_with_windows', {}),
       set: (on: boolean) => invoke<void>('set_start_with_windows', { on }),
+    }
+  : null;
+
+export const accounts: Accounts | null = inApp
+  ? {
+      list: () => invoke('list_accounts', {}),
+      details: (id) => invoke('account_details', { id }),
+      findServers: (address) => invoke('find_servers', { address }),
+      check: (signIn) => invoke('check_sign_in', { signIn }),
+      hasGoogleClient: () => invoke('has_google_client', {}),
+      readGoogleClient: (text) => invoke('read_google_client', { text }),
+      googleSignIn: (address, signal) => {
+        signal.addEventListener('abort', () => void invoke('stop_google_sign_in', {}), { once: true });
+        return invoke('google_sign_in', { address });
+      },
+      add: (account) => invoke('add_account', { account }),
+      edit: (id, change) => invoke('edit_account', { id, change }),
+      remove: async (id, onProgress) => {
+        const { Channel } = await import('@tauri-apps/api/core');
+        const progress = new Channel<[number, number]>(([done, total]) => onProgress(done, total));
+        await invoke('remove_account', { id, progress });
+      },
     }
   : null;
 

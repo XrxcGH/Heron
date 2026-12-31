@@ -1,5 +1,6 @@
 //! Heron's encrypted database. Nothing here uses the network or the window.
 
+mod accounts;
 mod files;
 mod keys;
 
@@ -20,6 +21,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub use accounts::Account;
 pub use files::{Arrived, MailError, OldAttachments, Place};
 #[cfg(windows)]
 pub use keys::WindowsKeys;

@@ -6,7 +6,7 @@
 use crate::web;
 use aws_lc_rs::{digest, rand};
 use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -26,7 +26,8 @@ const LONGEST_ANSWER: Duration = Duration::from_secs(20);
 const MOST_BYTES: usize = 16 << 10;
 
 /// These never hold what Google or the person sent, because errors end up in logs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum SignInError {
     #[error("this is not a client file for a desktop app")]
     ClientFile,
@@ -78,6 +79,12 @@ impl ClientFile {
             return Err(SignInError::NoSecret);
         }
         Ok(file.installed)
+    }
+
+    /// The same file again, with only what Heron uses.
+    pub fn text(&self) -> Zeroizing<String> {
+        let file = serde_json::json!({ "installed": { "client_id": self.client_id, "client_secret": self.client_secret.as_str() } });
+        Zeroizing::new(file.to_string())
     }
 }
 
@@ -605,6 +612,8 @@ mod tests {
             assert_eq!(ClientFile::read(text).err(), Some(SignInError::ClientFile), "{text}");
         }
         assert!(ClientFile::read(&format!("\u{feff}{FILE}")).is_ok());
+        let client = ClientFile::read(FILE).unwrap();
+        assert!(ClientFile::read(&client.text()) == Ok(client));
         for text in [
             FILE.replace("made-up", ""),
             FILE.replace(r#""client_secret":"made-up","#, ""),

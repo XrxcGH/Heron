@@ -8,13 +8,15 @@ import { FAILED, NO_SERVERS, ONE_SERVER, type Words } from './words';
 
 type Props = {
   accounts: Accounts;
+  /** The addresses that Heron already has. A second time, all of their mail would be there twice. */
+  taken: string[];
   onAdded(): void;
   onClose(): void;
 };
 
 type Step = 'who' | 'looking' | 'confirm' | 'sign' | 'unsupported' | 'done';
 
-export function AddAccount({ accounts, onAdded, onClose }: Props) {
+export function AddAccount({ accounts, taken, onAdded, onClose }: Props) {
   const [step, setStep] = useState<Step>('who');
   const [name, setName] = useState('');
   const [address, setAddress] = useState('');
@@ -49,6 +51,7 @@ export function AddAccount({ accounts, onAdded, onClose }: Props) {
     const wrong: Record<string, string> = {};
     if (!name.trim()) wrong.name = 'Type a name for this account, for example Studio.';
     if (!/^\S+@[^\s@/]+\.[^\s@/.]+$/.test(who)) wrong.address = 'Type a whole address, for example ana@example.com.';
+    else if (taken.some((address) => address.toLowerCase() === who.toLowerCase())) wrong.address = 'Heron already has this account. To change how it signs in, close this and choose Edit.';
     if (Object.keys(wrong).length) {
       flushSync(() => setErrors(wrong));
       return focusInvalid();

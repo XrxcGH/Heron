@@ -12,7 +12,7 @@ const frames = vi.hoisted(() => ({
   onQuestion: vi.fn((_ask: (question: LinkQuestion) => void) => () => {}),
 }));
 const native = vi.hoisted(() => ({ quit: vi.fn(), setUnread: vi.fn() }));
-vi.mock('./native', () => ({ frames, updates: null, ...native, setWindowMode: () => {}, storage: null, startup: null, tray: null }));
+vi.mock('./native', () => ({ accounts: null, frames, updates: null, ...native, setWindowMode: () => {}, storage: null, startup: null, tray: null }));
 // Every message has a look of its own.
 vi.mock('./mail/sample', async (original) => {
   const real = await original<typeof import('./mail/sample')>();

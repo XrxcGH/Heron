@@ -1,7 +1,7 @@
 //! Opens Heron's mail database, and tells the window what is wrong when it cannot.
 
 use crate::tray;
-use heron_store::{is_damage, KeyError, KeyStore, OpenError, Store, WindowsKeys};
+use heron_store::{is_damage, KeyError, KeyStore, MailError, OpenError, Store, WindowsKeys};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -72,7 +72,7 @@ pub fn for_app(data: PathBuf) -> Storage {
 }
 
 impl Storage {
-    fn new(dir: PathBuf, keys: Result<Box<dyn KeyStore>, String>) -> Self {
+    pub fn new(dir: PathBuf, keys: Result<Box<dyn KeyStore>, String>) -> Self {
         Storage {
             dir,
             keys,
@@ -81,7 +81,7 @@ impl Storage {
     }
 
     /// Opens the database if it is not open yet. Also answers for an open one, because the page can reload.
-    fn open(&self) -> Stored {
+    pub fn open(&self) -> Stored {
         match &self.keys {
             Ok(keys) => opened(&mut self.store(), &self.dir, keys.as_ref()),
             Err(reason) => Stored::Failed { reason: reason.clone() },
@@ -123,6 +123,12 @@ impl Storage {
             Err(TryLockError::Poisoned(error)) => drop(error.into_inner().take()),
             Err(TryLockError::WouldBlock) => {}
         }
+    }
+
+    /// Uses the open database. Fails when it is not open.
+    pub fn with<T>(&self, work: impl FnOnce(&mut Store, &dyn KeyStore) -> Result<T, MailError>) -> Result<T, ()> {
+        let keys = self.keys.as_ref().map_err(drop)?;
+        work(self.store().as_mut().ok_or(())?, keys.as_ref()).map_err(drop)
     }
 
     fn store(&self) -> MutexGuard<'_, Option<Store>> {
