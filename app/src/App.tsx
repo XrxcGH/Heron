@@ -595,6 +595,8 @@ export function App() {
             onClick={() => {
               if (!cramped) setLayout((l) => togglePane(l, 'reading'));
             }}
+            // A click shows no words, so the next Escape is not for them.
+            onPointerDown={() => setWhyClosed(true)}
             onKeyDown={(event) => {
               if (event.key !== 'Escape' || !cramped || whyClosed) return;
               event.preventDefault();

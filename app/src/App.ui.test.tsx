@@ -165,6 +165,19 @@ it('gives the Layout row a role and a name, and names every way to arrange panes
   expect(row.textContent).toContain('arrow keys');
 });
 
+it('Escape goes back to the list right after a click on the view button that does nothing', async () => {
+  await page.viewport(320, 640);
+  await render(<App />);
+  rows()[2]!.click();
+  await settle();
+  expect(panes()).toEqual(['Reading pane']);
+  // Disabled for a screen reader only, so the mouse can press it.
+  await button('Gmail-style view').click({ force: true });
+  expect(document.activeElement).toBe(element('Gmail-style view'));
+  await press('{Escape}');
+  expect(panes()).toEqual(['Message list']);
+});
+
 it('tells the keyboard and a screen reader why the view button does nothing', async () => {
   await page.viewport(480, 640);
   await render(<App />);

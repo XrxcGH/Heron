@@ -208,12 +208,23 @@ describe('a message in its frame', () => {
     ['*{aspect-ratio:4/1!important}'],
     ['*{min-height:0!important}'],
     ['*{max-height:200px!important}', 'max-height:none!important;'],
+    ['*{transition:all .3s}'],
+    ['*{transition:all .3s!important}'],
     ['', '', 'height:300px!important;aspect-ratio:4/1!important'],
   ])('has the height of its content with %s', async (css, own = '', body = '') => {
     // The inner part flows out of the outer one.
     const html = `<div style="height:100px;${own}"><div style="height:900px;width:50px;${own}"></div></div>`;
     await draw(made('', { address: document_(html, css, body) }));
     await tall(900);
+    // And it comes to rest there.
+    const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+    await wait(400);
+    const more = vi.fn();
+    window.addEventListener('message', more);
+    await wait(150);
+    window.removeEventListener('message', more);
+    expect(more).not.toHaveBeenCalled();
+    expect(frame()!.offsetHeight).toBe(900);
   });
 
   it('stays where the person scrolled to inside a very tall message', async () => {

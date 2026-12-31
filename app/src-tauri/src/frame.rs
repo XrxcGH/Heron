@@ -310,9 +310,9 @@ fn nothing() -> Answer {
 }
 
 /// The page has the height of the message, whatever the message says. In the elements themselves, at the end, nothing in a message can win over it.
-const GUARD: &str = "display:block!important;height:auto!important;min-height:0!important;max-height:none!important;aspect-ratio:auto!important;margin:0!important;overflow:visible!important";
-/// The same for the box, which scrolls what is too wide.
-const BOX: &str = "display:block!important;height:auto!important;max-height:none!important;aspect-ratio:auto!important;margin:0!important;overflow:auto hidden!important";
+const GUARD: &str = "display:block!important;height:auto!important;min-height:0!important;max-height:none!important;aspect-ratio:auto!important;margin:0!important;transition:none!important;overflow:visible!important";
+/// The same for the box, which scrolls what is too wide. A transition would win over the height that frame.js sets, and never come to rest.
+const BOX: &str = "display:block!important;height:auto!important;max-height:none!important;aspect-ratio:auto!important;margin:0!important;transition:none!important;overflow:auto hidden!important";
 
 /// `look` is for a message without colors of its own. Any other one is shown on white, which is what its sender saw.
 fn document(message: &Cleaned, look: Option<&Look>) -> String {
