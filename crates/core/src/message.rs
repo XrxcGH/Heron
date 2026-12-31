@@ -1,11 +1,13 @@
 //! Takes a message apart, and puts its original bytes together again.
 
+use crate::clean::LOOKALIKES;
 use mail_parser::{preview_html, Charset, Header, HeaderName, Message, MessageParser, MessagePart, PartFlags};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fmt, panic,
 };
+use url::Url;
 
 /// What follows the last of these is kept, and not taken apart. Each attachment is a file, so a message could otherwise fill the disk.
 const MOST_PARTS: usize = 500;
@@ -379,13 +381,38 @@ fn sender<'a>(headers: &(impl Iterator<Item = Header<'a>> + Clone)) -> (String, 
 /// Hidden characters stay visible in an address. Without them it could look the same as a real one.
 fn plain_address(address: &str) -> String {
     let odd = |c: char| hidden(c) || joiner(c) || blank(c) || c.is_control();
-    shortened(
-        address
-            .trim()
-            .chars()
-            .map(|c| if odd(c) { '\u{fffd}' } else { c })
-            .collect(),
-    )
+    let address: String = address
+        .trim()
+        .chars()
+        .map(|c| if odd(c) { '\u{fffd}' } else { c })
+        .collect();
+    shortened(match address.rsplit_once('@') {
+        Some((person, site)) if site.split('.').any(looks_like_another) => format!("{person}@{}", undisguised(site)),
+        _ => address,
+    })
+}
+
+/// Not from the Latin alphabet, which has the umlauts of `m\u{fc}ller.de`.
+fn foreign(c: char) -> bool {
+    c.is_alphabetic() && !matches!(c, ..='\u{24f}' | '\u{1e00}'..='\u{1eff}')
+}
+
+/// Whether this part of a site has letters of another alphabet that can pass for Latin ones.
+fn looks_like_another(label: &str) -> bool {
+    let label = label.to_lowercase();
+    let latin = label.contains(|c: char| c.is_alphabetic() && !foreign(c));
+    let alike = |c: char| LOOKALIKES.iter().any(|row| row.contains(c));
+    label.contains(foreign) && (latin || label.chars().filter(|&c| foreign(c)).all(alike))
+}
+
+/// The form that starts with `xn--`, as browsers show such a site. Where there is none, a mark takes the place of each such letter.
+fn undisguised(site: &str) -> String {
+    let url =
+        (!site.contains(['/', '\\', '?', '#', ':', '%', '[', ']'])).then(|| Url::parse(&format!("http://{site}")));
+    match url.as_ref().and_then(|url| url.as_ref().ok()?.host_str()) {
+        Some(host) => host.into(),
+        None => site.replace(foreign, "\u{fffd}"),
+    }
 }
 
 /// The ids in a References or In-Reply-To header. Old programs write a sentence around the id, with the address of a person in it.
@@ -989,6 +1016,26 @@ mod tests {
         let digest =
             same(b"Content-Type: multipart/digest; boundary=b\r\n\r\n--b\r\n\r\nSubject: Inside\r\n\r\nx\r\n--b--");
         assert_eq!(attached(&digest), [("", "message/rfc822", 20)]);
+    }
+
+    #[test]
+    fn letters_of_another_alphabet_cannot_disguise_a_site() {
+        for (site, shown) in [
+            ("p\u{430}ypal.example", "xn--pypal-4ve.example"),
+            ("\u{441}\u{43e}\u{440}\u{435}.example", "xn--e1argc.example"),
+            ("shop.p\u{430}ypal.example", "shop.xn--pypal-4ve.example"),
+            ("m\u{fc}ller.example", "m\u{fc}ller.example"),
+            (
+                "\u{43f}\u{43e}\u{447}\u{442}\u{430}.example",
+                "\u{43f}\u{43e}\u{447}\u{442}\u{430}.example",
+            ),
+            ("\u{4f8b}\u{3048}.example", "\u{4f8b}\u{3048}.example"),
+            ("p\u{430}ypal.example/x", "p\u{fffd}ypal.example/x"),
+            ("p\u{430}y\u{200b}pal.example", "p\u{fffd}y\u{fffd}pal.example"),
+        ] {
+            let message = parse(format!("From: Ana <ana@{site}>\r\n\r\nHi").as_bytes());
+            assert_eq!(message.sender_address, format!("ana@{shown}"));
+        }
     }
 
     #[test]

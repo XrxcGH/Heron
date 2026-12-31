@@ -2357,7 +2357,7 @@ fn could_be_inside(before: &str, after: &str) -> bool {
 const SPELLED_ENDS: &str = "\u{43d}\u{435}\u{442} \u{434}\u{435} \u{438}\u{43d}\u{444}\u{43e} \u{3b3}\u{3c1} \u{3b4}\u{3b5} \u{3ba}\u{3bf}\u{3bc} \u{3bf}\u{3c1}\u{3b3}";
 
 /// Letters that look like the first one of their row.
-const LOOKALIKES: &[&str] = &[
+pub(crate) const LOOKALIKES: &[&str] = &[
     "a\u{e0}\u{e1}\u{e2}\u{e3}\u{e4}\u{e5}\u{101}\u{103}\u{105}\u{3b1}\u{3ac}\u{430}",
     "b\u{3b2}\u{432}\u{44c}",
     "c\u{e7}\u{107}\u{109}\u{10b}\u{10d}\u{3c2}\u{441}",

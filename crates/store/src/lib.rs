@@ -112,9 +112,12 @@ impl Store {
     }
 
     pub fn setting(&self, key: &str) -> rusqlite::Result<Option<String>> {
-        self.db
+        let value = self
+            .db
             .query_row("SELECT value FROM setting WHERE key = ?1", [key], |row| row.get(0))
-            .optional()
+            .optional()?;
+        files::intact(&self.db)?;
+        Ok(value)
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> rusqlite::Result<()> {
