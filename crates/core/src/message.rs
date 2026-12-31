@@ -386,10 +386,11 @@ fn plain_address(address: &str) -> String {
         .chars()
         .map(|c| if odd(c) { '\u{fffd}' } else { c })
         .collect();
-    shortened(match address.rsplit_once('@') {
+    let shown = match address.rsplit_once('@') {
         Some((person, site)) if site.split('.').any(looks_like_another) => format!("{person}@{}", undisguised(site)),
         _ => address,
-    })
+    };
+    shortened(shown.chars().collect())
 }
 
 /// Not from the Latin alphabet, which has the umlauts of `m\u{fc}ller.de`.
