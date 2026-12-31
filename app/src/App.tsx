@@ -135,6 +135,8 @@ export function App() {
   const [row, setRow] = useState<{ row: RowId } | null>(null);
   /** In a very small window, whether the folders show in place of the mail. */
   const [navOpen, setNavOpen] = useState(false);
+  /** Whether Escape closed the words below the view button. They come back with the next focus. */
+  const [whyClosed, setWhyClosed] = useState(false);
   const [started] = useState(() => Date.now());
   const now = useNow();
   /** What opened Settings, which gets focus back. */
@@ -593,12 +595,18 @@ export function App() {
             onClick={() => {
               if (!cramped) setLayout((l) => togglePane(l, 'reading'));
             }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Escape' || !cramped || whyClosed) return;
+              event.preventDefault();
+              setWhyClosed(true);
+            }}
+            onBlur={() => setWhyClosed(false)}
           >
             <Icon name={single ? 'single' : 'panes'} />
           </button>
           {/* The tooltip says it to a pointer only. */}
           {cramped && (
-            <span id="view-why" className="button-why">
+            <span id="view-why" className={`button-why${whyClosed ? ' closed' : ''}`}>
               Three panes need a larger window
             </span>
           )}

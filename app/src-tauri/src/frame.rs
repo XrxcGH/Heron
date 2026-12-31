@@ -30,7 +30,7 @@ const STYLE: &str = include_str!("frame.css");
 /// Escape and Ctrl+F.
 const SCRIPT: &str = include_str!("frame.js");
 /// The policy allows the script by this. A test prints the right one when the script changes.
-const SCRIPT_HASH: &str = "sha256-hKU+1+c222uD5jhCYsgmuPc45F43OYbCPgxcw4UH0WA=";
+const SCRIPT_HASH: &str = "sha256-KWNJNjTmDrQtOZVb4p/jfMGJ9ts2XLT1+yEIdfeJv9E=";
 /// The oldest one goes away when there are more, if the page forgot to say so.
 const MOST: usize = 1000;
 
@@ -310,7 +310,9 @@ fn nothing() -> Answer {
 }
 
 /// The page has the height of the message, whatever the message says. In the elements themselves, at the end, nothing in a message can win over it.
-const GUARD: &str = "display:block!important;height:auto!important;min-height:0!important;max-height:none!important;overflow:visible!important";
+const GUARD: &str = "display:block!important;height:auto!important;min-height:0!important;max-height:none!important;aspect-ratio:auto!important;margin:0!important;overflow:visible!important";
+/// The same for the box, which scrolls what is too wide.
+const BOX: &str = "display:block!important;height:auto!important;max-height:none!important;aspect-ratio:auto!important;margin:0!important;overflow:auto hidden!important";
 
 /// `look` is for a message without colors of its own. Any other one is shown on white, which is what its sender saw.
 fn document(message: &Cleaned, look: Option<&Look>) -> String {
@@ -337,7 +339,7 @@ fn document(message: &Cleaned, look: Option<&Look>) -> String {
     // The box holds what floats, and scrolls what is too wide. It has a name of its own, so that a style of the message for its own
     // boxes does not change it.
     format!(
-        "<!doctype html><html data-theme=\"{theme}\" style=\"{own};{GUARD}\"><head><meta charset=\"utf-8\"><style>{TOKENS}{STYLE}</style><style>{css}</style></head><body{names} style=\"{body};{GUARD}\"><heron-box{dir} style=\"display:block!important;height:auto!important;max-height:none!important;overflow:auto hidden!important\">{html}</heron-box><script>{SCRIPT}</script></body></html>"
+        "<!doctype html><html data-theme=\"{theme}\" style=\"{own};{GUARD}\"><head><meta charset=\"utf-8\"><style>{TOKENS}{STYLE}</style><style>{css}</style></head><body{names} style=\"{body};{GUARD}\"><heron-box{dir} style=\"{BOX}\">{html}</heron-box><script>{SCRIPT}</script></body></html>"
     )
 }
 

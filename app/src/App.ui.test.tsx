@@ -176,6 +176,13 @@ it('tells the keyboard and a screen reader why the view button does nothing', as
   toggle.focus();
   expect(why.checkVisibility({ visibilityProperty: true })).toBe(true);
   expect(why.getBoundingClientRect().right).toBeLessThanOrEqual(480);
+  // It can lie over the search box, so Escape closes it, and the focus stays.
+  await press('{Escape}');
+  expect(why.checkVisibility({ visibilityProperty: true })).toBe(false);
+  expect(document.activeElement).toBe(toggle);
+  await press('{Tab}{Shift>}{Tab}{/Shift}');
+  expect(document.activeElement).toBe(toggle);
+  expect(why.checkVisibility({ visibilityProperty: true })).toBe(true);
   await page.viewport(1280, 800);
   await settle();
   expect(toggle.getAttribute('aria-describedby')).toBeNull();

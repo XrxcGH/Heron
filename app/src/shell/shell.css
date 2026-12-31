@@ -46,7 +46,7 @@
   white-space: nowrap;
   box-shadow: var(--shadow);
 }
-.btn:focus-visible + .button-why {
+.btn:focus-visible + .button-why:not(.closed) {
   visibility: visible;
 }
 
@@ -171,6 +171,10 @@
   border-radius: var(--radius-sm);
   background: var(--panel);
   font-size: var(--t-body);
+}
+.search input,
+.settings-find {
+  text-overflow: ellipsis;
 }
 .search input::placeholder,
 .settings-find::placeholder {

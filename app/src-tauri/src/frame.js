@@ -1,13 +1,15 @@
 const page = document.documentElement;
 const tell = (message) => parent.postMessage(message, '*');
 const box = document.querySelector('heron-box');
+// Important, so that no style of the message wins over it.
+const atLeast = (px) => box.style.setProperty('min-height', `${px}px`, 'important');
 // The whole page, with the space around the message and a scroll bar below it.
 const measure = () => {
   // Text can flow out of a part with a height of its own, and the box would cut it off.
   const from = scrollY;
-  box.style.minHeight = '';
+  atLeast(0);
   const more = box.scrollHeight - box.clientHeight;
-  if (more > 0) box.style.minHeight = `${box.offsetHeight + more}px`;
+  if (more > 0) atLeast(box.offsetHeight + more);
   // The page was shorter for a moment, and the browser may have moved it.
   if (scrollY !== from) scrollTo(scrollX, from);
   tell({ height: Math.ceil(page.getBoundingClientRect().height) + innerHeight - page.clientHeight });

@@ -58,6 +58,7 @@ impl Failures {
                 Recovery::Reload
             }
             // The message is blank. Both processes can end together, so this one never counts against the page itself.
+            // shortcut: this loads the whole page again, which must change before Heron can write mail, or it would lose unsent text.
             COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED => {
                 let soon = |at: Option<Instant>| at.is_some_and(|at| now - at < SOON);
                 if self.given_up || soon(self.acted) || soon(self.message) {
