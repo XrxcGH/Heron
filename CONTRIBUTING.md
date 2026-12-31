@@ -24,8 +24,11 @@ The checks run with:
 npm run typecheck
 npm test
 npm run build
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 npm run check:text
+npm run check:source
 ```
 
 `npm run build` comes before `npm run tauri dev` and `cargo`, because the app includes the files it makes. Once is enough for `npm run tauri dev`. `npm run tauri build` makes the installer, in `target/release/bundle/nsis`.

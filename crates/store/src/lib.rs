@@ -6,6 +6,7 @@ mod keys;
 // SQLCipher calls this crate by name, so it only has to be in the program.
 use aws_lc_sqlcipher as _;
 use rusqlite::{
+    config::DbConfig,
     ffi,
     hooks::{AuthAction, AuthContext, Authorization},
     Connection, ErrorCode, OptionalExtension,
@@ -44,6 +45,8 @@ const UPGRADES: &[&str] = &[include_str!("schema.sql")];
 pub enum OpenError {
     #[error("another program is using the stored mail")]
     InUse,
+    #[error("another program holds the stored mail, or Windows lets Heron only read it")]
+    Held,
     #[error("the key for the stored mail is missing")]
     KeyMissing,
     /// The first page fails its check, which looks the same for both causes.
@@ -93,12 +96,15 @@ impl Store {
             .try_for_each(|folder| patiently(|| remove(&folder.join(UNTOLD))))
     }
 
-    /// Makes a new key if the old one is lost. Only for a person who chose to start again, because mail that was set aside can never be read
-    /// after this, even if the old key would come back. Refuses while a database is in place.
+    /// Makes a new key if the old one is lost. Only for a person who chose to start again, because Heron can then no longer read mail that was
+    /// set aside, even if the old key comes back. Refuses while a database is in place.
     pub fn replace_lost_key(dir: &Path, keys: &dyn KeyStore) -> Result<(), OpenError> {
         let _lock = lock(dir)?;
         finish_aside(dir, &rename)?;
-        let in_place = has_content(&dir.join(FILE))? || has_content(&dir.join(COPY))?;
+        let mut in_place = false;
+        for name in [FILE.to_string(), format!("{FILE}-wal"), COPY.to_string()] {
+            in_place |= has_content(&dir.join(name))?;
+        }
         match find_key(keys, true) {
             Err(OpenError::KeyMissing) if !in_place => Ok(keep_key(keys, &Secret::random()?)?),
             found => found.map(|_| ()),
@@ -106,9 +112,12 @@ impl Store {
     }
 
     pub fn setting(&self, key: &str) -> rusqlite::Result<Option<String>> {
-        self.db
+        let value = self
+            .db
             .query_row("SELECT value FROM setting WHERE key = ?1", [key], |row| row.get(0))
-            .optional()
+            .optional()?;
+        files::intact(&self.db)?;
+        Ok(value)
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> rusqlite::Result<()> {
@@ -136,6 +145,11 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
         }
         patiently(|| fs::rename(dir.join(COPY), &file))?;
         exists = true;
+    }
+    // The newest mail can be in the log alone, and a new database would destroy it. A first start never leaves this, because the database has
+    // its first page before there is a log.
+    if !exists && has_content(&dir.join(format!("{FILE}-wal")))? {
+        return Err(OpenError::Unreadable);
     }
     // Mail that was set aside needs the key too. A new one would replace it.
     let mut key = find_key(keys, exists || !folders.is_empty())?;
@@ -375,8 +389,25 @@ fn keep_key(keys: &dyn KeyStore, key: &Secret) -> Result<(), KeyError> {
     Err(KeyError::Unavailable)
 }
 
+/// SQLite opens a file that it cannot write for reading only, without a word, and then every change fails.
+fn writable(file: &Path) -> Result<Connection, OpenError> {
+    for tries_left in (0..=TRIES).rev() {
+        let db = Connection::open(file)?;
+        if !db.is_readonly("main")? {
+            return Ok(db);
+        }
+        drop(db);
+        if tries_left > 0 {
+            sleep(PAUSE);
+        }
+    }
+    Err(OpenError::Held)
+}
+
 fn connect(file: &Path, key: &Secret) -> Result<Connection, OpenError> {
-    let db = Connection::open(file)?;
+    let db = writable(file)?;
+    // With another key, closing would still move the log into the database, and delete the log.
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     let mut hex = Zeroizing::new(String::with_capacity(key.bytes().len() * 2));
     for byte in key.bytes() {
         for half in [byte >> 4, byte & 15] {
@@ -392,6 +423,8 @@ fn connect(file: &Path, key: &Secret) -> Result<Connection, OpenError> {
             Some(ErrorCode::NotADatabase) => OpenError::Unreadable,
             _ => error.into(),
         })?;
+    // The key is right, so closing may empty the log again.
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
     Ok(db)
 }
@@ -434,18 +467,25 @@ fn run_steps(db: &Connection, version: usize, upgrades: &[&str]) -> rusqlite::Re
 fn copy(db: Connection, dir: &Path, key: &Secret) -> Result<Connection, OpenError> {
     // A checkpoint that another program blocks is not an error. It says so in its result.
     let blocked: bool = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    // Not another Heron, which the lock keeps out.
     if blocked {
-        return Err(OpenError::InUse);
+        return Err(OpenError::Held);
     }
     db.close().map_err(|(_, error)| error)?;
     let part = dir.join(format!("{COPY}.part"));
     // Not `fs::copy`, which would also copy that a file is read-only.
     let mut to = patiently(|| File::create(&part))?;
-    io::copy(&mut File::open(dir.join(FILE))?, &mut to)?;
-    to.sync_all()?;
+    let copied = File::open(dir.join(FILE))
+        .and_then(|mut from| io::copy(&mut from, &mut to))
+        .and_then(|_| to.sync_all());
     drop(to);
     // Only a whole copy ever has this name.
-    patiently(|| fs::rename(&part, dir.join(COPY)))?;
+    copied
+        .and_then(|()| patiently(|| fs::rename(&part, dir.join(COPY))))
+        // Part of a copy is of no use, and takes room that the disk may not have.
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&part);
+        })?;
     connect(&dir.join(FILE), key)
 }
 
@@ -560,6 +600,25 @@ mod tests {
                 .as_deref(),
             Some("dark")
         );
+    }
+
+    #[test]
+    fn another_key_leaves_a_log_as_it_is() {
+        let keys = MemoryKeys::default();
+        let dir = with_a_log(&keys);
+        // SQLite builds this index anew whenever it opens a log, so it is not part of what is stored.
+        fs::remove_file(dir.path().join("heron.db-shm")).unwrap();
+        let stored = || {
+            let mut files = all_files(dir.path());
+            files.retain(|(path, _)| !path.ends_with("heron.db-shm"));
+            files
+        };
+        let before = stored();
+        let other = MemoryKeys::default();
+        other.set(KEY, &Secret::random().unwrap()).unwrap();
+        assert!(matches!(Store::open(dir.path(), &other), Err(OpenError::Unreadable)));
+        assert!(before == stored());
+        assert_eq!(mode(dir.path(), &keys).as_deref(), Some("dark"));
     }
 
     #[test]
@@ -1255,6 +1314,76 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_read_only_database_is_not_opened() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        Store::open(dir.path(), &keys).unwrap();
+        let file = dir.path().join(FILE);
+        let writable = fs::metadata(&file).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&file, read_only).unwrap();
+        assert!(matches!(Store::open(dir.path(), &keys), Err(OpenError::Held)));
+        fs::set_permissions(&file, writable).unwrap();
+        Store::open(dir.path(), &keys)
+            .unwrap()
+            .set_setting("mode", "dark")
+            .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_database_that_another_program_lets_heron_only_read_is_not_opened() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        Store::open(dir.path(), &keys).unwrap();
+        // Shares reading only.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.path().join(FILE))
+            .unwrap();
+        assert!(matches!(Store::open(dir.path(), &keys), Err(OpenError::Held)));
+        drop(held);
+        Store::open(dir.path(), &keys)
+            .unwrap()
+            .set_setting("mode", "dark")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_log_without_its_database_is_not_replaced() {
+        let keys = MemoryKeys::default();
+        for empty in [false, true] {
+            let dir = with_a_log(&keys);
+            fs::remove_file(dir.path().join(FILE)).unwrap();
+            fs::remove_file(dir.path().join(COPY)).unwrap();
+            if empty {
+                fs::write(dir.path().join(FILE), "").unwrap();
+            }
+            let before = all_files(dir.path());
+            let none = MemoryKeys::default();
+            for keys in [&keys, &none] {
+                assert!(matches!(Store::open(dir.path(), keys), Err(OpenError::Unreadable)));
+                assert!(before == all_files(dir.path()), "{empty}");
+            }
+            let result = Store::replace_lost_key(dir.path(), &none);
+            assert!(matches!(result, Err(OpenError::KeyMissing)), "{empty}");
+            assert_eq!(none.get(KEY).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_finished_is_removed() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        Store::open(dir.path(), &keys).unwrap();
+        // The finished copy cannot take the name of a folder.
+        fs::create_dir(dir.path().join(COPY)).unwrap();
+        let result = open(dir.path(), &keys, &[UPGRADES[0], "CREATE TABLE added (a)"]);
+        assert!(matches!(result, Err(OpenError::File(_))));
+        assert!(!dir.path().join(format!("{COPY}.part")).exists());
+    }
+
     #[cfg(windows)]
     #[test]
     fn an_upgrade_waits_for_a_moment_when_the_old_copy_is_held() {
@@ -1290,7 +1419,7 @@ mod tests {
             .set_setting("mode", "dark")
             .unwrap();
         let result = open(dir.path(), &keys, &[UPGRADES[0], "DELETE FROM setting"]);
-        assert!(matches!(result, Err(OpenError::InUse)));
+        assert!(matches!(result, Err(OpenError::Held)));
         drop(reader);
         assert_eq!(
             Store::open(dir.path(), &keys)

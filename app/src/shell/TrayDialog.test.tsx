@@ -3,14 +3,16 @@ import { act } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { App } from '../App';
+import type { Stored } from '../native';
 import { loadSettings } from '../settings/settings';
 import { render, settle, unmount } from '../test/render';
 
 const native = vi.hoisted(() => ({
   quit: vi.fn(),
+  storage: { open: vi.fn(async (): Promise<Stored> => ({ is: 'ready' })) },
   tray: { explains: vi.fn(), explained: vi.fn(), close: vi.fn(), onClosing: vi.fn((_ask: () => void) => () => {}) },
 }));
-vi.mock('../native', () => ({ frames: null, updates: null, setUnread: () => {}, setWindowMode: () => {}, storage: null, ...native }));
+vi.mock('../native', () => ({ frames: null, updates: null, setUnread: () => {}, setWindowMode: () => {}, startup: null, ...native }));
 
 beforeEach(async () => {
   localStorage.clear();
@@ -52,6 +54,22 @@ it('tells a new person once that Heron keeps running', async () => {
   // At the next start too.
   await render(<App />);
   expect(native.tray.explains).toHaveBeenLastCalledWith(false);
+});
+
+const PROMISE = 'so that mail can keep arriving';
+
+it.each<[Stored, boolean]>([
+  [{ is: 'ready' }, true],
+  [{ is: 'aside', folders: [] }, true],
+  [{ is: 'inUse' }, false],
+  [{ is: 'failed', reason: 'Access is denied.' }, false],
+])('promises arriving mail only while the stored mail is open: %j', async (stored, promises) => {
+  native.storage.open.mockResolvedValueOnce(stored);
+  await render(<App />);
+  await close();
+  const words = dialog().element().textContent!;
+  expect(words.includes(PROMISE)).toBe(promises);
+  expect(words).toContain(promises ? `beside the clock, ${PROMISE}.` : 'beside the clock. ');
 });
 
 it('offers to quit instead, and Escape or Cancel keeps the window open', async () => {

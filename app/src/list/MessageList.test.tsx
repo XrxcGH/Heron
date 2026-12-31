@@ -13,9 +13,9 @@ let mail: Conversation[];
 let setDensity: (density: Density) => void;
 let setShown: (conversations: Conversation[]) => void;
 
-type HarnessProps = { first?: string | null; width?: number; textSize?: number; accounts?: AccountMarks };
+type HarnessProps = { first?: string | null; width?: number; textSize?: number; accounts?: AccountMarks; edges?: boolean };
 
-function Harness({ first = null, width = 400, textSize = 100, accounts = {} }: HarnessProps) {
+function Harness({ first = null, width = 400, textSize = 100, accounts = {}, edges = true }: HarnessProps) {
   const [selected, setSelected] = useState(first);
   const [density, changeDensity] = useState<Density>('comfortable');
   const [shown, changeShown] = useState(mail);
@@ -29,7 +29,7 @@ function Harness({ first = null, width = 400, textSize = 100, accounts = {} }: H
         selectedId={selected}
         density={density}
         textSize={textSize}
-        show={{ preview: true, edges: true, accountName: true }}
+        show={{ preview: true, edges, accountName: true }}
         wide={false}
         now={NOW}
         accounts={accounts}
@@ -204,5 +204,49 @@ describe('the top line of a row', () => {
     expect(box(row, '.row-account').width).toBeGreaterThan(0);
     expect(box(row, '.row-account').width).toBeLessThan(whole - 10);
     expect(box(row, '.row-count').right).toBeLessThanOrEqual(box(row, '.row-star').left);
+  });
+});
+
+describe('what a row shows', () => {
+  const [first] = sampleMail(1, NOW).conversations;
+  const home = { [first!.accountId]: { name: 'Home', letter: 'H', className: 'pattern-1', style: {} } };
+  const one = (subject: string, name: string) => {
+    mail = [{ ...first!, subject, folder: 'inbox', messages: [{ ...first!.messages[0]!, from: { name, address: 'ana@example.com' } }] }];
+    return mail;
+  };
+  afterEach(() => {
+    mail = sampleMail(100_000, NOW).conversations;
+  });
+
+  it('puts the count right after a short name', async () => {
+    one('Hello', 'Al');
+    mail = [{ ...mail[0]!, messages: [mail[0]!.messages[0]!, mail[0]!.messages[0]!] }];
+    await render(<Harness />);
+    const from = rows()[0]!.querySelector('.row-from')!;
+    const text = document.createRange();
+    text.selectNodeContents(from);
+    expect(rows()[0]!.querySelector('.row-count')!.getBoundingClientRect().left - text.getBoundingClientRect().right).toBeLessThanOrEqual(9);
+  });
+
+  it('hides the letter of the account together with its mark', async () => {
+    one('Hello', 'Ana');
+    await render(<Harness accounts={home} edges={false} />);
+    expect(rows()[0]!.querySelector('.tile')).toBeNull();
+    expect(rows()[0]!.textContent).toContain('Home');
+  });
+
+  it('cuts right to left text at its end', async () => {
+    const words = '\u05E9\u05DC\u05D5\u05DD '.repeat(30);
+    one(words, words);
+    await render(<Harness />);
+    for (const part of ['.row-from', '.row-subject', '.row-snippet']) expect(rows()[0]!.querySelector(part)!.getAttribute('dir'), part).toBe('auto');
+    expect(getComputedStyle(rows()[0]!.querySelector('.row-subject')!).direction).toBe('rtl');
+  });
+
+  it('shows words for a missing subject, and the address for a missing name', async () => {
+    one('', '');
+    await render(<Harness />);
+    expect(rows()[0]!.querySelector('.row-subject')!.textContent).toBe('No subject');
+    expect(rows()[0]!.querySelector('.row-from')!.textContent).toBe('ana@example.com');
   });
 });

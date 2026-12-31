@@ -22,6 +22,8 @@
     "allow-open-mail",
     "allow-start-again",
     "allow-show-aside",
-    "allow-aside-told"
+    "allow-aside-told",
+    "allow-starts-with-windows",
+    "allow-set-start-with-windows"
   ]
 }

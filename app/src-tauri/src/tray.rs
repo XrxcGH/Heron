@@ -2,17 +2,18 @@
 
 use crate::updates;
 use std::{
+    future::Future,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
 };
 use tauri::{
     async_runtime::spawn,
     image::Image,
-    menu::{Menu, MenuItem},
+    menu::{Menu, MenuEvent, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    App, AppHandle, Emitter, Manager, Runtime, State, WebviewWindow, Window, WindowEvent,
+    AppHandle, Emitter, Manager, Runtime, State, WebviewWindow, Window, WindowEvent,
 };
-use tokio::time::sleep;
+use tokio::{sync::oneshot, time::sleep};
 
 const ICON: Image<'static> = tauri::include_image!("icons/32x32.png");
 const ID: &str = "tray";
@@ -38,6 +39,8 @@ const DOT: usize = 2;
 const ANSWER_TIME: Duration = Duration::from_secs(2);
 /// How long to wait before the count is drawn again, for example while Windows starts its taskbar.
 const AGAIN: Duration = Duration::from_secs(5);
+/// How often to look for the icon after a hidden start, before the window shows instead.
+const TRIES: u32 = 12;
 
 #[derive(Default)]
 pub struct Tray {
@@ -180,13 +183,12 @@ impl<R: Runtime> Screen for WebviewWindow<R> {
     }
 }
 
-pub fn add(app: &App) -> tauri::Result<()> {
+pub fn add(app: &AppHandle) -> tauri::Result<()> {
     TrayIconBuilder::with_id(ID)
         .icon(ICON)
         .tooltip("Heron")
         .menu(&menu(app)?)
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| choose(event.id().as_ref(), || show(app), || updates::quit(app)))
         .on_tray_icon_event(|tray, event| {
             if opens(&event) {
                 show(tray.app_handle());
@@ -200,6 +202,11 @@ fn menu<R: Runtime>(app: &impl Manager<R>) -> tauri::Result<Menu<R>> {
     let open = MenuItem::with_id(app, "open", "Open Heron", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     Menu::with_items(app, &[&open, &quit])
+}
+
+/// For the whole app, because an icon that is made again would add it once more.
+pub fn on_menu_event(app: &AppHandle, event: MenuEvent) {
+    choose(event.id().as_ref(), || show(app), || updates::quit(app));
 }
 
 fn choose(item: &str, open: impl FnOnce(), quit: impl FnOnce()) {
@@ -235,6 +242,68 @@ pub fn hide(app: &AppHandle) -> bool {
     window.is_some_and(|window| app.state::<Tray>().hide(&window).is_ok())
 }
 
+/// Leaves a window that was made hidden as a closed one is. It shows when nothing could bring it back.
+pub fn start_hidden(app: &AppHandle) {
+    if !hide(app) {
+        return show(app);
+    }
+    if has_icon(app) {
+        return;
+    }
+    let app = app.clone();
+    spawn(async move {
+        let has_icon = || async {
+            let (tell, told) = oneshot::channel();
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let _ = tell.send(has_icon(&handle));
+            });
+            told.await.unwrap_or(false)
+        };
+        if appears(has_icon).await {
+            return;
+        }
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let window = handle.get_webview_window("main");
+            // Not when the person opened it in the meantime.
+            if window.is_some_and(|window| !window.is_visible().unwrap_or(false)) {
+                show(&handle);
+            }
+        });
+    });
+}
+
+/// Whether the icon comes in time. At sign-in, Heron can start before the taskbar.
+async fn appears<F: Future<Output = bool>>(has_icon: impl Fn() -> F) -> bool {
+    for _ in 0..TRIES {
+        sleep(AGAIN).await;
+        if has_icon().await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the icon is really there. Makes it again if not, because the library says nothing when Windows refuses it, and adds it again
+/// only when the taskbar starts anew. Only for the main thread.
+fn has_icon(app: &AppHandle) -> bool {
+    let count = app.state::<Tray>().count.load(Ordering::Relaxed);
+    if draw_icon(app, count) {
+        return true;
+    }
+    drop(app.remove_tray_by_id(ID));
+    add(app).is_ok() && draw_icon(app, count)
+}
+
+/// Fails while Windows has no taskbar, and for an icon that it refused.
+fn draw_icon(app: &AppHandle, count: u32) -> bool {
+    app.tray_by_id(ID).is_some_and(|tray| {
+        let drawn = tray.set_icon(Some(icon(count)));
+        drawn.and_then(|()| tray.set_tooltip(Some(tooltip(count)))).is_ok()
+    })
+}
+
 /// Closing the window only hides it, so mail keeps arriving.
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
     let app = window.app_handle();
@@ -254,7 +323,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
 }
 
 fn close(app: &AppHandle) {
-    match app.state::<Tray>().close(app.tray_by_id(ID).is_some()) {
+    match app.state::<Tray>().close(has_icon(app)) {
         Close::Quit => updates::quit(app),
         Close::Explain(question) => explain(app.clone(), question),
         Close::Hide => {
@@ -319,13 +388,7 @@ pub fn quit(app: AppHandle) {
 pub fn set_unread(app: AppHandle, tray: State<Tray>, count: u32) {
     tray.count.store(count, Ordering::Relaxed);
     let handle = app.clone();
-    let draw = move |count| {
-        // Fails while Windows has no taskbar.
-        handle.tray_by_id(ID).is_none_or(|tray| {
-            let drawn = tray.set_icon(Some(icon(count)));
-            drawn.and_then(|()| tray.set_tooltip(Some(tooltip(count)))).is_ok()
-        })
-    };
+    let draw = move |count| handle.tray_by_id(ID).is_none() || draw_icon(&handle, count);
     if tray.draw(&draw) {
         spawn(async move { app.state::<Tray>().draw_later(draw).await });
     }
@@ -541,6 +604,23 @@ mod tests {
         // It works again after that.
         taskbar.set(false);
         assert!(tray.draw(draw));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hidden_start_waits_for_the_icon_and_not_forever() {
+        let asked = Cell::new(0);
+        let there_at = |last: u32| {
+            asked.set(0);
+            let asked = &asked;
+            appears(move || async move {
+                asked.set(asked.get() + 1);
+                asked.get() == last
+            })
+        };
+        assert!(there_at(3).await);
+        assert_eq!(asked.get(), 3);
+        assert!(!there_at(TRIES + 1).await);
+        assert_eq!(asked.get(), TRIES);
     }
 
     #[test]

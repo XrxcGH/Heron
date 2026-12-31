@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { defaultLook, PATTERNS, type AccountMarks } from '../mail/marks';
 import type { Account, Tab } from '../mail/types';
+import { startup } from '../native';
 import { Icon } from '../shell/Icon';
 import type { UpdateState } from '../updates/updates';
 import { ACCENTS } from '../theme/color';
@@ -49,6 +50,7 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
   const page = useRef<HTMLElement>(null);
   const keep = useRef<HTMLButtonElement>(null);
   const resetAll = useRef<HTMLButtonElement>(null);
+  const ids = useId();
 
   /** Focuses what sets a setting, or its row when there is nothing to press. */
   function focusRow(id: RowId) {
@@ -144,7 +146,7 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
                     <span className="tile" aria-hidden="true">
                       {marks[account.id]!.letter}
                     </span>
-                    <span className="account-look-name cut">{account.name}</span>
+                    <span className="account-look-name cut" title={account.name}>{account.name}</span>
                     <input
                       type="color"
                       aria-label={`Color for ${account.name}`}
@@ -174,7 +176,6 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
         },
         {
           id: 'hiddenTabs',
-          words: Object.values(tabNames).join(' '),
           control: (
             <Checks
               label="Inbox tabs"
@@ -211,17 +212,20 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
             />
           ),
         },
+        ...(startup ? [{ id: 'startup' as const, control: <Startup /> }] : []),
         {
           id: 'updates',
+          // Beside the words, an offer and its button would squeeze them.
+          stacked: true,
           control: (
             <div className="updates">
-              <Choice label="Updates" options={UPDATES} value={settings.updates} name={(option) => UPDATE_NAMES[option]} onChange={(choice) => onChange({ updates: choice })} />
+              <Choice label="Heron updates" options={UPDATES} value={settings.updates} name={(option) => UPDATE_NAMES[option]} onChange={(choice) => onChange({ updates: choice })} />
               {updates && (
                 <div className="updates-now">
                   {/* The status bar says it when it shows it. */}
                   <p role={updates.shows ? undefined : 'status'}>{updates.words}</p>
                   <button type="button" className="btn" aria-disabled={updates.busy || undefined} onClick={() => !updates.busy && (updates.action?.run ?? updates.check)()}>
-                    {updates.action?.label ?? 'Check now'}
+                    {updates.action?.label ?? (updates.busy ? 'Working' : 'Check for updates')}
                   </button>
                 </div>
               )}
@@ -275,25 +279,37 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
             <h2>{group.name}</h2>
             {group.rows.map((row) => {
               const { title, about } = ROWS[row.id];
-              const changed = !same(settings[row.id], DEFAULT_SETTINGS[row.id]);
+              // Windows holds this one, so it has no default to go back to.
+              const id = row.id === 'startup' ? null : row.id;
+              const changed = id !== null && !same(settings[id], DEFAULT_SETTINGS[id]);
               return (
-                <div key={row.id} data-row={row.id} tabIndex={-1} className={`setting${row.stacked ? ' stacked' : ''}`}>
+                <div
+                  key={row.id}
+                  data-row={row.id}
+                  tabIndex={-1}
+                  className={`setting${row.stacked ? ' stacked' : ''}`}
+                  // With nothing to press, the row itself takes focus, so it needs a role and a name.
+                  {...(row.control === null && { role: 'group', 'aria-labelledby': `${ids}-${row.id}` })}
+                >
                   <div className="setting-text">
                     <div className="setting-title">
-                      <h3>{title}</h3>
-                      <button
-                        type="button"
-                        className="btn ghost setting-reset"
-                        aria-label={`Reset ${title.toLowerCase()}`}
-                        // Kept in place, so nothing moves when a setting changes.
-                        style={{ visibility: changed ? 'visible' : 'hidden' }}
-                        onClick={() => {
-                          flushSync(() => onChange({ [row.id]: DEFAULT_SETTINGS[row.id] }));
-                          focusRow(row.id);
-                        }}
-                      >
-                        Reset
-                      </button>
+                      <h3 id={`${ids}-${row.id}`}>{title}</h3>
+                      {id && (
+                        <button
+                          type="button"
+                          className="btn ghost setting-reset"
+                          // The name of the app keeps its capital.
+                          aria-label={`Reset ${title.startsWith('Heron') ? title : title.toLowerCase()}`}
+                          // Kept in place, so nothing moves when a setting changes.
+                          style={{ visibility: changed ? 'visible' : 'hidden' }}
+                          onClick={() => {
+                            flushSync(() => onChange({ [id]: DEFAULT_SETTINGS[id] }));
+                            focusRow(row.id);
+                          }}
+                        >
+                          Reset
+                        </button>
+                      )}
                     </div>
                     <p>{about}</p>
                   </div>
@@ -308,18 +324,23 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
         <div className="reset-all">
           {asking ? (
             <>
-              <p role="status">Reset every setting, including the layout and account marks?</p>
+              <p id={`${ids}-reset`}>
+                Reset every setting, including the layout and account marks?
+                {/* Windows holds that one, so a reset leaves it. */}
+                {startup && ' Start with Windows stays as it is.'}
+              </p>
               <button
                 type="button"
                 className="btn"
                 onClick={() => {
-                  onChange({ ...DEFAULT_SETTINGS, trayExplained: settings.trayExplained });
+                  const { trayExplained, startupOffered, closedAccounts } = settings;
+                  onChange({ ...DEFAULT_SETTINGS, trayExplained, startupOffered, closedAccounts });
                   ask(false);
                 }}
               >
                 Reset all settings
               </button>
-              <button ref={keep} type="button" className="btn" onClick={() => ask(false)}>
+              <button ref={keep} type="button" className="btn" aria-describedby={`${ids}-reset`} onClick={() => ask(false)}>
                 Keep them
               </button>
             </>
@@ -331,6 +352,37 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
         </div>
       </div>
     </main>
+  );
+}
+
+/** Shows what Windows will do, which Task Manager can change too. */
+function Startup() {
+  const [on, setOn] = useState<boolean | null>(null);
+  const [refused, setRefused] = useState(false);
+  const read = () => startup!.isOn().then(setOn, () => setOn(null));
+  useEffect(() => {
+    void read();
+    window.addEventListener('focus', read);
+    return () => window.removeEventListener('focus', read);
+  }, []);
+  const options: string[] = ['On', 'Off'];
+  return (
+    <div className="updates">
+      <Choice
+        label="Start with Windows"
+        options={options}
+        value={on === null ? '' : on ? 'On' : 'Off'}
+        name={(option) => option}
+        onChange={(option) => {
+          setRefused(false);
+          void startup!
+            .set(option === 'On')
+            .catch(() => setRefused(true))
+            .then(read);
+        }}
+      />
+      <p role="status">{refused && 'Windows did not let Heron change this.'}</p>
+    </div>
   );
 }
 

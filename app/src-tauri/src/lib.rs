@@ -1,12 +1,17 @@
 mod frame;
+mod startup;
 mod storage;
 mod tray;
 mod updates;
+// It calls WebView2, which has no safe way in.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod webview;
 
 use frame::Frames;
 use tauri::{
     webview::{NewWindowResponse, PageLoadEvent},
-    Emitter, Manager, WebviewWindowBuilder,
+    Emitter, Manager, RunEvent, WebviewWindowBuilder,
 };
 
 /// Tauri's own settings for WebView2, which these replace, and two more: no address outside the app can be reached, also not for calls. Pictures come
@@ -19,7 +24,11 @@ const BROWSER_DEV: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenP
 pub fn run() {
     tauri::Builder::default()
         // First, so a second start does nothing except open the window of the first.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| tray::show(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !startup::asks_hidden(args) {
+                tray::show(app);
+            }
+        }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::Updates::default())
         .manage(tray::Tray::default())
@@ -50,13 +59,19 @@ pub fn run() {
             storage::open_mail,
             storage::start_again,
             storage::show_aside,
-            storage::aside_told
+            storage::aside_told,
+            startup::starts_with_windows,
+            startup::set_start_with_windows
         ])
         .setup(|app| {
             let window = app.config().app.windows[0].clone();
             let handle = app.handle().clone();
-            app.manage(storage::for_app(app.path().app_local_data_dir()?));
-            WebviewWindowBuilder::from_config(app, &window)?
+            let data = app.path().app_local_data_dir()?;
+            app.state::<updates::Updates>().keep_in(storage::updates_folder(&data));
+            app.manage(storage::for_app(data));
+            let hidden = startup::starts_hidden();
+            let main = WebviewWindowBuilder::from_config(app, &window)?
+                .visible(!hidden)
                 .additional_browser_args(if tauri::is_dev() { BROWSER_DEV } else { BROWSER })
                 // The window shows Heron's own page and nothing else.
                 .on_navigation(|url| {
@@ -79,10 +94,22 @@ pub fn run() {
                     NewWindowResponse::Deny
                 })
                 .build()?;
-            tray::add(app)?;
+            #[cfg(windows)]
+            webview::watch(&main)?;
+            tray::add(app.handle())?;
+            if hidden {
+                tray::start_hidden(app.handle());
+            }
             Ok(())
         })
         .on_window_event(tray::on_window_event)
-        .run(tauri::generate_context!())
-        .expect("Heron could not start");
+        .on_menu_event(tray::on_menu_event)
+        .build(tauri::generate_context!())
+        .expect("Heron could not start")
+        // Every way out comes by here, also a restart. Only the installer of an update ends Heron without it.
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                storage::close(app);
+            }
+        });
 }

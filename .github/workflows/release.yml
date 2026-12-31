@@ -1,6 +1,6 @@
 name: Release
 
-# Publishes the version in package.json, from the installer that the Build workflow made and tested for this exact commit.
+# Publishes the version in package.json, from the installer that the Build workflow made for this exact commit. That run also tested the program inside it.
 # Both approvals are recorded first, because GitHub cannot tell the two reviewers apart.
 on:
   workflow_dispatch:

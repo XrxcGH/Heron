@@ -17,6 +17,8 @@ fn main() {
         "start_again",
         "show_aside",
         "aside_told",
+        "starts_with_windows",
+        "set_start_with_windows",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(commands)).expect("Heron could not be built");
 }

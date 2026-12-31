@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createSocket } from 'node:dgram';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { chromium } from 'playwright';
 
 const app = process.argv[2] ?? 'target/debug/heron.exe';
@@ -54,7 +54,7 @@ R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7
 Content-Type: text/html
 
 <base href="${at}/base/"><meta http-equiv=refresh content="1;url=${at}/refresh"><link rel=stylesheet href="${at}/css"><link rel=preconnect href="${at}"><link rel=prefetch href="${at}/prefetch">
-<style>@import url(${at}/import);@font-face{font-family:x;src:url(${at}/font)}body{font-family:x;background:url(${at}/bg)}.tall{height:100vh}</style>
+<style>@import url(${at}/import);@font-face{font-family:x;src:url(${at}/font)}body{font-family:x;background:url(${at}/bg)}.tall{height:100vh}.low{height:200px!important;overflow:hidden!important}</style><body class=low style="height:300px!important">
 <div style="height:333px;position:fixed">Hello</div><div class=tall>Tall</div><img src="${at}/img" srcset="${at}/srcset 2x"><img src=x onerror="parent.postMessage({bad:1},'*')"><script>parent.postMessage({bad:2},'*')</script>
 <svg><script>parent.postMessage({bad:3},'*')</script><image href="${at}/svg"/></svg><iframe src="${at}/iframe"></iframe><object data="${at}/object"></object><embed src="${at}/embed"><video src="${at}/video" autoplay poster="${at}/poster"></video>
 <form action="${at}/form"><input name=a autofocus onfocus="parent.postMessage({bad:4},'*')"><button>Send</button></form>
@@ -95,7 +95,15 @@ writeFileSync(join(mail, 'heron.db'), damaged);
 /** A key that an earlier run left behind. cmdkey reads its command line as it is. */
 const forgetKey = () => spawnSync('cmdkey', ['/delete:"Heron test: Database key"'], { windowsVerbatimArguments: true });
 forgetKey();
-const heron = spawn(app, { env: { ...process.env, HERON_TEST_FOLDER: mail, WEBVIEW2_USER_DATA_FOLDER: data, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${debugPort}` }, stdio: 'inherit' });
+const RUN = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
+/** What Windows would start, under the name that the app uses in this test. */
+const startsWithWindows = () => spawnSync('reg', ['query', RUN, '/v', 'Heron test'], { encoding: 'utf8' });
+const forgetStartup = () => {
+  for (const key of [RUN, RUN.replace('\\Run', '\\Explorer\\StartupApproved\\Run')]) spawnSync('reg', ['delete', key, '/v', 'Heron test', '/f']);
+};
+forgetStartup();
+// As Windows starts it, without a window. The damaged mail makes it show the window by itself.
+const heron = spawn(app, ['--hidden'], { env: { ...process.env, HERON_TEST_FOLDER: mail, WEBVIEW2_USER_DATA_FOLDER: data, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${debugPort}` }, stdio: 'inherit' });
 let browser;
 /** The process of WebView2 that this test started. */
 let webview;
@@ -127,6 +135,19 @@ try {
   assert.ok(existsSync(join(mail, 'heron.db')), 'there is no new database');
   await moved.getByRole('button', { name: 'Continue' }).click();
   await moved.waitFor({ state: 'detached' });
+
+  step = 'start with Windows';
+  const offer = page.getByRole('dialog', { name: 'Start Heron with Windows?' });
+  await offer.waitFor();
+  assert.notEqual(startsWithWindows().status, 0, 'Heron starts with Windows before the person chose that');
+  await offer.getByRole('button', { name: 'Start with Windows' }).click();
+  await offer.waitFor({ state: 'detached' });
+  const written = startsWithWindows().stdout.toLowerCase();
+  assert.ok(written.includes(`"${resolve(app)}" --hidden`.toLowerCase()), `Windows was told to start something else: ${written}`);
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('radiogroup', { name: 'Start with Windows' }).getByRole('radio', { name: 'Off' }).click();
+  await until('Windows to forget Heron', () => startsWithWindows().status !== 0);
+  await page.getByRole('button', { name: 'Back to mail' }).click();
 
   step = 'read how WebView2 was started';
   const command = execFileSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like '*${debugPort}*' -and $_.CommandLine -notlike '*--type=*' } | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`], { encoding: 'utf8', timeout: 30_000 });
@@ -279,14 +300,14 @@ try {
         [void][Test.Win]::GetWindowThreadProcessId($window, [ref]$process); [void][Test.Win]::GetWindowText($window, $title, 99)
         if ($process -eq ${heron.pid} -and "$title" -eq 'Heron') { ${then} }; $true }, [IntPtr]::Zero)`], { encoding: 'utf8', timeout: 30_000 }).trim();
   const shows = () => theWindow('[Console]::WriteLine([Test.Win]::IsWindowVisible($window))') === 'True';
-  assert.ok(shows(), 'the window does not show at first');
+  assert.ok(shows(), 'the window stayed hidden although something is wrong with the mail');
   const send = (message, value) => theWindow(`[void][Test.Win]::PostMessage($window, ${message}, [IntPtr]${value}, [IntPtr]::Zero)`);
   // The message that the close button sends.
   const close = () => send(0x10, 0);
   // Playwright keeps a page awake that nobody can see, so the rest goes without it.
   assert.deepEqual(faults, [], 'the page of the app had an error');
   await browser.close();
-  const ask = await connect(faults);
+  let ask = await connect(faults);
   /** How many pictures the page draws in a second. */
   const drawn = () =>
     ask(async () => {
@@ -320,6 +341,10 @@ try {
   assert.equal(heron.exitCode, null, 'closing the window stopped Heron');
   await wait(500);
   assert.equal(await drawn(), 0, 'the page draws while nobody can see it');
+  step = 'start Heron again as Windows does';
+  assert.equal(spawnSync(app, ['--hidden'], { timeout: 20_000 }).status, 0, 'a second start did not end by itself');
+  await wait(1000);
+  assert.ok(!shows(), 'a second start with Windows opened the window');
   step = 'start Heron again';
   await startAgain();
   step = 'minimize the window';
@@ -336,7 +361,7 @@ try {
   await startAgain();
   step = 'close the window while the page is busy';
   await ask(() => {
-    localStorage.setItem('heron.settings', JSON.stringify({ trayExplained: false }));
+    localStorage.setItem('heron.settings', JSON.stringify({ trayExplained: false, startupOffered: true }));
     setTimeout(() => location.reload(), 100);
   });
   await wait(1500);
@@ -351,6 +376,17 @@ try {
   await wait(500);
   assert.deepEqual(reached, [], 'the message reached the network');
   assert.deepEqual(faults, [], 'the page of the app had an error');
+  step = 'end the process that draws the page';
+  await ask(() => void (window.beforeTheEnd = true));
+  // Only those that the WebView2 of this test started.
+  const ended = execFileSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe' AND ParentProcessId=${webview}" | Where-Object { $_.CommandLine -like '*--type=renderer*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force; $_.ProcessId }`], { encoding: 'utf8', timeout: 30_000 }).trim();
+  assert.ok(ended, 'no process draws the page');
+  // A page that is gone may never answer, so each try has a limit.
+  const back = async () => {
+    const again = await connect(faults);
+    return (await again(() => !window.beforeTheEnd && document.querySelector('[role=option]') !== null)) && again;
+  };
+  ask = await until('the page to come back', () => Promise.race([back().catch(() => null), wait(1000)]));
   step = 'quit from the menu';
   await press('File');
   await until('the menu', () => ask(() => document.querySelector('[role=menu]') !== null));
@@ -370,6 +406,7 @@ try {
   // First the app: closing the connection waits for an answer from it.
   heron.kill();
   forgetKey();
+  forgetStartup();
   // WebView2 can stay for many seconds without its app, and keeps its folder until it ends.
   if (webview) spawnSync('taskkill', ['/PID', String(webview), '/T', '/F']);
   await Promise.race([browser?.close().catch(() => {}), wait(3000)]);

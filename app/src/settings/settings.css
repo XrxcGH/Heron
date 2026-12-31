@@ -70,9 +70,10 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  /* As high as with its Reset button, which one row does not have. */
+  min-height: var(--control-h-sm);
 }
 .setting-reset {
-  min-height: 24px;
   padding: 0 var(--space-2);
   font-size: var(--t-hint);
 }
@@ -140,6 +141,16 @@
 .updates-now p {
   margin: 0;
 }
+/* The same width for each thing it says, so nothing moves when the words change. */
+.updates-now .btn {
+  justify-content: center;
+  min-width: 11em;
+}
+.stacked .updates,
+.stacked .updates-now {
+  justify-items: start;
+  justify-content: start;
+}
 /* Below the text, so long words must not push the choice to the right. */
 @media (max-width: 760px) {
   .updates {
@@ -200,6 +211,7 @@
 }
 .patterns {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--space-1);
 }
 .patterns button {

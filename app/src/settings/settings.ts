@@ -9,7 +9,7 @@ export const FONTS = ['hyperlegible', 'system', 'serif'] as const;
 export const CORNERS = ['square', 'soft', 'round'] as const;
 /** People is always there, because mail from a hidden tab goes to it. */
 export const HIDEABLE_TABS = ['updates', 'newsletters', 'promotions'] as const satisfies Tab[];
-/** How many sample conversations to show. Goes away in Stage 2, with the sample mail. */
+/** How many sample conversations to show. */
 export const SAMPLE_SIZES = [2_000, 100_000] as const;
 /** Whether pictures from the internet show at once. In Spam they always wait for a click. */
 export const PICTURES = ['show', 'ask'] as const;
@@ -39,6 +39,10 @@ export type Settings = {
   sampleSize: (typeof SAMPLE_SIZES)[number];
   /** Whether the person was told that Heron keeps running in the tray. Not a choice, so Settings does not show it. */
   trayExplained: boolean;
+  /** Whether the person answered the offer to start Heron with Windows. Windows itself knows the answer. */
+  startupOffered: boolean;
+  /** The ids of the accounts whose folders are put away. Not a row in Settings. */
+  closedAccounts: string[];
 };
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -56,6 +60,8 @@ export const DEFAULT_SETTINGS: Settings = {
   layout: DEFAULT_LAYOUT,
   sampleSize: 2_000,
   trayExplained: false,
+  startupOffered: false,
+  closedAccounts: [],
 };
 
 const KEY = 'heron.settings';
@@ -104,6 +110,8 @@ export function parseSettings(raw: string | null): Settings {
     layout: parseLayout(v.layout),
     sampleSize: oneOf(SAMPLE_SIZES, v.sampleSize, d.sampleSize),
     trayExplained: v.trayExplained === true,
+    startupOffered: v.startupOffered === true,
+    closedAccounts: Array.isArray(v.closedAccounts) ? v.closedAccounts.filter((id) => typeof id === 'string') : d.closedAccounts,
   };
 }
 
