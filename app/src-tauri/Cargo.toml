@@ -29,6 +29,7 @@ tauri-plugin-single-instance = { version = "2", default-features = false }
 tauri-plugin-updater = { version = "2.14", default-features = false, features = ["system-proxy"] }
 tokio = { version = "1", features = ["sync", "time"] }
 url = { version = "2", features = ["serde"] }
+windows-registry = "0.101"
 
 [dev-dependencies]
 base64 = "0.22"

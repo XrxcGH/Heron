@@ -25,7 +25,7 @@ import type { LinkQuestion } from './reading/frames';
 import { LinkDialog } from './reading/LinkDialog';
 import { ReadingPane } from './reading/ReadingPane';
 import { useUpdates } from './updates/updates';
-import { frames, quit, setUnread, setWindowMode, storage, tray, type Stored } from './native';
+import { frames, quit, setUnread, setWindowMode, startup, storage, tray, type Stored } from './native';
 import { ROWS, type RowId } from './settings/rows';
 import { DENSITIES, keepSame, loadSettings, MODES, saveSettings, watchSettings, type Settings } from './settings/settings';
 import { SettingsPage } from './settings/SettingsPage';
@@ -35,6 +35,7 @@ import { Menu, type MenuItem } from './shell/Menu';
 import { PANE_NAMES, PaneFrame } from './shell/PaneFrame';
 import { SearchBox } from './shell/SearchBox';
 import { Splitter } from './shell/Splitter';
+import { StartupDialog } from './shell/StartupDialog';
 import { answered, StorageDialog } from './shell/StorageDialog';
 import { TrayDialog } from './shell/TrayDialog';
 import { applyTheme, MODE_COLORS, modeOf } from './theme/applyTheme';
@@ -112,12 +113,18 @@ export function App() {
   const [help, setHelp] = useState<HelpTopic | null>(null);
   const [question, setQuestion] = useState<LinkQuestion | null>(null);
   useEffect(() => frames?.onQuestion(setQuestion), []);
-  const [stored, setStored] = useState<Stored>({ is: 'ready' });
+  /** `null` until the app has answered. */
+  const [stored, setStored] = useState<Stored | null>(null);
   useEffect(() => void (storage && answered(storage.open()).then(setStored)), []);
   /** Whether the window waits to close until the person knows about the tray. */
   const [closing, setClosing] = useState(false);
   useEffect(() => tray?.onClosing(() => setClosing(true)), []);
   useEffect(() => tray?.explains(!settings.trayExplained), [settings.trayExplained]);
+  /** Whether Windows does not start Heron, as far as the offer to do that has to know. */
+  const [startsNot, setStartsNot] = useState(false);
+  useEffect(() => void (startup && !settings.startupOffered && startup.isOn().then((on) => setStartsNot(!on), () => {})), []);
+  /** Never on top of another dialog. */
+  const offers = startsNot && !settings.startupOffered && stored?.is === 'ready' && !closing && help === null && question === null;
   const updates = useUpdates(settings.updates);
   const [size, pageRef] = useSize();
   /** The setting that Settings opens at. */
@@ -234,7 +241,7 @@ export function App() {
     if (event.ctrlKey && event.key.toLowerCase() === 'f') {
       event.preventDefault();
       document.getElementById('search')?.focus();
-    } else if (event.key === 'Escape' && !event.defaultPrevented && reading && page === 'mail' && help === null && question === null && !closing && stored.is === 'ready') backToList();
+    } else if (event.key === 'Escape' && !event.defaultPrevented && reading && page === 'mail' && help === null && question === null && !closing && !offers && (stored === null || stored.is === 'ready')) backToList();
   }
 
   // Keys work even when nothing in the page has focus.
@@ -312,7 +319,7 @@ export function App() {
       { id: 'settings', title: 'Settings', group: 'Command', keywords: 'options preferences', run: () => openSettings(null) },
       { id: 'keys', title: 'Keyboard shortcuts', group: 'Command', keywords: 'help keys', run: () => setHelp('keys') },
       { id: 'about', title: 'About Heron', group: 'Command', keywords: 'help version license', run: () => setHelp('about') },
-      ...(Object.keys(ROWS) as RowId[]).map((id): Command => ({ id: `row-${id}`, title: ROWS[id].title, group: 'Setting', keywords: ROWS[id].words, run: () => openSettings(id) })),
+      ...(Object.keys(ROWS) as RowId[]).filter((id) => startup || id !== 'startup').map((id): Command => ({ id: `row-${id}`, title: ROWS[id].title, group: 'Setting', keywords: ROWS[id].words, run: () => openSettings(id) })),
       ...MODES.map((mode): Command => ({ id: mode, title: `Mode: ${capital(mode)}`, group: 'Setting', keywords: 'theme appearance', run: () => change({ mode }) })),
       ...DENSITIES.map((density): Command => ({ id: density, title: `Density: ${capital(density)}`, group: 'Setting', keywords: 'spacing rows', run: () => change({ density }) })),
       ...['all', ...box.accounts.map((a) => a.id)].flatMap((account) =>
@@ -583,7 +590,8 @@ export function App() {
         <span>{conversations.length.toLocaleString('en-US')} conversations</span>
       </footer>
       {question && frames && <LinkDialog question={question} onOpen={frames.open} onClose={() => setQuestion(null)} />}
-      {stored.is !== 'ready' && <StorageDialog stored={stored} onChange={setStored} />}
+      {stored && stored.is !== 'ready' && <StorageDialog stored={stored} onChange={setStored} />}
+      {offers && <StartupDialog onDone={() => change({ startupOffered: true })} />}
       {closing && tray && quit && (
         <TrayDialog
           onShown={tray.explained}

@@ -1,6 +1,6 @@
 //! Keeps Heron up to date from its releases on GitHub. The window asks for each step, and cannot choose where an update comes from.
 
-use crate::tray;
+use crate::{startup, tray};
 use heron_net::updates::{is_from_github, is_release, list, update_client};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -157,6 +157,7 @@ impl Source {
         let updater = app
             .updater_builder()
             .pubkey(&self.key)
+            .installer_arg(startup::SHOWN)
             .configure_client(move |client| update_client(client, allowed))
             .build()?;
         // The updater would read a list of any size.
@@ -510,7 +511,10 @@ pub async fn download_update(app: AppHandle, updates: State<'_, Updates>) -> Res
 #[tauri::command(async)]
 pub fn restart_to_update(app: AppHandle, updates: State<Updates>) {
     // The updater has hidden the window and the tray icon by the time that an installer fails.
-    updates.restart(Ready::install, || app.restart());
+    updates.restart(Ready::install, || {
+        startup::show_after_restart();
+        app.restart()
+    });
 }
 
 /// Stops Heron, and lets an update that is ready install itself. When Windows shuts down, this does not run, so nothing is installed.

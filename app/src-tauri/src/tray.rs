@@ -235,6 +235,13 @@ pub fn hide(app: &AppHandle) -> bool {
     window.is_some_and(|window| app.state::<Tray>().hide(&window).is_ok())
 }
 
+/// Leaves a window that was made hidden as a closed one is. It shows when nothing could bring it back.
+pub fn start_hidden(app: &AppHandle) {
+    if app.tray_by_id(ID).is_none() || !hide(app) {
+        show(app);
+    }
+}
+
 /// Closing the window only hides it, so mail keeps arriving.
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
     let app = window.app_handle();

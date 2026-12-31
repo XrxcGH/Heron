@@ -12,6 +12,7 @@ const app = vi.hoisted(() => ({
   restart: vi.fn(),
 }));
 vi.mock('../native', () => ({
+  startup: null,
   frames: null,
   quit: null,
   setUnread: () => {},

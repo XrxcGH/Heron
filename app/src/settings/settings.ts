@@ -39,6 +39,8 @@ export type Settings = {
   sampleSize: (typeof SAMPLE_SIZES)[number];
   /** Whether the person was told that Heron keeps running in the tray. Not a choice, so Settings does not show it. */
   trayExplained: boolean;
+  /** Whether the person answered the offer to start Heron with Windows. Windows itself knows the answer. */
+  startupOffered: boolean;
 };
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -56,6 +58,7 @@ export const DEFAULT_SETTINGS: Settings = {
   layout: DEFAULT_LAYOUT,
   sampleSize: 2_000,
   trayExplained: false,
+  startupOffered: false,
 };
 
 const KEY = 'heron.settings';
@@ -104,6 +107,7 @@ export function parseSettings(raw: string | null): Settings {
     layout: parseLayout(v.layout),
     sampleSize: oneOf(SAMPLE_SIZES, v.sampleSize, d.sampleSize),
     trayExplained: v.trayExplained === true,
+    startupOffered: v.startupOffered === true,
   };
 }
 

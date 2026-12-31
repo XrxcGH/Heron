@@ -34,6 +34,8 @@ function standIn(document_) {
       if (command === 'show_message') return { id: ++id, address: document_, links: ['https://example.net/plan'], waiting: !values.pictures, plain: false };
       if (command === 'choose_updates') return { is: 'unknown' };
       if (command === 'open_mail') return JSON.parse(sessionStorage.getItem('ui-audit-stored') ?? '{"is":"ready"}');
+      // On, so that the offer to turn it on does not cover the other states.
+      if (command === 'starts_with_windows') return sessionStorage.getItem('ui-audit-startup') !== 'off';
       if (command === 'plugin:event|listen') heard.set(values.event, calls[values.handler]);
       return 0;
     },
@@ -49,6 +51,7 @@ function standIn(document_) {
 const STORED = [
   { is: 'unreadable' },
   { is: 'keyMissing' },
+  { is: 'keyDamaged' },
   { is: 'aside', folders: [`C:\\Users\\Public\\${'com.example.heron.'.repeat(6)}\\mail\\Damaged mail 1`] },
   { is: 'failed', reason: 'Access is denied.' },
 ];
@@ -197,6 +200,15 @@ async function frameStates(page, open, state) {
     await state(`dialog: stored mail ${stored.is}`);
   }
   await page.evaluate(() => sessionStorage.removeItem('ui-audit-stored'));
+  await page.evaluate(() => sessionStorage.setItem('ui-audit-startup', 'off'));
+  await open();
+  await page.getByRole('dialog', { name: 'Start Heron with Windows?' }).waitFor();
+  await state('dialog: start with Windows');
+  await page.evaluate(() => sessionStorage.removeItem('ui-audit-startup'));
+  await open();
+  await openSettings(page);
+  await page.getByRole('radiogroup', { name: 'Start with Windows' }).scrollIntoViewIfNeeded();
+  await state('settings: start with Windows');
   // An update, in the status bar and in Settings.
   await open();
   const update = (is) => page.evaluate((progress) => window.__tell('update', progress), { is, version: '10.20.30-beta.40' });

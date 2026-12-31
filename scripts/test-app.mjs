@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createSocket } from 'node:dgram';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { chromium } from 'playwright';
 
 const app = process.argv[2] ?? 'target/debug/heron.exe';
@@ -95,7 +95,15 @@ writeFileSync(join(mail, 'heron.db'), damaged);
 /** A key that an earlier run left behind. cmdkey reads its command line as it is. */
 const forgetKey = () => spawnSync('cmdkey', ['/delete:"Heron test: Database key"'], { windowsVerbatimArguments: true });
 forgetKey();
-const heron = spawn(app, { env: { ...process.env, HERON_TEST_FOLDER: mail, WEBVIEW2_USER_DATA_FOLDER: data, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${debugPort}` }, stdio: 'inherit' });
+const RUN = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
+/** What Windows would start, under the name that the app uses in this test. */
+const startsWithWindows = () => spawnSync('reg', ['query', RUN, '/v', 'Heron test'], { encoding: 'utf8' });
+const forgetStartup = () => {
+  for (const key of [RUN, RUN.replace('\\Run', '\\Explorer\\StartupApproved\\Run')]) spawnSync('reg', ['delete', key, '/v', 'Heron test', '/f']);
+};
+forgetStartup();
+// As Windows starts it, without a window. The damaged mail makes it show the window by itself.
+const heron = spawn(app, ['--hidden'], { env: { ...process.env, HERON_TEST_FOLDER: mail, WEBVIEW2_USER_DATA_FOLDER: data, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${debugPort}` }, stdio: 'inherit' });
 let browser;
 /** The process of WebView2 that this test started. */
 let webview;
@@ -127,6 +135,19 @@ try {
   assert.ok(existsSync(join(mail, 'heron.db')), 'there is no new database');
   await moved.getByRole('button', { name: 'Continue' }).click();
   await moved.waitFor({ state: 'detached' });
+
+  step = 'start with Windows';
+  const offer = page.getByRole('dialog', { name: 'Start Heron with Windows?' });
+  await offer.waitFor();
+  assert.notEqual(startsWithWindows().status, 0, 'Heron starts with Windows before the person chose that');
+  await offer.getByRole('button', { name: 'Start with Windows' }).click();
+  await offer.waitFor({ state: 'detached' });
+  const written = startsWithWindows().stdout.toLowerCase();
+  assert.ok(written.includes(`"${resolve(app)}" --hidden`.toLowerCase()), `Windows was told to start something else: ${written}`);
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('radiogroup', { name: 'Start with Windows' }).getByRole('radio', { name: 'Off' }).click();
+  await until('Windows to forget Heron', () => startsWithWindows().status !== 0);
+  await page.getByRole('button', { name: 'Back to mail' }).click();
 
   step = 'read how WebView2 was started';
   const command = execFileSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like '*${debugPort}*' -and $_.CommandLine -notlike '*--type=*' } | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`], { encoding: 'utf8', timeout: 30_000 });
@@ -279,7 +300,7 @@ try {
         [void][Test.Win]::GetWindowThreadProcessId($window, [ref]$process); [void][Test.Win]::GetWindowText($window, $title, 99)
         if ($process -eq ${heron.pid} -and "$title" -eq 'Heron') { ${then} }; $true }, [IntPtr]::Zero)`], { encoding: 'utf8', timeout: 30_000 }).trim();
   const shows = () => theWindow('[Console]::WriteLine([Test.Win]::IsWindowVisible($window))') === 'True';
-  assert.ok(shows(), 'the window does not show at first');
+  assert.ok(shows(), 'the window stayed hidden although something is wrong with the mail');
   const send = (message, value) => theWindow(`[void][Test.Win]::PostMessage($window, ${message}, [IntPtr]${value}, [IntPtr]::Zero)`);
   // The message that the close button sends.
   const close = () => send(0x10, 0);
@@ -320,6 +341,10 @@ try {
   assert.equal(heron.exitCode, null, 'closing the window stopped Heron');
   await wait(500);
   assert.equal(await drawn(), 0, 'the page draws while nobody can see it');
+  step = 'start Heron again as Windows does';
+  assert.equal(spawnSync(app, ['--hidden'], { timeout: 20_000 }).status, 0, 'a second start did not end by itself');
+  await wait(1000);
+  assert.ok(!shows(), 'a second start with Windows opened the window');
   step = 'start Heron again';
   await startAgain();
   step = 'minimize the window';
@@ -336,7 +361,7 @@ try {
   await startAgain();
   step = 'close the window while the page is busy';
   await ask(() => {
-    localStorage.setItem('heron.settings', JSON.stringify({ trayExplained: false }));
+    localStorage.setItem('heron.settings', JSON.stringify({ trayExplained: false, startupOffered: true }));
     setTimeout(() => location.reload(), 100);
   });
   await wait(1500);
@@ -370,6 +395,7 @@ try {
   // First the app: closing the connection waits for an answer from it.
   heron.kill();
   forgetKey();
+  forgetStartup();
   // WebView2 can stay for many seconds without its app, and keeps its folder until it ends.
   if (webview) spawnSync('taskkill', ['/PID', String(webview), '/T', '/F']);
   await Promise.race([browser?.close().catch(() => {}), wait(3000)]);

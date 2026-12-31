@@ -1,7 +1,7 @@
 import type { Settings } from './settings';
 
 /** One row of the Settings page. The search box in the window finds the same titles and words. */
-export type RowId = Exclude<keyof Settings, 'trayExplained'>;
+export type RowId = Exclude<keyof Settings, 'trayExplained' | 'startupOffered'> | 'startup';
 
 export const ROWS: Record<RowId, { title: string; about: string; words: string }> = {
   mode: {
@@ -53,6 +53,11 @@ export const ROWS: Record<RowId, { title: string; about: string; words: string }
     title: 'Pictures in messages',
     about: 'Loading a picture can tell the sender that you opened a message. In Spam, Heron always asks first.',
     words: 'images remote tracking privacy load block',
+  },
+  startup: {
+    title: 'Start with Windows',
+    about: 'Heron has to be running to do its work on time. Started by Windows, it stays in the tray beside the clock without a window.',
+    words: 'startup boot sign in launch tray background',
   },
   updates: {
     title: 'Updates',

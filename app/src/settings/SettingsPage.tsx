@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { defaultLook, PATTERNS, type AccountMarks } from '../mail/marks';
 import type { Account, Tab } from '../mail/types';
+import { startup } from '../native';
 import { Icon } from '../shell/Icon';
 import type { UpdateState } from '../updates/updates';
 import { ACCENTS } from '../theme/color';
@@ -211,6 +212,7 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
             />
           ),
         },
+        ...(startup ? [{ id: 'startup' as const, control: <Startup /> }] : []),
         {
           id: 'updates',
           control: (
@@ -275,25 +277,29 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
             <h2>{group.name}</h2>
             {group.rows.map((row) => {
               const { title, about } = ROWS[row.id];
-              const changed = !same(settings[row.id], DEFAULT_SETTINGS[row.id]);
+              // Windows holds this one, so it has no default to go back to.
+              const id = row.id === 'startup' ? null : row.id;
+              const changed = id !== null && !same(settings[id], DEFAULT_SETTINGS[id]);
               return (
                 <div key={row.id} data-row={row.id} tabIndex={-1} className={`setting${row.stacked ? ' stacked' : ''}`}>
                   <div className="setting-text">
                     <div className="setting-title">
                       <h3>{title}</h3>
-                      <button
-                        type="button"
-                        className="btn ghost setting-reset"
-                        aria-label={`Reset ${title.toLowerCase()}`}
-                        // Kept in place, so nothing moves when a setting changes.
-                        style={{ visibility: changed ? 'visible' : 'hidden' }}
-                        onClick={() => {
-                          flushSync(() => onChange({ [row.id]: DEFAULT_SETTINGS[row.id] }));
-                          focusRow(row.id);
-                        }}
-                      >
-                        Reset
-                      </button>
+                      {id && (
+                        <button
+                          type="button"
+                          className="btn ghost setting-reset"
+                          aria-label={`Reset ${title.toLowerCase()}`}
+                          // Kept in place, so nothing moves when a setting changes.
+                          style={{ visibility: changed ? 'visible' : 'hidden' }}
+                          onClick={() => {
+                            flushSync(() => onChange({ [id]: DEFAULT_SETTINGS[id] }));
+                            focusRow(row.id);
+                          }}
+                        >
+                          Reset
+                        </button>
+                      )}
                     </div>
                     <p>{about}</p>
                   </div>
@@ -313,7 +319,7 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
                 type="button"
                 className="btn"
                 onClick={() => {
-                  onChange({ ...DEFAULT_SETTINGS, trayExplained: settings.trayExplained });
+                  onChange({ ...DEFAULT_SETTINGS, trayExplained: settings.trayExplained, startupOffered: settings.startupOffered });
                   ask(false);
                 }}
               >
@@ -331,6 +337,37 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
         </div>
       </div>
     </main>
+  );
+}
+
+/** Shows what Windows will do, which Task Manager can change too. */
+function Startup() {
+  const [on, setOn] = useState<boolean | null>(null);
+  const [refused, setRefused] = useState(false);
+  const read = () => startup!.isOn().then(setOn, () => setOn(null));
+  useEffect(() => {
+    void read();
+    window.addEventListener('focus', read);
+    return () => window.removeEventListener('focus', read);
+  }, []);
+  const options: string[] = ['On', 'Off'];
+  return (
+    <div className="updates">
+      <Choice
+        label="Start with Windows"
+        options={options}
+        value={on === null ? '' : on ? 'On' : 'Off'}
+        name={(option) => option}
+        onChange={(option) => {
+          setRefused(false);
+          void startup!
+            .set(option === 'On')
+            .catch(() => setRefused(true))
+            .then(read);
+        }}
+      />
+      <p role="status">{refused && 'Windows did not let Heron change this.'}</p>
+    </div>
   );
 }
 

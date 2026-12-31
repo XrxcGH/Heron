@@ -1,0 +1,152 @@
+//! Starts Heron with Windows, if the person wants that. The registry is the only place that knows it.
+
+use crate::storage;
+use std::{env, ffi::OsStr, path::Path};
+use windows_registry::{Key, Result, CURRENT_USER};
+
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// Where Task Manager notes what it turned off. An odd first byte means off.
+const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+/// Windows starts Heron with this, so that no window opens.
+const HIDDEN: &str = "--hidden";
+/// After a restart that the person asked for, the window shows. The installer of an update passes on the arguments of the Heron that ran, so
+/// this one takes back HIDDEN.
+pub const SHOWN: &str = "--shown";
+/// The same for a restart of Heron by itself, which cannot add an argument.
+const SHOWN_VARIABLE: &str = "HERON_SHOWN";
+
+/// Whether these arguments ask for no window.
+pub fn asks_hidden<T: AsRef<OsStr>>(args: impl IntoIterator<Item = T>) -> bool {
+    let mut hidden = false;
+    for arg in args {
+        if arg.as_ref() == SHOWN {
+            return false;
+        }
+        hidden |= arg.as_ref() == HIDDEN;
+    }
+    hidden
+}
+
+/// Whether this Heron starts without its window.
+pub fn starts_hidden() -> bool {
+    env::var_os(SHOWN_VARIABLE).is_none() && asks_hidden(env::args_os())
+}
+
+/// Before Heron starts itself again, so that the new one shows its window.
+pub fn show_after_restart() {
+    env::set_var(SHOWN_VARIABLE, "1");
+}
+
+fn is_on(user: &Key, name: &str) -> bool {
+    let listed = user.open(RUN).and_then(|run| run.get_string(name)).is_ok();
+    let turned_off = user
+        .open(APPROVED)
+        .and_then(|approved| approved.get_value(name))
+        .is_ok_and(|value| value.first().is_some_and(|first| first % 2 == 1));
+    listed && !turned_off
+}
+
+fn set(user: &Key, name: &str, exe: &Path, on: bool) -> Result<()> {
+    if !on {
+        return remove(user, RUN, name);
+    }
+    user.create(RUN)?
+        .set_string(name, format!("\"{}\" {HIDDEN}", exe.display()))?;
+    remove(user, APPROVED, name)
+}
+
+/// A value or a key that is not there is fine.
+fn remove(user: &Key, path: &str, name: &str) -> Result<()> {
+    // ERROR_FILE_NOT_FOUND, as an HRESULT.
+    const NOT_THERE: i32 = 0x8007_0002_u32 as i32;
+    let done = user
+        .options()
+        .read()
+        .write()
+        .open(path)
+        .and_then(|key| key.remove_value(name));
+    match done {
+        Err(error) if error.code().0 == NOT_THERE => Ok(()),
+        done => done,
+    }
+}
+
+#[tauri::command]
+pub fn starts_with_windows() -> bool {
+    is_on(CURRENT_USER, storage::name())
+}
+
+#[tauri::command]
+pub fn set_start_with_windows(on: bool) -> std::result::Result<(), String> {
+    let exe = env::current_exe().map_err(|error| error.to_string())?;
+    set(CURRENT_USER, storage::name(), &exe, on).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key of one test, in place of the whole of the person's own. It goes away, also after a failure.
+    struct User {
+        path: String,
+        key: Key,
+    }
+
+    impl User {
+        fn new(test: &str) -> User {
+            let path = format!(r"Software\Heron unit test {} {test}", std::process::id());
+            let key = CURRENT_USER.create(&path).unwrap();
+            User { path, key }
+        }
+    }
+
+    impl Drop for User {
+        fn drop(&mut self) {
+            let _ = CURRENT_USER.remove_tree(&self.path);
+        }
+    }
+
+    const EXE: &str = r"C:\Users\Public\Heron test\heron.exe";
+
+    #[test]
+    fn turning_on_and_off_writes_and_removes_the_value() {
+        let user = User::new("on and off");
+        assert!(!is_on(&user.key, "Heron"));
+        // Nothing to remove is fine.
+        set(&user.key, "Heron", Path::new(EXE), false).unwrap();
+        set(&user.key, "Heron", Path::new(EXE), true).unwrap();
+        assert!(is_on(&user.key, "Heron"));
+        let written = user.key.open(RUN).unwrap().get_string("Heron").unwrap();
+        assert_eq!(written, format!("\"{EXE}\" --hidden"));
+        set(&user.key, "Heron", Path::new(EXE), false).unwrap();
+        assert!(!is_on(&user.key, "Heron"));
+        assert!(user.key.open(RUN).unwrap().get_string("Heron").is_err());
+    }
+
+    #[test]
+    fn what_task_manager_turned_off_is_off_until_turned_on_here() {
+        let user = User::new("task manager");
+        set(&user.key, "Heron", Path::new(EXE), true).unwrap();
+        let approved = user.key.create(APPROVED).unwrap();
+        let note = |first: u8| {
+            approved
+                .set_bytes("Heron", windows_registry::Type::Bytes, &[first, 0, 0, 0])
+                .unwrap();
+        };
+        note(2);
+        assert!(is_on(&user.key, "Heron"));
+        note(3);
+        assert!(!is_on(&user.key, "Heron"));
+        set(&user.key, "Heron", Path::new(EXE), true).unwrap();
+        assert!(is_on(&user.key, "Heron"));
+        assert!(approved.get_value("Heron").is_err());
+    }
+
+    #[test]
+    fn only_a_start_with_windows_has_no_window() {
+        assert!(asks_hidden(["heron.exe", HIDDEN]));
+        assert!(!asks_hidden(["heron.exe"]));
+        // After the person chose Restart for an update.
+        assert!(!asks_hidden(["heron.exe", HIDDEN, SHOWN]));
+    }
+}
