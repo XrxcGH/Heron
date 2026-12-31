@@ -1398,8 +1398,10 @@ impl Word {
                 let named = |parts| {
                     lead.to
                         .other(&text(parts), Reading::default())
-                        // A part of a name does not say it, as `l.com` beside `paypa`.
-                        .is_some_and(|other| bare(&other) == bare(&site) || site.ends_with(&format!(".{other}")))
+                        // Only with the same owner, because `l.com` beside `paypa` does not say `paypal.com`.
+                        .is_some_and(|other| {
+                            site.ends_with(&other) && psl::domain(site.as_bytes()) == psl::domain(other.as_bytes())
+                        })
                 };
                 if !rest.any(named) {
                     lead.names = Some(site);
