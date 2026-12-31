@@ -23,6 +23,8 @@ pub enum MailError {
     NotKept,
     #[error("the file of the attachment is damaged")]
     Damaged,
+    #[error("there is already an account with this address")]
+    Taken,
     #[error("a message from Gmail needs its conversation id")]
     NoGmailId,
     #[error(transparent)]

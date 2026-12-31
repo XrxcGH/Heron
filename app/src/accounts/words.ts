@@ -40,6 +40,13 @@ export const ONE_SERVER: Words = {
   todo: 'Type the other one below. The help pages of your provider list it.',
 };
 
+export const TAKEN: Words = { what: 'Heron already has this account.', todo: 'To change how it signs in, close this and choose Edit.' };
+
+export const GOOGLE_APP_PASSWORD =
+  'An app password is a separate password for one app. Make one in your Google Account under App passwords. Google offers this only with 2-Step Verification on.';
+
+export const NOT_REMOVED: Words = { what: 'Heron did not finish removing this account.', todo: 'Try again. If it happens again, close Heron and open it again.' };
+
 /** For a call that the app could not do. */
 export const FAILED: Words = { what: 'Heron could not do this.', todo: 'Try again. If it happens again, close Heron and open it again.' };
 

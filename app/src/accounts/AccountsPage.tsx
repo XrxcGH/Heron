@@ -7,7 +7,7 @@ import { EditAccount } from './EditAccount';
 import { Told } from './parts';
 import { RemoveAccount } from './RemoveAccount';
 import type { Account, Accounts } from './source';
-import { FAILED, problemWords } from './words';
+import { FAILED, NOT_REMOVED, problemWords } from './words';
 
 type Open = { is: 'add' } | { is: 'edit' | 'signIn' | 'remove'; account: Account };
 
@@ -68,7 +68,7 @@ export function AccountsPage({ accounts, onClose }: { accounts: Accounts; onClos
         {!!list?.length && (
           <section aria-label="Your accounts">
             {list.map((account) => {
-              const problem = account.problem && problemWords(account.problem);
+              const problem = account.removing ? { what: NOT_REMOVED.what, todo: 'Part of its mail can already be gone from this computer.' } : account.problem && problemWords(account.problem);
               return (
                 <div key={account.id} className="setting stacked">
                   <div className="setting-text">
@@ -83,16 +83,18 @@ export function AccountsPage({ accounts, onClose }: { accounts: Accounts; onClos
                     )}
                   </div>
                   <div className="account-actions">
-                    {problem && account.kind !== 'local' && (
+                    {problem && !account.removing && account.kind !== 'local' && (
                       <button type="button" className="btn" aria-label={`Sign in again to ${account.name}`} onClick={() => setOpen({ is: 'signIn', account })}>
                         Sign in again
                       </button>
                     )}
-                    <button type="button" className="btn" aria-label={`Edit ${account.name}`} onClick={() => setOpen({ is: 'edit', account })}>
-                      Edit
-                    </button>
-                    <button type="button" className="btn" aria-label={`Remove ${account.name}`} onClick={() => setOpen({ is: 'remove', account })}>
-                      Remove
+                    {!account.removing && (
+                      <button type="button" className="btn" aria-label={`Edit ${account.name}`} onClick={() => setOpen({ is: 'edit', account })}>
+                        Edit
+                      </button>
+                    )}
+                    <button type="button" className="btn" aria-label={`${account.removing ? 'Finish removing' : 'Remove'} ${account.name}`} onClick={() => setOpen({ is: 'remove', account })}>
+                      {account.removing ? 'Finish removing' : 'Remove'}
                     </button>
                   </div>
                 </div>
@@ -105,7 +107,7 @@ export function AccountsPage({ accounts, onClose }: { accounts: Accounts; onClos
       {(open?.is === 'edit' || open?.is === 'signIn') && (
         <EditAccount accounts={accounts} account={open.account} signInAgain={open.is === 'signIn'} onSaved={changed} onClose={close} />
       )}
-      {open?.is === 'remove' && <RemoveAccount accounts={accounts} account={open.account} onRemoved={changed} onClose={close} />}
+      {open?.is === 'remove' && <RemoveAccount accounts={accounts} account={open.account} onChanged={changed} onClose={close} />}
     </main>
   );
 }

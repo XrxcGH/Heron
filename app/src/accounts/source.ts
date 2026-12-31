@@ -41,15 +41,17 @@ export type Account = {
   /** Milliseconds since 1970. */
   lastSync: number | null;
   problem: Problem | null;
+  /** The person removed it, but Heron did not finish that. */
+  removing: boolean;
 };
 
 /** The names that the servers expect, and the password for both. A password only goes into a call, and never comes back. */
-export type PasswordSignIn = { servers: Servers; reading: string; sending: string; password: string };
+export type PasswordSignIn = { servers: Servers; reading: string; sending: string; password: string; appPassword: boolean };
 /** With `google`, the app uses the tokens that `googleSignIn` got for this address, and Google's own servers. */
 export type NewAccount = { name: string; address: string } & ({ with: 'password'; signIn: PasswordSignIn } | { with: 'google' });
 export type Change = { name: string; signIn?: PasswordSignIn; google?: true };
 /** How an account signs in now. Never its password. */
-export type Details = { signIn: 'password'; servers: Servers; reading: string; sending: string } | { signIn: 'google' } | { signIn: 'none' };
+export type Details = { signIn: 'password'; servers: Servers; reading: string; sending: string; appPassword: boolean } | { signIn: 'google' } | { signIn: 'none' };
 
 /** A rejected call means that the app itself failed. Its reason is not shown, because it could hold what was sent. */
 export interface Accounts {
@@ -64,7 +66,8 @@ export interface Accounts {
   readGoogleClient(text: string): Promise<SignInError | null>;
   /** Opens the browser. When `signal` aborts, the app stops waiting for the answer. */
   googleSignIn(address: string, signal: AbortSignal): Promise<SignInError | null>;
-  add(account: NewAccount): Promise<void>;
+  /** False when Heron already has an account with this address. */
+  add(account: NewAccount): Promise<boolean>;
   edit(id: string, change: Change): Promise<void>;
   remove(id: string, onProgress: (done: number, total: number) => void): Promise<void>;
 }

@@ -82,6 +82,12 @@ const USUAL_PORT: Record<Side, number> = { reading: 993, sending: 465 };
 const SECURITY: Record<Security, string> = { tls: 'TLS from the start', startTls: 'TLS after connecting (Start TLS)' };
 const SIDE_LIST: Side[] = ['reading', 'sending'];
 
+/** For an account that used the browser before. */
+export const GOOGLE_SERVERS: Servers = {
+  imap: { host: 'imap.gmail.com', port: 993, security: 'tls', login: 'address' },
+  smtp: { host: 'smtp.gmail.com', port: 465, security: 'tls', login: 'address' },
+};
+
 const local = (address: string) => address.slice(0, address.lastIndexOf('@'));
 const nameFor = (login: Login, address: string) => (login === 'address' ? address : login === 'name' ? local(address) : '');
 
@@ -94,15 +100,15 @@ export function draft(server: Server | null, side: Side, address: string, name?:
   };
 }
 
-export function toSignIn(drafts: Drafts, address: string, password: string) {
+export function toSignIn(drafts: Drafts, address: string, password: string, appPassword: boolean) {
   const server = ({ host, port, security, name }: Draft): Server => ({
     host: host.trim(),
     port: Number(port),
     security,
-    login: name === address ? 'address' : name === local(address) ? 'name' : 'other',
+    login: name.trim() === address ? 'address' : name.trim() === local(address) ? 'name' : 'other',
   });
   const servers: Servers = { imap: server(drafts.reading), smtp: server(drafts.sending) };
-  return { servers, reading: drafts.reading.name.trim(), sending: drafts.sending.name.trim(), password };
+  return { servers, reading: drafts.reading.name.trim(), sending: drafts.sending.name.trim(), password, appPassword };
 }
 
 /** What is missing or wrong, by field. */
@@ -111,7 +117,7 @@ export function serverErrors(drafts: Drafts): Record<string, string> {
   for (const side of SIDE_LIST) {
     const { host, port, name } = drafts[side];
     if (!/^[^\s/@]+$/.test(host.trim())) errors[`${side}.host`] = 'Type the name of the server, without spaces.';
-    if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) errors[`${side}.port`] = 'Type a number from 1 to 65535.';
+    if (!/^\d+$/.test(port.trim()) || Number(port) < 1 || Number(port) > 65535) errors[`${side}.port`] = 'Type a number from 1 to 65535.';
     if (!name.trim()) errors[`${side}.name`] = 'Type the name that this server expects.';
   }
   return errors;
@@ -155,7 +161,10 @@ export function ServerList({ drafts, open, errors = {}, failure = null, failureI
           return (
             <div key={side} className="account-server">
               <p>
-                <strong>{SIDES[side]}:</strong> {one.host}, port {one.port}, {SECURITY[one.security]}, signing in as {one.name}
+                <strong>{SIDES[side]}:</strong>{' '}
+                {one.host
+                  ? `${one.host}, port ${one.port}, ${SECURITY[one.security]}, ${one.name ? `signing in as ${one.name}` : 'signing in with a name that you type in the next step'}`
+                  : 'Heron did not find this server. You type it in the next step.'}
               </p>
             </div>
           );
@@ -164,7 +173,8 @@ export function ServerList({ drafts, open, errors = {}, failure = null, failureI
             <legend>{SIDES[side]}</legend>
             <Field label="Server" value={one.host} error={errors[`${side}.host`]} failure={failureAt(failure, open) === side ? failureId : undefined} onChange={(event) => change({ host: event.target.value })} />
             {failureId && <FailureText at={side} failure={failure} open={open} id={failureId} />}
-            <Field label="Port" type="number" min={1} max={65535} value={one.port} error={errors[`${side}.port`]} onChange={(event) => change({ port: event.target.value })} />
+            {/* Not a number field, because the mouse wheel would change it. */}
+            <Field label="Port" inputMode="numeric" value={one.port} error={errors[`${side}.port`]} onChange={(event) => change({ port: event.target.value })} />
             <div className="account-field">
               <label htmlFor={`${id}-${side}`}>Encryption</label>
               <select id={`${id}-${side}`} value={one.security} onChange={(event) => change({ security: event.target.value as Security })}>

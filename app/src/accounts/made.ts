@@ -20,14 +20,16 @@ export const account = (part: Partial<Account> = {}): Account => ({
   kind: 'imap',
   lastSync: Date.UTC(2026, 0, 5, 12),
   problem: null,
+  removing: false,
   ...part,
 });
 
-export const details: Details = {
+export const details: Extract<Details, { signIn: 'password' }> = {
   signIn: 'password',
   servers: { imap: server('imap.example.com'), smtp: server('smtp.example.com', 465) },
   reading: 'ana@example.com',
   sending: 'ana@example.com',
+  appPassword: false,
 };
 
 export function made(list: Account[] = []) {
@@ -39,7 +41,7 @@ export function made(list: Account[] = []) {
     hasGoogleClient: vi.fn<Accounts['hasGoogleClient']>(async () => true),
     readGoogleClient: vi.fn<Accounts['readGoogleClient']>(async () => null),
     googleSignIn: vi.fn<Accounts['googleSignIn']>(async () => null),
-    add: vi.fn<Accounts['add']>(async () => {}),
+    add: vi.fn<Accounts['add']>(async () => true),
     edit: vi.fn<Accounts['edit']>(async () => {}),
     remove: vi.fn<Accounts['remove']>(async () => {}),
   };

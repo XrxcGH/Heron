@@ -11,8 +11,8 @@ const NEEDS_FILE: SignInError[] = ['clientFile', 'noSecret', 'unknownClient'];
 type Props = {
   accounts: Accounts;
   address: string;
-  /** Stores what the sign-in gave. */
-  onSignedIn(): Promise<void>;
+  /** Stores what the sign-in gave. Returns what is wrong, if it is known. */
+  onSignedIn(): Promise<Words | null>;
 };
 
 /** Signing in with Google in the browser, and the client file that this needs. */
@@ -65,7 +65,7 @@ export function Google({ accounts, address, onSignedIn }: Props) {
         fileField.current?.focus();
       } else {
         setState('saving');
-        await onSignedIn();
+        setFailure(await onSignedIn());
       }
     } catch {
       if (stop.signal.aborted) return;

@@ -4,9 +4,9 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { render, settle, unmount } from '../test/render';
 import { AccountsPage } from './AccountsPage';
-import { account, found, made, server } from './made';
+import { account, details, found, made, server } from './made';
 import type { CheckError, SignInError } from './source';
-import { CHECK, NO_SERVERS, SIGN_IN } from './words';
+import { CHECK, NO_SERVERS, NOT_REMOVED, SIGN_IN, TAKEN } from './words';
 
 beforeEach(async () => {
   await page.viewport(1280, 800);
@@ -72,7 +72,7 @@ it('adds an account with a password, after showing the servers', async () => {
   await userEvent.keyboard('{Enter}');
   await settle();
   expect(title()).toBe('Account added');
-  const sent = { servers: { imap: server('imap.example.com'), smtp: server('smtp.example.com', 465) }, reading: 'ana@example.com', sending: 'ana@example.com', password: 'made-up' };
+  const sent = { servers: { imap: server('imap.example.com'), smtp: server('smtp.example.com', 465) }, reading: 'ana@example.com', sending: 'ana@example.com', password: 'made-up', appPassword: false };
   expect(app.check).toHaveBeenCalledExactlyOnceWith(sent);
   expect(app.add).toHaveBeenCalledExactlyOnceWith({ name: 'Studio', address: 'ana@example.com', with: 'password', signIn: sent });
   expect(label()).toBe('Done');
@@ -265,7 +265,7 @@ it('takes an app password for Google instead', async () => {
   expect(text()).toContain('App passwords');
   await type('App password', 'made-up');
   await press('Sign in and add');
-  expect(app.add).toHaveBeenCalledWith(expect.objectContaining({ with: 'password' }));
+  expect(app.add).toHaveBeenCalledWith(expect.objectContaining({ with: 'password', signIn: expect.objectContaining({ appPassword: true }) }));
 });
 
 it('says what an app password is', async () => {
@@ -454,4 +454,111 @@ it('refuses an address that it already has', async () => {
   expect(app.findServers).not.toHaveBeenCalled();
   expect(text()).toContain('Heron already has this account.');
   expect(label()).toBe('Email address');
+});
+
+it('says so when the app already has the address, before the list has loaded', async () => {
+  const app = made([account()]);
+  app.list.mockReturnValue(new Promise(() => {}));
+  app.add.mockResolvedValue(false);
+  await lookUp(app);
+  await type('Password', 'made-up');
+  await press('Sign in and add');
+  expect(page.getByRole('alert').element().textContent).toBe(TAKEN.what + TAKEN.todo);
+  await press('Cancel');
+  app.findServers.mockResolvedValue([found({ signIn: 'google' })]);
+  await press('Add account');
+  await type('Account name', 'Studio');
+  await type('Email address', 'ana@example.com');
+  await press('Find servers');
+  await press('Sign in with Google');
+  expect(page.getByRole('alert').element().textContent).toBe(TAKEN.what + TAKEN.todo);
+});
+
+it('says which server it did not find, and which name is missing', async () => {
+  const app = made();
+  app.findServers.mockResolvedValue([found({ confirm: true, imap: { ...server('imap.example.com'), login: 'other' }, smtp: null })]);
+  await lookUp(app);
+  expect(title()).toBe('Check these servers');
+  expect(text()).toContain('imap.example.com, port 993, TLS from the start, signing in with a name that you type in the next step');
+  expect(text()).toContain('Sending mail: Heron did not find this server. You type it in the next step.');
+  expect(text()).not.toContain('465');
+  await press('Use these servers');
+  expect(dialog()!.querySelectorAll('fieldset')).toHaveLength(2);
+});
+
+it('keeps the port when the mouse wheel turns, and takes spaces around what was typed', async () => {
+  const app = await lookUp();
+  await press('Change servers');
+  const inputs = dialog()!.querySelectorAll<HTMLInputElement>('fieldset input');
+  expect(inputs[1]!.type).toBe('text');
+  await userEvent.fill(inputs[1]!, ' 143 ');
+  await userEvent.fill(inputs[2]!, 'ana@example.com ');
+  await userEvent.fill(inputs[5]!, ' ana');
+  await type('Password', 'made-up');
+  await press('Sign in and add');
+  const servers = { imap: server('imap.example.com', 143), smtp: { ...server('smtp.example.com', 465), login: 'name' } };
+  expect(app.check).toHaveBeenCalledExactlyOnceWith({ servers, reading: 'ana@example.com', sending: 'ana', password: 'made-up', appPassword: false });
+});
+
+it('changes a Google account from the browser to an app password', async () => {
+  const app = made([account({ kind: 'gmail' })]);
+  app.details.mockResolvedValue({ signIn: 'google' });
+  await start(app);
+  await press('Edit Studio');
+  await press('Use an app password');
+  expect(label()).toBe('App password');
+  expect(text()).toContain('2-Step Verification');
+  expect(text()).not.toContain('Leave the password empty');
+  await press('Save changes');
+  expect(text()).toContain('Type the password');
+  expect(app.edit).not.toHaveBeenCalled();
+  await type('App password', 'made-up');
+  await press('Save changes');
+  const servers = { imap: server('imap.gmail.com'), smtp: server('smtp.gmail.com', 465) };
+  const signIn = { servers, reading: 'ana@example.com', sending: 'ana@example.com', password: 'made-up', appPassword: true };
+  expect(app.edit).toHaveBeenCalledExactlyOnceWith('1', { name: 'Studio', signIn });
+});
+
+it('changes a Google account from an app password to the browser', async () => {
+  const app = await start(made([account({ kind: 'gmail' })]));
+  await press('Edit Studio');
+  await expect.element(page.getByLabelText('App password', { exact: true })).toBeVisible();
+  await press('Sign in with the browser instead');
+  expect(dialog()!.querySelector('input[type="password"]')).toBe(null);
+  await press('Sign in with Google');
+  expect(app.edit).toHaveBeenCalledExactlyOnceWith('1', { name: 'Studio', google: true });
+});
+
+it('offers no browser sign-in for other accounts, and asks for the kind of password that they were added with', async () => {
+  const app = made([account()]);
+  app.details.mockResolvedValue({ ...details, appPassword: true });
+  await start(app);
+  await press('Edit Studio');
+  await expect.element(page.getByLabelText('App password', { exact: true })).toBeVisible();
+  expect(text()).not.toContain('browser');
+});
+
+it('says that mail can be gone when a removal fails, and finishes it', async () => {
+  const app = made([account()]);
+  app.remove.mockImplementationOnce(async (_, progress) => {
+    app.list.mockResolvedValue([account({ removing: true })]);
+    progress(500, 1000);
+    throw 'no';
+  });
+  await start(app);
+  await press('Remove Studio');
+  await press('Remove account');
+  expect(text()).toContain(NOT_REMOVED.what);
+  expect(text()).toContain('can already be gone');
+  expect(text()).not.toContain('Keep account');
+  await press('Close');
+  expect(text()).toContain(NOT_REMOVED.what);
+  await expect.element(button('Edit Studio')).not.toBeInTheDocument();
+  await press('Finish removing Studio');
+  expect(title()).toBe('Finish removing Studio?');
+  expect(text()).toContain('can already be gone');
+  app.list.mockResolvedValue([]);
+  await press('Remove account');
+  expect(dialog()).toBe(null);
+  expect(text()).toContain('No accounts yet');
 });

@@ -157,7 +157,7 @@ try {
   // Without the page, which would ask a server first.
   await page.evaluate(() => {
     const server = (host, port) => ({ host, port, security: 'tls', login: 'address' });
-    const signIn = { servers: { imap: server('imap.example.com', 993), smtp: server('smtp.example.com', 465) }, reading: 'ana@example.com', sending: 'ana@example.com', password: 'made-up' };
+    const signIn = { servers: { imap: server('imap.example.com', 993), smtp: server('smtp.example.com', 465) }, reading: 'ana@example.com', sending: 'ana@example.com', password: 'made-up', appPassword: false };
     return window.__TAURI_INTERNALS__.invoke('add_account', { account: { name: 'Studio', address: 'ana@example.com', with: 'password', signIn } });
   });
   assert.ok(keepsSignIn(), 'Windows does not have the password');

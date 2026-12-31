@@ -1,6 +1,6 @@
 //! The list of accounts. Their passwords and tokens are never in the database.
 
-use crate::{files::intact, KeyError, MailError, Store};
+use crate::{files::intact, KeyStore, MailError, Secret, Store};
 use rusqlite::params;
 use std::fs;
 
@@ -14,14 +14,21 @@ pub struct Account {
     pub kind: String,
     /// JSON that only the app reads.
     pub servers: String,
+    /// What Windows calls its password or token.
+    pub sign_in: Option<String>,
+    /// The person removed it, and some of its mail can be gone.
+    pub removing: bool,
 }
+
+/// The sign-in of an account is no longer in use.
+const STRAY: &str = "INSERT INTO stray_sign_in SELECT sign_in FROM account WHERE uid = ?1 AND sign_in IS NOT NULL";
 
 impl Store {
     /// In the order in which the person sees them.
     pub fn accounts(&self) -> Result<Vec<Account>, MailError> {
         let accounts = self
             .db
-            .prepare("SELECT uid, name, address, kind, servers FROM account ORDER BY position, id")?
+            .prepare("SELECT uid, name, address, kind, servers, sign_in, removing FROM account ORDER BY position, id")?
             .query_map([], |row| {
                 Ok(Account {
                     uid: row.get(0)?,
@@ -29,6 +36,8 @@ impl Store {
                     address: row.get(2)?,
                     kind: row.get(3)?,
                     servers: row.get(4)?,
+                    sign_in: row.get(5)?,
+                    removing: row.get(6)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -36,23 +45,28 @@ impl Store {
         Ok(accounts)
     }
 
-    /// Adds an account after the others. `keep` stores its sign-in under the uid. If that fails, there is no account.
+    /// Adds an account after the others, with its sign-in in Windows. After an error there is no account.
     pub fn add_account(
         &mut self,
         name: &str,
         address: &str,
         kind: &str,
         servers: &str,
-        keep: impl FnOnce(&str) -> Result<(), KeyError>,
+        keys: &dyn KeyStore,
+        secret: &Secret,
     ) -> Result<(), MailError> {
+        let same = "SELECT EXISTS (SELECT 1 FROM account WHERE address = ?1 COLLATE NOCASE)";
+        if self.db.query_row(same, [address], |row| row.get(0))? {
+            return Err(MailError::Taken);
+        }
+        let sign_in = self.keep_sign_in(keys, secret)?;
         let work = self.db.transaction()?;
-        let uid: String = work.query_row(
-            "INSERT INTO account (position, name, address, kind, servers)
-             SELECT coalesce(max(position), 0) + 1, ?1, ?2, ?3, ?4 FROM account RETURNING uid",
-            [name, address, kind, servers],
-            |row| row.get(0),
+        work.execute(
+            "INSERT INTO account (position, name, address, kind, servers, sign_in)
+             SELECT coalesce(max(position), 0) + 1, ?1, ?2, ?3, ?4, ?5 FROM account",
+            params![name, address, kind, servers, sign_in],
         )?;
-        keep(&uid)?;
+        work.execute("DELETE FROM stray_sign_in WHERE name = ?1", [&sign_in])?;
         Ok(work.commit()?)
     }
 
@@ -61,26 +75,64 @@ impl Store {
         found(self.db.execute(sql, [uid, name])?)
     }
 
-    /// Changes how an account signs in. If `keep` fails, nothing changes.
+    /// Changes how an account signs in. After an error, and also when Heron stops at any point, the account has either its old servers with
+    /// its old sign-in, or the new ones with the new one. A mix would send a password to the wrong server.
     pub fn change_account(
         &mut self,
         uid: &str,
         name: &str,
         kind: &str,
         servers: &str,
-        keep: impl FnOnce() -> Result<(), KeyError>,
+        keys: &dyn KeyStore,
+        secret: &Secret,
     ) -> Result<(), MailError> {
+        let sign_in = self.keep_sign_in(keys, secret)?;
         let work = self.db.transaction()?;
-        let sql = "UPDATE account SET name = ?2, kind = ?3, servers = ?4, changed = unixepoch() WHERE uid = ?1";
-        found(work.execute(sql, [uid, name, kind, servers])?)?;
-        keep()?;
-        Ok(work.commit()?)
+        work.execute(STRAY, [uid])?;
+        let sql =
+            "UPDATE account SET name = ?2, kind = ?3, servers = ?4, sign_in = ?5, changed = unixepoch() WHERE uid = ?1";
+        found(work.execute(sql, params![uid, name, kind, servers, sign_in])?)?;
+        work.execute("DELETE FROM stray_sign_in WHERE name = ?1", [&sign_in])?;
+        work.commit()?;
+        // The change is done. If Windows keeps the old one for now, the next start deletes it.
+        let _ = self.forget_sign_ins(keys);
+        Ok(())
+    }
+
+    /// Stores a secret in Windows under a new name. The database has the name first, so a secret that no account gets is found again.
+    fn keep_sign_in(&self, keys: &dyn KeyStore, secret: &Secret) -> Result<String, MailError> {
+        let sql = "INSERT INTO stray_sign_in VALUES ('Sign-in ' || lower(hex(randomblob(16)))) RETURNING name";
+        let name: String = self.db.query_row(sql, [], |row| row.get(0))?;
+        keys.set(&name, secret)?;
+        Ok(name)
+    }
+
+    /// Deletes the sign-ins that no account uses.
+    pub(crate) fn forget_sign_ins(&self, keys: &dyn KeyStore) -> Result<(), MailError> {
+        let names: Vec<String> = self
+            .db
+            .prepare("SELECT name FROM stray_sign_in")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        for name in names {
+            keys.delete(&name)?;
+            self.db.execute("DELETE FROM stray_sign_in WHERE name = ?1", [name])?;
+        }
+        Ok(())
     }
 
     pub fn count_messages(&self, uid: &str) -> Result<usize, MailError> {
         let sql = "SELECT count(*) FROM message WHERE account_id = (SELECT id FROM account WHERE uid = ?1)";
         let count: i64 = self.db.query_row(sql, [uid], |row| row.get(0))?;
         Ok(count as usize)
+    }
+
+    /// Call this before `remove_messages`, so that a removal that stops halfway can be seen.
+    pub fn begin_removing(&mut self, uid: &str) -> Result<(), MailError> {
+        found(
+            self.db
+                .execute("UPDATE account SET removing = 1 WHERE uid = ?1", [uid])?,
+        )
     }
 
     /// Deletes up to `most` messages of an account, with their attachments. Returns how many, which is 0 when none are left.
@@ -114,8 +166,14 @@ impl Store {
     }
 
     /// Deletes an account and everything that is left of it. Call `remove_messages` first until none are left, or their files stay.
-    pub fn remove_account(&mut self, uid: &str) -> Result<(), MailError> {
-        found(self.db.execute("DELETE FROM account WHERE uid = ?1", [uid])?)
+    pub fn remove_account(&mut self, uid: &str, keys: &dyn KeyStore) -> Result<(), MailError> {
+        let work = self.db.transaction()?;
+        work.execute(STRAY, [uid])?;
+        found(work.execute("DELETE FROM account WHERE uid = ?1", [uid])?)?;
+        work.commit()?;
+        // The account is gone. If Windows keeps the sign-in for now, the next start deletes it.
+        let _ = self.forget_sign_ins(keys);
+        Ok(())
     }
 }
 
@@ -129,8 +187,52 @@ fn found(rows: usize) -> Result<(), MailError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Arrived, MemoryKeys, Place};
+    use crate::{Arrived, KeyError, MemoryKeys, Place};
     use heron_core::parse;
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    /// Windows, which can refuse to store or to delete a sign-in.
+    #[derive(Default)]
+    struct Keys {
+        kept: Mutex<BTreeMap<String, Secret>>,
+        no_set: bool,
+        no_delete: bool,
+    }
+
+    impl KeyStore for Keys {
+        fn get(&self, name: &str) -> Result<Option<Secret>, KeyError> {
+            Ok(self.kept.lock().unwrap().get(name).cloned())
+        }
+        fn set(&self, name: &str, value: &Secret) -> Result<(), KeyError> {
+            if self.no_set && name.starts_with("Sign-in ") {
+                return Err(KeyError::Unavailable);
+            }
+            self.kept.lock().unwrap().insert(name.into(), value.clone());
+            Ok(())
+        }
+        fn delete(&self, name: &str) -> Result<(), KeyError> {
+            if self.no_delete {
+                return Err(KeyError::Unavailable);
+            }
+            self.kept.lock().unwrap().remove(name);
+            Ok(())
+        }
+    }
+
+    impl Keys {
+        /// Every sign-in that Windows has.
+        fn sign_ins(&self) -> Vec<String> {
+            let kept = self.kept.lock().unwrap();
+            let sign_ins = kept.iter().filter(|(name, _)| name.starts_with("Sign-in "));
+            sign_ins
+                .map(|(_, secret)| String::from_utf8(secret.bytes().to_vec()).unwrap())
+                .collect()
+        }
+    }
+
+    fn secret(text: &str) -> Secret {
+        Secret::new(text.into())
+    }
 
     fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
@@ -138,15 +240,13 @@ mod tests {
         (dir, store)
     }
 
+    /// With an address made from the name.
     fn add(store: &mut Store, name: &str) -> String {
-        let mut uid = String::new();
+        let address = format!("{name}@example.com");
         store
-            .add_account(name, "ana@example.com", "imap", "{}", |new| {
-                uid = new.into();
-                Ok(())
-            })
+            .add_account(name, &address, "imap", "{}", &MemoryKeys::default(), &secret("made-up"))
             .unwrap();
-        uid
+        store.accounts().unwrap().pop().unwrap().uid
     }
 
     /// Three messages with an attachment each, the last two in one conversation.
@@ -190,39 +290,135 @@ mod tests {
         let (first, second) = (add(&mut store, "Studio"), add(&mut store, "Home"));
         assert_ne!(first, second);
         store.rename_account(&first, "Work").unwrap();
+        let keys = MemoryKeys::default();
         store
-            .change_account(&second, "House", "gmail", r#"{"a":1}"#, || Ok(()))
+            .change_account(&second, "House", "gmail", r#"{"a":1}"#, &keys, &secret("newer"))
             .unwrap();
-        let account = |uid: &str, name: &str, kind: &str, servers: &str| Account {
-            uid: uid.into(),
-            name: name.into(),
-            address: "ana@example.com".into(),
-            kind: kind.into(),
-            servers: servers.into(),
-        };
+        let accounts = store.accounts().unwrap();
+        let seen: Vec<_> = accounts
+            .iter()
+            .map(|one| [&one.uid, &one.name, &one.address, &one.kind, &one.servers].map(String::as_str))
+            .collect();
         let both = [
-            account(&first, "Work", "imap", "{}"),
-            account(&second, "House", "gmail", r#"{"a":1}"#),
+            [first.as_str(), "Work", "Studio@example.com", "imap", "{}"],
+            [second.as_str(), "House", "Home@example.com", "gmail", r#"{"a":1}"#],
         ];
-        assert_eq!(store.accounts().unwrap(), both);
+        assert_eq!(seen, both);
         assert!(matches!(store.rename_account("x", "Work"), Err(MailError::Unknown)));
-        let gone = store.change_account("x", "Work", "imap", "{}", || panic!("there is nothing to keep"));
+        let gone = store.change_account("x", "Work", "imap", "{}", &keys, &secret("newer"));
         assert!(matches!(gone, Err(MailError::Unknown)));
     }
 
     #[test]
-    fn without_its_sign_in_nothing_is_stored() {
+    fn an_address_has_one_account() {
         let (_dir, mut store) = store();
-        let added = store.add_account("Studio", "ana@example.com", "imap", "{}", |_| {
-            Err(KeyError::Unavailable)
-        });
-        assert!(matches!(added, Err(MailError::Key(_))));
-        assert_eq!(store.accounts().unwrap(), []);
-        let uid = add(&mut store, "Studio");
-        let before = store.accounts().unwrap();
-        let changed = store.change_account(&uid, "Home", "gmail", "[]", || Err(KeyError::Unavailable));
+        add(&mut store, "Studio");
+        let keys = Keys::default();
+        let again = store.add_account("Again", "STUDIO@example.com", "imap", "{}", &keys, &secret("made-up"));
+        assert!(matches!(again, Err(MailError::Taken)));
+        assert_eq!((store.accounts().unwrap().len(), keys.sign_ins().len()), (1, 0));
+    }
+
+    /// Heron can end after each step, which here is an error, or a store that is dropped and opened again.
+    #[test]
+    fn servers_and_sign_in_change_together_wherever_heron_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut keys = Keys::default();
+        let old = secret("old");
+        let mut store = Store::open(dir.path(), &keys).unwrap();
+        store
+            .add_account("Studio", "ana@example.com", "imap", "[1]", &keys, &old)
+            .unwrap();
+        let uid = store.accounts().unwrap().remove(0).uid;
+        let pair = |store: &Store, keys: &Keys| {
+            let account = store.accounts().unwrap().remove(0);
+            let secret = keys.get(&account.sign_in.unwrap()).unwrap().unwrap();
+            (account.servers, String::from_utf8(secret.bytes().to_vec()).unwrap())
+        };
+        let before = ("[1]".to_string(), "old".to_string());
+
+        // After the name is in the database.
+        keys.no_set = true;
+        let changed = store.change_account(&uid, "Studio", "imap", "[2]", &keys, &secret("new"));
         assert!(matches!(changed, Err(MailError::Key(_))));
-        assert_eq!(store.accounts().unwrap(), before);
+        assert_eq!(
+            (pair(&store, &keys), rows(&store, "stray_sign_in")),
+            (before.clone(), 1)
+        );
+        keys.no_set = false;
+
+        // After Windows has the new sign-in.
+        store.keep_sign_in(&keys, &secret("new")).unwrap();
+        assert_eq!((pair(&store, &keys), keys.sign_ins().len()), (before.clone(), 2));
+        drop(store);
+        let mut store = Store::open(dir.path(), &keys).unwrap();
+        assert_eq!(
+            (pair(&store, &keys), keys.sign_ins()),
+            (before.clone(), vec!["old".into()])
+        );
+        assert_eq!(rows(&store, "stray_sign_in"), 0);
+
+        // The change itself fails.
+        let changed = store.change_account(&uid, "Studio", "no such kind", "[2]", &keys, &secret("new"));
+        assert!(matches!(changed, Err(MailError::Database(_))));
+        assert_eq!(pair(&store, &keys), before);
+
+        // After the change, before Windows deletes the old sign-in.
+        keys.no_delete = true;
+        store
+            .change_account(&uid, "Studio", "imap", "[2]", &keys, &secret("new"))
+            .unwrap();
+        let after = ("[2]".to_string(), "new".to_string());
+        assert_eq!((pair(&store, &keys), keys.sign_ins().len()), (after.clone(), 3));
+        drop(store);
+        keys.no_delete = false;
+        let mut store = Store::open(dir.path(), &keys).unwrap();
+        assert_eq!((pair(&store, &keys), keys.sign_ins()), (after, vec!["new".into()]));
+
+        // The same for an account that goes.
+        keys.no_delete = true;
+        store.remove_account(&uid, &keys).unwrap();
+        assert_eq!((store.accounts().unwrap().len(), keys.sign_ins().len()), (0, 1));
+        drop(store);
+        keys.no_delete = false;
+        Store::open(dir.path(), &keys).unwrap();
+        assert_eq!(keys.sign_ins().len(), 0);
+    }
+
+    #[test]
+    fn an_account_that_is_not_stored_leaves_no_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut keys = Keys::default();
+        let mut store = Store::open(dir.path(), &keys).unwrap();
+        keys.no_set = true;
+        let added = store.add_account("Studio", "ana@example.com", "imap", "{}", &keys, &secret("made-up"));
+        assert!(matches!(added, Err(MailError::Key(_))));
+        keys.no_set = false;
+        let added = store.add_account(
+            "Studio",
+            "ana@example.com",
+            "no such kind",
+            "{}",
+            &keys,
+            &secret("made-up"),
+        );
+        assert!(matches!(added, Err(MailError::Database(_))));
+        assert_eq!((store.accounts().unwrap().len(), keys.sign_ins().len()), (0, 1));
+        drop(store);
+        let store = Store::open(dir.path(), &keys).unwrap();
+        assert_eq!((rows(&store, "stray_sign_in"), keys.sign_ins().len()), (0, 0));
+    }
+
+    #[test]
+    fn mail_from_before_sign_ins_had_names_is_kept() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        crate::open(dir.path(), &keys, &crate::UPGRADES[..1])
+            .unwrap()
+            .set_setting("mode", "dark")
+            .unwrap();
+        let mut store = Store::open(dir.path(), &keys).unwrap();
+        assert_eq!(store.setting("mode").unwrap().as_deref(), Some("dark"));
+        add(&mut store, "Studio");
     }
 
     #[test]
@@ -232,16 +428,27 @@ mod tests {
         fill(&mut store, &gone);
         fill(&mut store, &kept);
         assert_eq!((files(&store), store.count_messages(&gone).unwrap()), (6, 3));
+        store.begin_removing(&gone).unwrap();
         assert_eq!(store.remove_messages(&gone, 2).unwrap(), 2);
+        assert_eq!(
+            store
+                .accounts()
+                .unwrap()
+                .iter()
+                .map(|one| one.removing)
+                .collect::<Vec<_>>(),
+            [true, false]
+        );
         assert_eq!((files(&store), store.count_messages(&gone).unwrap()), (4, 1));
         assert_eq!(store.remove_messages(&gone, 2).unwrap(), 1);
         assert_eq!(store.remove_messages(&gone, 2).unwrap(), 0);
-        store.remove_account(&gone).unwrap();
+        let keys = MemoryKeys::default();
+        store.remove_account(&gone, &keys).unwrap();
         assert_eq!(store.accounts().unwrap().len(), 1);
         assert_eq!((files(&store), store.count_messages(&kept).unwrap()), (3, 3));
         let left =
             ["folder", "conversation", "message", "place", "part", "attachment"].map(|table| rows(&store, table));
         assert_eq!(left, [1, 2, 3, 3, 3, 3]);
-        assert!(matches!(store.remove_account(&gone), Err(MailError::Unknown)));
+        assert!(matches!(store.remove_account(&gone, &keys), Err(MailError::Unknown)));
     }
 }

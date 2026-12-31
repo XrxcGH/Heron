@@ -4,7 +4,7 @@ import { Dialog } from './Dialog';
 import { Google } from './Google';
 import { draft, FailureText, Field, failureAt, focusInvalid, ServerList, serverErrors, Told, toSignIn, useGone, useOneAtATime, type Drafts, type Failure } from './parts';
 import type { Accounts, Found } from './source';
-import { FAILED, NO_SERVERS, ONE_SERVER, type Words } from './words';
+import { FAILED, GOOGLE_APP_PASSWORD, NO_SERVERS, ONE_SERVER, TAKEN, type Words } from './words';
 
 type Props = {
   accounts: Accounts;
@@ -51,7 +51,7 @@ export function AddAccount({ accounts, taken, onAdded, onClose }: Props) {
     const wrong: Record<string, string> = {};
     if (!name.trim()) wrong.name = 'Type a name for this account, for example Studio.';
     if (!/^\S+@[^\s@/]+\.[^\s@/.]+$/.test(who)) wrong.address = 'Type a whole address, for example ana@example.com.';
-    else if (taken.some((address) => address.toLowerCase() === who.toLowerCase())) wrong.address = 'Heron already has this account. To change how it signs in, close this and choose Edit.';
+    else if (taken.some((address) => address.toLowerCase() === who.toLowerCase())) wrong.address = `${TAKEN.what} ${TAKEN.todo}`;
     if (Object.keys(wrong).length) {
       flushSync(() => setErrors(wrong));
       return focusInvalid();
@@ -84,12 +84,13 @@ export function AddAccount({ accounts, taken, onAdded, onClose }: Props) {
   async function added() {
     setSaving(true);
     try {
-      await accounts.add({ name: name.trim(), address, with: 'google' });
+      if (!(await accounts.add({ name: name.trim(), address, with: 'google' }))) return TAKEN;
     } finally {
       setSaving(false);
     }
     onAdded();
     setStep('done');
+    return null;
   }
 
   const send = () =>
@@ -102,7 +103,7 @@ export function AddAccount({ accounts, taken, onAdded, onClose }: Props) {
         flushSync(() => setErrors(wrong));
         return focusInvalid();
       }
-      const sent = toSignIn(drafts!, address, typed);
+      const sent = toSignIn(drafts!, address, typed, signIn !== 'password');
       try {
         const refused = await accounts.check(sent);
         if (gone.current) return;
@@ -111,7 +112,7 @@ export function AddAccount({ accounts, taken, onAdded, onClose }: Props) {
           return focusInvalid();
         }
         setSaving(true);
-        await accounts.add({ name: name.trim(), address, with: 'password', signIn: sent });
+        if (!(await accounts.add({ name: name.trim(), address, with: 'password', signIn: sent }))) return setFailed(TAKEN);
         onAdded();
         setStep('done');
       } catch {
@@ -244,9 +245,7 @@ export function AddAccount({ accounts, taken, onAdded, onClose }: Props) {
           {signIn === 'appPassword' && (
             <p>This provider wants an app password. That is a separate password for one app. You make it on the site of your provider, under its security settings.</p>
           )}
-          {signIn === 'google' && !google && (
-            <p>An app password is a separate password for one app. Make one in your Google Account under App passwords. Google offers this only with 2-Step Verification on.</p>
-          )}
+          {signIn === 'google' && !google && <p>{GOOGLE_APP_PASSWORD}</p>}
           <ServerList drafts={drafts} open={!google && open} errors={errors} failure={failure} failureId={failureId} onChange={setDrafts} />
           {google ? (
             <Google accounts={accounts} address={address} onSignedIn={added} />

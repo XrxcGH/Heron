@@ -41,7 +41,7 @@ const TRIES: u32 = 10;
 const PAUSE: Duration = Duration::from_millis(100);
 
 /// Each entry upgrades the database by one version. An entry never changes once a release has it.
-const UPGRADES: &[&str] = &[include_str!("schema.sql")];
+const UPGRADES: &[&str] = &[include_str!("schema.sql"), include_str!("sign-ins.sql")];
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
@@ -191,12 +191,15 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
     }
     // The upgrade is one transaction, so a copy that is still here is no longer needed. If something holds it, the next start tries again.
     let _ = fs::remove_file(dir.join(COPY));
-    Ok(Store {
+    let store = Store {
         db,
         files: dir.join(files::FOLDER),
         aside,
         _lock: lock,
-    })
+    };
+    // Windows can refuse for now. The next start tries again.
+    let _ = store.forget_sign_ins(keys);
+    Ok(store)
 }
 
 fn lock(dir: &Path) -> Result<File, OpenError> {
@@ -516,6 +519,11 @@ mod tests {
             .db
             .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))
             .unwrap()
+    }
+
+    /// The upgrades of now, and then these.
+    fn and(more: &[&'static str]) -> Vec<&'static str> {
+        [UPGRADES, more].concat()
     }
 
     #[test]
@@ -1275,7 +1283,7 @@ mod tests {
         let store = open(
             dir.path(),
             &keys,
-            &[UPGRADES[0], "CREATE TABLE added (a)", "INSERT INTO added VALUES (1)"],
+            &and(&["CREATE TABLE added (a)", "INSERT INTO added VALUES (1)"]),
         )
         .unwrap();
         assert_eq!(count(&store, "added"), 1);
@@ -1286,7 +1294,7 @@ mod tests {
         let store = open(
             dir.path(),
             &keys,
-            &[UPGRADES[0], "CREATE TABLE added (a)", "INSERT INTO added VALUES (1)"],
+            &and(&["CREATE TABLE added (a)", "INSERT INTO added VALUES (1)"]),
         )
         .unwrap();
         assert_eq!(count(&store, "added"), 1);
@@ -1299,7 +1307,7 @@ mod tests {
             .unwrap()
             .set_setting("mode", "dark")
             .unwrap();
-        let (file, steps) = (dir.path().join(FILE), [UPGRADES[0], "CREATE TABLE added (a)"]);
+        let (file, steps) = (dir.path().join(FILE), and(&["CREATE TABLE added (a)"]));
         let writable = fs::metadata(&file).unwrap().permissions();
         let mut read_only = writable.clone();
         read_only.set_readonly(true);
@@ -1381,7 +1389,7 @@ mod tests {
         Store::open(dir.path(), &keys).unwrap();
         // The finished copy cannot take the name of a folder.
         fs::create_dir(dir.path().join(COPY)).unwrap();
-        let result = open(dir.path(), &keys, &[UPGRADES[0], "CREATE TABLE added (a)"]);
+        let result = open(dir.path(), &keys, &and(&["CREATE TABLE added (a)"]));
         assert!(matches!(result, Err(OpenError::File(_))));
         assert!(!dir.path().join(format!("{COPY}.part")).exists());
     }
@@ -1402,7 +1410,7 @@ mod tests {
             sleep(PAUSE);
             drop(held);
         });
-        open(dir.path(), &keys, &[UPGRADES[0], "CREATE TABLE added (a)"]).unwrap();
+        open(dir.path(), &keys, &and(&["CREATE TABLE added (a)"])).unwrap();
         release.join().unwrap();
     }
 
@@ -1420,7 +1428,7 @@ mod tests {
             .unwrap()
             .set_setting("mode", "dark")
             .unwrap();
-        let result = open(dir.path(), &keys, &[UPGRADES[0], "DELETE FROM setting"]);
+        let result = open(dir.path(), &keys, &and(&["DELETE FROM setting"]));
         assert!(matches!(result, Err(OpenError::Held)));
         drop(reader);
         assert_eq!(
@@ -1448,7 +1456,7 @@ mod tests {
             "SAVEPOINT a",
             "BEGIN",
         ] {
-            let result = open(dir.path(), &keys, &[UPGRADES[0], "CREATE TABLE added (a)", bad]);
+            let result = open(dir.path(), &keys, &and(&["CREATE TABLE added (a)", bad]));
             assert!(matches!(result, Err(OpenError::Upgrade(_))));
             let store = Store::open(dir.path(), &keys).unwrap();
             assert_eq!(store.setting("mode").unwrap().as_deref(), Some("dark"));
@@ -1491,7 +1499,7 @@ mod tests {
         let rebuild =
             "CREATE TABLE new (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO new SELECT id, name FROM account;
             DROP TABLE account; ALTER TABLE new RENAME TO account;";
-        let store = open(dir.path(), &keys, &[UPGRADES[0], rebuild]).unwrap();
+        let store = open(dir.path(), &keys, &and(&[rebuild])).unwrap();
         for table in TABLES {
             assert_eq!(count(&store, table), 2, "{table}");
         }
@@ -1499,12 +1507,9 @@ mod tests {
         store.db.execute("DELETE FROM account WHERE id = 1", []).unwrap();
         assert_eq!(count(&store, "message"), 1);
         drop(store);
-        let result = open(dir.path(), &keys, &[UPGRADES[0], rebuild, "DELETE FROM account"]);
+        let result = open(dir.path(), &keys, &and(&[rebuild, "DELETE FROM account"]));
         assert!(matches!(result, Err(OpenError::Upgrade(_))));
-        assert_eq!(
-            count(&open(dir.path(), &keys, &[UPGRADES[0], rebuild]).unwrap(), "account"),
-            1
-        );
+        assert_eq!(count(&open(dir.path(), &keys, &and(&[rebuild])).unwrap(), "account"), 1);
     }
 
     #[test]

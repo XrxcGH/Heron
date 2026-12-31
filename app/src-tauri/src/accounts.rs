@@ -6,7 +6,7 @@ use heron_net::{
     setup::{self, CheckError, Found, Servers, Side},
     signin::{self, ClientFile, SignInError, Tokens},
 };
-use heron_store::{KeyError, KeyStore, Secret};
+use heron_store::{KeyError, KeyStore, MailError, Secret};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{Mutex, MutexGuard, PoisonError},
@@ -30,6 +30,8 @@ pub struct PasswordSignIn {
     reading: String,
     sending: String,
     password: Zeroizing<String>,
+    /// Whether it is one that the provider makes for one app, so that the page can ask for it by that name.
+    app_password: bool,
 }
 
 #[derive(Deserialize)]
@@ -57,12 +59,13 @@ pub struct Change {
 
 /// How an account signs in. The database holds it in this form too, so it never has a password.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "signIn", rename_all = "camelCase")]
+#[serde(tag = "signIn", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Details {
     Password {
         servers: Servers,
         reading: String,
         sending: String,
+        app_password: bool,
     },
     Google,
     None,
@@ -75,6 +78,8 @@ pub struct Listed {
     name: String,
     address: String,
     kind: String,
+    /// The person removed it, but Heron did not finish that.
+    removing: bool,
     // shortcut: always null until accounts sync, which finds out both.
     last_sync: Option<i64>,
     problem: Option<()>,
@@ -108,11 +113,6 @@ impl SigningIn {
     }
 }
 
-/// The name of an account's password or token in Windows.
-fn sign_in_of(uid: &str) -> String {
-    format!("Sign-in {uid}")
-}
-
 /// Gmail gives each message and conversation an id of its own, also to someone who uses an app password.
 fn kind(servers: &Servers) -> &'static str {
     match servers.imap.host.to_ascii_lowercase().as_str() {
@@ -132,6 +132,7 @@ fn taken_apart(sign_in: PasswordSignIn) -> Result<(&'static str, String, Secret)
         reading,
         sending,
         password,
+        app_password,
     } = sign_in;
     let secret = Secret::new(password.as_bytes().to_vec());
     let kind = kind(&servers);
@@ -139,6 +140,7 @@ fn taken_apart(sign_in: PasswordSignIn) -> Result<(&'static str, String, Secret)
         servers,
         reading,
         sending,
+        app_password,
     };
     Ok((kind, json(&details)?, secret))
 }
@@ -150,6 +152,7 @@ fn list(storage: &Storage) -> Result<Vec<Listed>, ()> {
         name: account.name,
         address: account.address,
         kind: account.kind,
+        removing: account.removing,
         last_sync: None,
         problem: None,
     });
@@ -162,7 +165,8 @@ fn details(storage: &Storage, id: &str) -> Result<Details, ()> {
     serde_json::from_str(&account.servers).map_err(drop)
 }
 
-fn add(storage: &Storage, signing: &SigningIn, account: NewAccount) -> Result<(), ()> {
+/// False when there is already an account with this address.
+fn add(storage: &Storage, signing: &SigningIn, account: NewAccount) -> Result<bool, ()> {
     let (name, address, (kind, servers, secret)) = match account {
         NewAccount::Password { name, address, sign_in } => (name, address, taken_apart(sign_in)?),
         NewAccount::Google { name, address } => {
@@ -170,11 +174,12 @@ fn add(storage: &Storage, signing: &SigningIn, account: NewAccount) -> Result<()
             (name, address, ("gmail", json(&Details::Google)?, secret))
         }
     };
-    storage.with(|store, keys| {
-        store.add_account(&name, &address, kind, &servers, |uid| {
-            keys.set(&sign_in_of(uid), &secret)
-        })
-    })
+    storage.with(
+        |store, keys| match store.add_account(&name, &address, kind, &servers, keys, &secret) {
+            Err(MailError::Taken) => Ok(false),
+            added => added.map(|()| true),
+        },
+    )
 }
 
 fn edit(storage: &Storage, signing: &SigningIn, id: &str, change: Change) -> Result<(), ()> {
@@ -188,12 +193,15 @@ fn edit(storage: &Storage, signing: &SigningIn, id: &str, change: Change) -> Res
         }
         None => return storage.with(|store, _| store.rename_account(id, &name)),
     };
-    storage.with(|store, keys| store.change_account(id, &name, kind, &servers, || keys.set(&sign_in_of(id), &secret)))
+    storage.with(|store, keys| store.change_account(id, &name, kind, &servers, keys, &secret))
 }
 
 /// If Heron stops halfway, the account is still there with what is left of its mail, and can be removed again.
 fn remove(storage: &Storage, id: &str, tell: impl Fn(usize, usize)) -> Result<(), ()> {
-    let total = storage.with(|store, _| store.count_messages(id))?;
+    let total = storage.with(|store, _| {
+        store.begin_removing(id)?;
+        store.count_messages(id)
+    })?;
     let mut done = 0;
     loop {
         let removed = storage.with(|store, _| store.remove_messages(id, STEP))?;
@@ -205,11 +213,7 @@ fn remove(storage: &Storage, id: &str, tell: impl Fn(usize, usize)) -> Result<()
         // So that something else that waits for the database gets its turn.
         thread::sleep(Duration::from_millis(1));
     }
-    storage.with(|store, keys| {
-        // First, because without the account nothing would know about it any more.
-        keys.delete(&sign_in_of(id))?;
-        store.remove_account(id)
-    })
+    storage.with(|store, keys| store.remove_account(id, keys))
 }
 
 /// `None` also when what Windows has is not a client file, so that the person can choose it again.
@@ -261,6 +265,7 @@ pub async fn check_sign_in(sign_in: PasswordSignIn) -> Option<Refused> {
         reading,
         sending,
         password,
+        ..
     } = sign_in;
     let checked = setup::check(&servers, &reading, &sending, &password).await;
     checked.err().map(|(side, error)| Refused { side, error })
@@ -310,7 +315,7 @@ pub fn stop_google_sign_in(signing: State<SigningIn>) {
 }
 
 #[tauri::command]
-pub async fn add_account(app: AppHandle, account: NewAccount) -> Result<(), ()> {
+pub async fn add_account(app: AppHandle, account: NewAccount) -> Result<bool, ()> {
     away(app, move |storage, signing| add(storage, signing, account)).await
 }
 
@@ -352,7 +357,7 @@ mod tests {
 
     /// As the page sends it.
     fn sign_in(imap: &str, password: &str) -> Value {
-        json!({ "servers": servers(imap), "reading": "ana@example.com", "sending": "ana", "password": password })
+        json!({ "servers": servers(imap), "reading": "ana@example.com", "sending": "ana", "password": password, "appPassword": true })
     }
 
     fn new(address: &str, imap: &str) -> NewAccount {
@@ -367,7 +372,9 @@ mod tests {
     }
 
     fn secret(storage: &Storage, id: &str) -> Option<Vec<u8>> {
-        let found = storage.with(|_, keys| Ok(keys.get(&sign_in_of(id))?)).unwrap();
+        let accounts = storage.with(|store, _| store.accounts()).unwrap();
+        let name = accounts.into_iter().find(|account| account.uid == id)?.sign_in.unwrap();
+        let found = storage.with(|_, keys| Ok(keys.get(&name)?)).unwrap();
         found.map(|secret| secret.bytes().to_vec())
     }
 
@@ -388,13 +395,20 @@ mod tests {
         let (_dir, storage) = storage();
         let nobody = SigningIn::default();
         add(&storage, &nobody, new("ana@example.com", "imap.example.com")).unwrap();
-        add(&storage, &nobody, new("sam@example.com", "IMAP.gmail.com")).unwrap();
+        assert_eq!(
+            add(&storage, &nobody, new("sam@example.com", "IMAP.gmail.com")),
+            Ok(true)
+        );
+        assert_eq!(
+            add(&storage, &nobody, new("Sam@example.com", "imap.example.com")),
+            Ok(false)
+        );
         let listed = list(&storage).unwrap();
         let (id, other) = (listed[0].id.as_str(), listed[1].id.as_str());
-        let shown = json!({ "id": id, "name": "Studio", "address": "ana@example.com", "kind": "imap", "lastSync": null, "problem": null });
+        let shown = json!({ "id": id, "name": "Studio", "address": "ana@example.com", "kind": "imap", "removing": false, "lastSync": null, "problem": null });
         assert_eq!(to_value(&listed[0]).unwrap(), shown);
         assert_eq!(listed[1].kind, "gmail");
-        let how = |imap| json!({ "signIn": "password", "servers": servers(imap), "reading": "ana@example.com", "sending": "ana" });
+        let how = |imap| json!({ "signIn": "password", "servers": servers(imap), "reading": "ana@example.com", "sending": "ana", "appPassword": true });
         assert_eq!(
             to_value(details(&storage, id).unwrap()).unwrap(),
             how("imap.example.com")

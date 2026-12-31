@@ -25,11 +25,12 @@ function standIn(document_) {
   let id = 0;
   const server = (host, port) => ({ host, port, security: 'tls', login: 'address' });
   const servers = { imap: server('imap.example.com', 993), smtp: server('smtp.example.com', 465) };
-  const account = (id, name, address, more) => ({ id, name, address, kind: 'imap', lastSync: Date.UTC(2026, 0, 5, 12), problem: null, ...more });
+  const account = (id, name, address, more) => ({ id, name, address, kind: 'imap', lastSync: Date.UTC(2026, 0, 5, 12), problem: null, removing: false, ...more });
   const accounts = [
     account('1', 'Studio', 'ana@example.com', { problem: { from: 'check', side: 'reading', error: 'refused' } }),
     account('2', 'Home', `${'ana.'.repeat(12)}long@${'mail.'.repeat(8)}example.com`, { kind: 'gmail' }),
     account('3', 'Garden club', 'garden@example.org', { lastSync: null }),
+    account('4', 'Old shop', 'shop@example.net', { removing: true }),
   ];
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   window.__TAURI_INTERNALS__ = {
@@ -41,8 +42,14 @@ function standIn(document_) {
     async invoke(command, values) {
       if (command === 'show_message') return { id: ++id, address: document_, links: ['https://example.net/plan'], waiting: !values.pictures, plain: false };
       if (command === 'choose_updates') return { is: 'unknown' };
-      if (command === 'list_accounts') return sessionStorage.getItem('ui-audit-accounts') === 'none' ? [] : accounts;
-      if (command === 'account_details') return values.id === '2' ? { signIn: 'google' } : { signIn: 'password', servers, reading: 'ana@example.com', sending: 'ana@example.com' };
+      // What a state wants instead: an answer, or 'waits' or 'fails'.
+      const wanted = JSON.parse(sessionStorage.getItem('ui-audit-accounts') ?? '{}');
+      if (command === 'remove_account' && wanted[command] === 'waits') calls[values.progress.id]({ index: 0, message: [10_000, 50_000] });
+      if (wanted[command] === 'waits') return new Promise(() => {});
+      if (wanted[command] === 'fails') throw new Error('made up');
+      if (command in wanted) return wanted[command];
+      if (command === 'list_accounts') return accounts;
+      if (command === 'account_details') return values.id === '2' ? { signIn: 'google' } : { signIn: 'password', servers, reading: 'ana@example.com', sending: 'ana@example.com', appPassword: false };
       if (command === 'find_servers') return [{ ...servers, signIn: 'password', source: 'dns', confirm: true }];
       if (command === 'check_sign_in') return { side: 'reading', error: 'refused' };
       if (command === 'has_google_client') return false;
@@ -262,41 +269,105 @@ async function frameStates(page, open, state) {
 /** The page of the accounts, and each step of its dialogs. */
 async function accountStates(page, open, state) {
   const press = (name) => page.getByRole('button', { name, exact: true }).click();
-  const openAccounts = async () => {
+  const dialog = (name) => page.getByRole('dialog', { name }).waitFor();
+  const server = (host, port) => ({ host, port, security: 'tls', login: 'address' });
+  const found = (more) => [{ imap: server('imap.example.com', 993), smtp: server('smtp.example.com', 465), signIn: 'password', source: 'known', confirm: false, ...more }];
+  /** `wanted` has the answers of the app that differ from the usual ones. */
+  const openAccounts = async (wanted = {}) => {
+    await page.evaluate((text) => sessionStorage.setItem('ui-audit-accounts', text), JSON.stringify(wanted));
     await open();
     await openSettings(page);
     await press('Manage accounts');
     await page.getByRole('heading', { name: 'Accounts', exact: true }).waitFor();
   };
-  await page.evaluate(() => sessionStorage.setItem('ui-audit-accounts', 'none'));
-  await openAccounts();
+  const find = async (wanted) => {
+    await openAccounts(wanted);
+    await press('Add account');
+    await page.getByLabel('Account name').fill('Work');
+    await page.getByLabel('Email address').fill('sam@example.com');
+    await press('Find servers');
+  };
+  await page.getByRole('button', { name: 'Manage accounts' }).scrollIntoViewIfNeeded();
+  await state('settings: accounts');
+  await openAccounts({ list_accounts: [] });
   await page.getByText('No accounts yet.').waitFor();
   await state('accounts: none');
-  await page.evaluate(() => sessionStorage.removeItem('ui-audit-accounts'));
+  await openAccounts({ list_accounts: 'fails' });
+  await page.getByRole('button', { name: 'Try again' }).waitFor();
+  await state('accounts: not loaded');
   await openAccounts();
   await page.getByRole('heading', { name: 'Garden club' }).waitFor();
   await state('accounts');
+  await page.getByRole('button', { name: 'Finish removing Old shop' }).scrollIntoViewIfNeeded();
+  await state('accounts: removal that stopped');
   await press('Add account');
   await state('dialog: add an account');
   await press('Find servers');
   await state('dialog: add an account, nothing typed');
-  await page.getByLabel('Account name').fill('Work');
-  await page.getByLabel('Email address').fill('sam@example.com');
-  await press('Find servers');
-  await page.getByRole('dialog', { name: 'Check these servers' }).waitFor();
+  await find({ find_servers: 'waits' });
+  await dialog('Looking for your servers');
+  await state('dialog: looking for servers');
+  await find({ find_servers: found({ smtp: null, confirm: true }) });
+  await dialog('Check these servers');
+  await state('dialog: one server found');
+  await find();
+  await dialog('Check these servers');
   await state('dialog: check these servers');
   await press('Change servers');
   await page.getByLabel('Password', { exact: true }).fill('made-up');
   await press('Sign in and add');
   await page.getByRole('alert').first().waitFor();
   await state('dialog: the server refuses');
+  await find({ find_servers: found(), check_sign_in: null, add_account: true });
+  await dialog('Sign in');
+  await state('dialog: sign in');
+  await page.getByLabel('Password', { exact: true }).fill('made-up');
+  await press('Sign in and add');
+  await dialog('Account added');
+  await state('dialog: account added');
+  await find({ find_servers: found({ signIn: 'appPassword' }), check_sign_in: 'fails' });
+  await page.getByLabel('App password', { exact: true }).fill('made-up');
+  await state('dialog: app password');
+  await press('Sign in and add');
+  await page.getByRole('alert').first().waitFor();
+  await page.getByRole('alert').first().scrollIntoViewIfNeeded();
+  await state('dialog: a call that fails');
+  await find({ find_servers: found({ signIn: 'google' }), has_google_client: true, google_sign_in: 'waits' });
+  await page.getByRole('button', { name: 'Sign in with Google' }).waitFor();
+  await state('dialog: sign in with Google');
+  await press('Sign in with Google');
+  await page.getByRole('button', { name: 'Stop waiting' }).waitFor();
+  await state('dialog: waiting for Google');
+  await find({ find_servers: found({ signIn: 'microsoft' }) });
+  await dialog('Heron cannot add this account yet');
+  await state('dialog: a provider that Heron cannot use yet');
   await openAccounts();
   await press('Edit Home');
   await page.getByLabel('Google client file').waitFor();
   await state('dialog: Google client file');
+  await press('Use an app password');
+  await page.getByLabel('App password', { exact: true }).waitFor();
+  await state('dialog: app password instead of Google');
   await openAccounts();
+  await press('Edit Garden club');
+  await page.getByLabel('Password', { exact: true }).waitFor();
+  await state('dialog: edit an account');
+  await openAccounts();
+  await press('Sign in again to Studio');
+  await page.getByLabel('Password', { exact: true }).waitFor();
+  await state('dialog: sign in again');
+  await openAccounts({ remove_account: 'waits' });
   await press('Remove Studio');
   await state('dialog: remove an account');
+  await press('Remove account');
+  await page.getByRole('progressbar').waitFor();
+  await state('dialog: removal under way');
+  await openAccounts({ remove_account: 'fails' });
+  await press('Remove Studio');
+  await press('Remove account');
+  await page.getByRole('alert').waitFor();
+  await state('dialog: removal that failed');
+  await page.evaluate(() => sessionStorage.removeItem('ui-audit-accounts'));
 }
 
 export async function openSettings(page) {
