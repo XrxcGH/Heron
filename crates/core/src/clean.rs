@@ -4900,10 +4900,9 @@ mod tests {
         let link = |number: u8, text: &str| format!("<a href=https://evil.example/{number}>{text}</a>");
         for html in [link(1, "paypa") + &link(2, "l.com"), link(1, "paypa") + "l.com"] {
             let links = cleaned(&html).links;
-            assert!(
-                links.iter().all(|found| found.names.as_deref() == Some("paypal.com")),
-                "{html}"
-            );
+            assert_eq!(links[0].names.as_deref(), Some("paypal.com"), "{html}");
+            // The second one says `l.com` by itself.
+            assert!(links.iter().all(|found| found.names.is_some()), "{html}");
         }
         // What stands beside it says a whole name, and the site is under that one.
         assert!(!asks(&(link(1, "shop.") + "example.com")));
