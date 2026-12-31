@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     env,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError, TryLockError},
     thread,
 };
 use tauri::{async_runtime::spawn_blocking, AppHandle, Manager, State};
@@ -53,6 +53,13 @@ pub fn name() -> &'static str {
         Some(_) => "Heron test",
         None => "Heron",
     }
+}
+
+/// Where a downloaded update waits for the next start. A test has its own folder here too.
+pub fn updates_folder(data: &Path) -> PathBuf {
+    env::var_os(TEST_FOLDER)
+        .map_or_else(|| data.to_path_buf(), PathBuf::from)
+        .join("updates")
 }
 
 /// The test of the finished app sets HERON_TEST_FOLDER, so that it never touches real mail or the real key.
@@ -109,6 +116,15 @@ impl Storage {
         }
     }
 
+    /// Closes the database, so that the newest mail is not only in its log. Does not wait for an upgrade, which can take long.
+    fn close(&self) {
+        match self.store.try_lock() {
+            Ok(mut store) => drop(store.take()),
+            Err(TryLockError::Poisoned(error)) => drop(error.into_inner().take()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+    }
+
     fn store(&self) -> MutexGuard<'_, Option<Store>> {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -153,6 +169,13 @@ fn problem(error: OpenError) -> Stored {
         other => Stored::Failed {
             reason: other.to_string(),
         },
+    }
+}
+
+/// Before Heron ends.
+pub fn close(app: &AppHandle) {
+    if let Some(storage) = app.try_state::<Storage>() {
+        storage.close();
     }
 }
 
@@ -300,6 +323,53 @@ mod tests {
         assert_eq!(mail.open(), Stored::KeyMissing);
         assert_eq!(mail.start_again(Shown::KeyMissing), aside(dir.path()));
         assert_eq!(folders(dir.path()), 1);
+    }
+
+    fn log_has_content(dir: &Path) -> bool {
+        fs::metadata(dir.join("heron.db-wal")).is_ok_and(|log| log.len() > 0)
+    }
+
+    #[test]
+    fn closing_leaves_nothing_in_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mail = storage(dir.path(), &Keys::default());
+        assert_eq!(mail.open(), Stored::Ready);
+        mail.store().as_ref().unwrap().set_setting("mode", "dark").unwrap();
+        assert!(log_has_content(dir.path()));
+        mail.close();
+        assert!(!log_has_content(dir.path()));
+        assert_eq!(mail.open(), Stored::Ready);
+        let store = mail.store();
+        assert_eq!(
+            store.as_ref().unwrap().setting("mode").unwrap().as_deref(),
+            Some("dark")
+        );
+    }
+
+    #[test]
+    fn closing_does_not_wait_for_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let mail = storage(dir.path(), &Keys::default());
+        assert_eq!(mail.open(), Stored::Ready);
+        // As while an upgrade runs.
+        let busy = mail.store();
+        mail.close();
+        assert!(busy.is_some());
+    }
+
+    #[test]
+    fn a_log_without_its_database_is_set_aside_with_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("heron.db-wal"), GARBAGE).unwrap();
+        let keys = Keys::default();
+        keys.set("Database key", &Secret::random().unwrap()).unwrap();
+        let mail = storage(dir.path(), &keys);
+        assert_eq!(mail.open(), Stored::Unreadable);
+        assert_eq!(mail.start_again(Shown::Unreadable), aside(dir.path()));
+        assert_eq!(
+            fs::read(dir.path().join("Damaged mail 1/heron.db-wal")).unwrap(),
+            GARBAGE
+        );
     }
 
     #[test]

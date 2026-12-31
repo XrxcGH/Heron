@@ -85,6 +85,26 @@ it('stays open and says so when Windows refuses', async () => {
   expect(loadSettings().startupOffered).toBe(false);
 });
 
+it.each(['Not now', 'Escape'])('waits for Windows before %s counts, so that a refusal is seen', async (answer) => {
+  let refuse = (_why: string) => {};
+  native.startup.set.mockReturnValue(new Promise((_, fail) => (refuse = fail)));
+  await start();
+  await press('Start with Windows');
+  // Twice, because the browser lets a second Escape through more easily.
+  for (let i = 0; i < 2; i++) {
+    if (answer === 'Escape') await userEvent.keyboard('{Escape}');
+    else await press(answer);
+    await settle();
+    expect(dialogs()).toEqual([TITLE]);
+    expect(document.querySelector('dialog')!.open).toBe(true);
+  }
+  expect(loadSettings().startupOffered).toBe(false);
+  await act(async () => refuse('Access is denied.'));
+  await expect.element(page.getByRole('status').filter({ hasText: 'Windows did not let Heron change this.' })).toBeVisible();
+  await press('Not now');
+  expect(dialogs()).toEqual([]);
+});
+
 it('is not shown when Windows starts Heron already', async () => {
   on = true;
   await start();

@@ -1,4 +1,4 @@
-import { useState, type DragEvent, type ReactNode } from 'react';
+import { useRef, useState, type DragEvent, type ReactNode } from 'react';
 import type { PaneId } from '../layout/layout';
 import { Icon } from './Icon';
 import { Menu, type MenuItem } from './Menu';
@@ -19,9 +19,11 @@ type Props = {
 /** A pane with a head: a grip to drag it by, its title, and a menu to move or hide it. */
 export function PaneFrame({ id, title, menu, actions, onDropPane, children }: Props) {
   const [target, setTarget] = useState(false);
+  /** A drag does not say what it carries until it drops, so the pane remembers that it is the one. */
+  const dragged = useRef(false);
 
   function onDragOver(event: DragEvent) {
-    if (!event.dataTransfer.types.includes(DRAG_TYPE)) return;
+    if (dragged.current || !event.dataTransfer.types.includes(DRAG_TYPE)) return;
     event.preventDefault();
     setTarget(true);
   }
@@ -47,11 +49,15 @@ export function PaneFrame({ id, title, menu, actions, onDropPane, children }: Pr
           draggable
           title={`Drag to move the ${PANE_NAMES[id].toLowerCase()}`}
           onDragStart={(event) => {
+            dragged.current = true;
             event.dataTransfer.setData(DRAG_TYPE, id);
             event.dataTransfer.effectAllowed = 'move';
             document.documentElement.setAttribute('data-dragging', '');
           }}
-          onDragEnd={() => document.documentElement.removeAttribute('data-dragging')}
+          onDragEnd={() => {
+            dragged.current = false;
+            document.documentElement.removeAttribute('data-dragging');
+          }}
         >
           <Icon name="grip" />
         </span>

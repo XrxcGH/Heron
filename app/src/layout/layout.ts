@@ -18,7 +18,7 @@ export type Layout = {
 
 export const LIST_MIN = 240;
 /** Heights are for the default text size, and grow with it. */
-export const LIST_MIN_HEIGHT = 140;
+export const LIST_MIN_HEIGHT = 182;
 export const SIZE_LIMITS: Record<SizeKey, { min: number; max: number }> = {
   nav: { min: 180, max: 420 },
   reading: { min: 280, max: 2400 },

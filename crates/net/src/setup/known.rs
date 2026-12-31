@@ -14,7 +14,7 @@ struct Known {
 #[rustfmt::skip]
 const KNOWN: &[Known] = &[
     Known { domains: &["gmail.com", "googlemail.com"], mail_hosts: &["google.com", "googlemail.com"], imap: "imap.gmail.com", smtp: ("smtp.gmail.com", 465), sign_in: SignIn::Google },
-    Known { domains: &["outlook.com", "hotmail.com", "live.com", "msn.com"], mail_hosts: &["outlook.com", "office365.com"], imap: "outlook.office365.com", smtp: ("smtp.office365.com", 587), sign_in: SignIn::Microsoft },
+    Known { domains: &["outlook.com", "hotmail.com", "live.com", "msn.com"], mail_hosts: &["outlook.com", "office365.com", "mx.microsoft"], imap: "outlook.office365.com", smtp: ("smtp.office365.com", 587), sign_in: SignIn::Microsoft },
     Known { domains: &["yahoo.com", "ymail.com", "rocketmail.com"], mail_hosts: &["yahoodns.net"], imap: "imap.mail.yahoo.com", smtp: ("smtp.mail.yahoo.com", 465), sign_in: SignIn::AppPassword },
     Known { domains: &["aol.com"], mail_hosts: &[], imap: "imap.aol.com", smtp: ("smtp.aol.com", 465), sign_in: SignIn::AppPassword },
     Known { domains: &["icloud.com", "me.com", "mac.com"], mail_hosts: &["icloud.com"], imap: "imap.mail.me.com", smtp: ("smtp.mail.me.com", 587), sign_in: SignIn::AppPassword },
@@ -77,5 +77,16 @@ fn pair(known: &Known) -> Pair {
     Pair {
         imap: half(known.imap, 993),
         smtp: half(known.smtp.0, known.smtp.1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_newer_mail_servers_of_microsoft_are_known() {
+        let newer = by_mail_host("example-org.a-v1.mx.microsoft");
+        assert!(newer.is_some() && newer == by_mail_host("example-org.mail.protection.outlook.com"));
     }
 }

@@ -13,6 +13,8 @@
   border-bottom: 1px solid var(--border);
   background: var(--bg-2);
   container: topbar / inline-size;
+  /* The keyboard follows what is seen, also when the search box moves below the buttons. */
+  reading-flow: flex-visual;
 }
 /* Both sides are equally wide, so the search box is in the middle of the window. */
 .menus,
@@ -22,8 +24,30 @@
   min-width: max-content;
 }
 .topbar-end {
+  position: relative;
   gap: var(--space-1);
   justify-content: flex-end;
+}
+/* Why a button cannot be used, for someone who reaches it with the keyboard. */
+.button-why {
+  position: absolute;
+  z-index: var(--layer-hint);
+  top: calc(100% + 4px);
+  right: 0;
+  visibility: hidden;
+  /* In a small window it lies over the search box. */
+  pointer-events: none;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: var(--panel);
+  color: var(--text);
+  font-size: var(--t-hint);
+  white-space: nowrap;
+  box-shadow: var(--shadow);
+}
+.btn:focus-visible + .button-why:not(.closed) {
+  visibility: visible;
 }
 
 .menu {
@@ -54,7 +78,8 @@
   gap: var(--space-2);
   width: 100%;
   min-height: var(--control-h-sm);
-  padding: 0 var(--space-2);
+  /* Space above and below, so that items whose words take two lines stay apart. */
+  padding: var(--space-1) var(--space-2);
   border: 0;
   border-radius: var(--radius-xs);
   background: transparent;
@@ -87,10 +112,17 @@
   font-size: var(--t-hint);
   text-align: right;
 }
+/* A border, because contrast themes show no backgrounds. */
 .menu-line {
-  height: 1px;
   margin: var(--space-1);
-  background: var(--border);
+  border-top: 1px solid var(--border);
+}
+/* In line with the words of its items. */
+.menu-name {
+  display: flex;
+  gap: var(--space-2);
+  margin-top: var(--space-half);
+  padding: 0 var(--space-2);
 }
 
 .search {
@@ -114,6 +146,15 @@
     flex: 1 1 7em;
   }
 }
+@container topbar (max-width: 36em) {
+  .search {
+    order: 1;
+    flex-basis: 100%;
+  }
+  .topbar-end {
+    margin-left: auto;
+  }
+}
 .search > .icon {
   position: absolute;
   top: 50%;
@@ -130,6 +171,10 @@
   border-radius: var(--radius-sm);
   background: var(--panel);
   font-size: var(--t-body);
+}
+.search input,
+.settings-find {
+  text-overflow: ellipsis;
 }
 .search input::placeholder,
 .settings-find::placeholder {
@@ -175,6 +220,15 @@
   font-size: var(--t-hint);
 }
 
+.app > .column {
+  position: relative;
+}
+/* Behind Settings: out of sight and out of reach, but at its size, so nothing in it moves. */
+.panes.behind {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+}
 .panes {
   display: grid;
   flex: 1;
@@ -311,6 +365,14 @@
   background: var(--accent);
   opacity: 0.55;
 }
+@media (forced-colors: active) {
+  .splitter:hover::after,
+  .splitter:active::after,
+  .splitter:focus-visible::after {
+    background: Highlight;
+    opacity: 1;
+  }
+}
 
 .tabs {
   position: relative;
@@ -396,13 +458,25 @@ dialog[open] {
   flex-direction: column;
 }
 .dialog-body {
-  min-height: 0;
+  /* In a very small window the dialog scrolls, rather than show its buttons without its words. */
+  min-height: 5em;
   margin-bottom: var(--space-4);
   overflow-y: auto;
 }
 dialog .btn {
   flex: none;
   align-self: flex-start;
+  max-width: 100%;
+}
+/* The name of a long site takes a second line. */
+.dialog-buttons .btn {
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* Paths of folders have long parts without a space. */
+dialog p {
+  overflow-wrap: anywhere;
 }
 .dialog-buttons {
   display: flex;

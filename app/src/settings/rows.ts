@@ -1,7 +1,7 @@
 import type { Settings } from './settings';
 
 /** One row of the Settings page. The search box in the window finds the same titles and words. */
-export type RowId = Exclude<keyof Settings, 'trayExplained' | 'startupOffered'> | 'startup';
+export type RowId = Exclude<keyof Settings, 'trayExplained' | 'startupOffered' | 'closedAccounts'> | 'startup';
 
 export const ROWS: Record<RowId, { title: string; about: string; words: string }> = {
   mode: {
@@ -26,7 +26,7 @@ export const ROWS: Record<RowId, { title: string; about: string; words: string }
   },
   density: {
     title: 'Density',
-    about: 'How much space each message takes in the list.',
+    about: 'How much space each conversation takes in the list.',
     words: 'compact comfortable roomy spacing rows',
   },
   corners: {
@@ -36,13 +36,13 @@ export const ROWS: Record<RowId, { title: string; about: string; words: string }
   },
   accounts: {
     title: 'Account marks',
-    about: 'The color and edge pattern that show which account a message belongs to.',
+    about: 'The color and edge pattern that show which account a conversation belongs to.',
     words: 'color pattern stripe edge',
   },
   hiddenTabs: {
     title: 'Inbox tabs',
     about: 'Mail from a tab you hide goes to People.',
-    words: 'categories',
+    words: 'categories show hide tab people updates newsletters promotions',
   },
   list: {
     title: 'Message list',
@@ -60,18 +60,18 @@ export const ROWS: Record<RowId, { title: string; about: string; words: string }
     words: 'startup boot sign in launch tray background',
   },
   updates: {
-    title: 'Updates',
+    title: 'Heron updates',
     about: 'Heron gets updates from its releases on GitHub, and never restarts by itself.',
     words: 'version upgrade new install automatic',
   },
   layout: {
     title: 'Layout',
-    about: 'Drag a pane by its grip to move it, and a divider to resize it. The View menu shows and hides panes.',
+    about: 'Drag a pane by its grip, or use the menu on the pane, to move it. Drag a divider, or use the arrow keys on it, to resize. The View menu shows and hides panes.',
     words: 'panes arrangement move resize',
   },
   sampleSize: {
     title: 'Sample mail',
-    about: 'How many made-up conversations to show. This goes away when Heron can connect to an account.',
+    about: 'How many made-up conversations to show.',
     words: 'test speed conversations messages',
   },
 };

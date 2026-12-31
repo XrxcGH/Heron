@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useRef } from 'react';
 
 type Props = {
+  /** Whether the stored mail is open, or can still turn out to be. */
+  mailOpen: boolean;
   /** Once the words are on screen. */
   onShown(): void;
   /** The person answered, or had time to read. */
@@ -17,7 +19,7 @@ type Props = {
 const READ_TIME = 500;
 
 /** Says where Heron goes when its window closes for the first time. */
-export function TrayDialog({ onShown, onRead, onHidden, onCloseWindow, onQuit, onCancel }: Props) {
+export function TrayDialog({ mailOpen, onShown, onRead, onHidden, onCloseWindow, onQuit, onCancel }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const tell = useRef({ onShown, onRead, onHidden });
@@ -58,7 +60,7 @@ export function TrayDialog({ onShown, onRead, onHidden, onCloseWindow, onQuit, o
     <dialog ref={dialog} aria-labelledby="tray-title" onCancel={answer(onCancel)}>
       <h2 id="tray-title">Heron keeps running</h2>
       <div className="dialog-body" role="group" aria-labelledby="tray-title" tabIndex={0}>
-        <p>When you close the window, Heron stays in the tray beside the clock, so that mail can keep arriving. Windows may keep its icon behind the small arrow there.</p>
+        <p>When you close the window, Heron stays in the tray beside the clock{mailOpen && ', so that mail can keep arriving'}. Windows may keep its icon behind the small arrow there.</p>
         <p>Click the icon to open the window again. To stop Heron, right-click the icon and choose Quit, or use the File menu.</p>
       </div>
       <div className="dialog-buttons">

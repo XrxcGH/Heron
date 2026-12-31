@@ -1,10 +1,13 @@
 //! Takes a message apart, and puts its original bytes together again.
 
-use mail_parser::{preview_html, Charset, Header, HeaderName, Message, MessageParser, MessagePart};
+use crate::clean::LOOKALIKES;
+use mail_parser::{preview_html, Charset, Header, HeaderName, Message, MessageParser, MessagePart, PartFlags};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fmt, panic,
 };
+use url::Url;
 
 /// What follows the last of these is kept, and not taken apart. Each attachment is a file, so a message could otherwise fill the disk.
 const MOST_PARTS: usize = 500;
@@ -143,7 +146,7 @@ pub fn rebuild(message: &Stored) -> Option<Vec<u8>> {
 
 /// The body of a part without its transfer encoding, such as base64. For the first part, give the headers of the message.
 pub fn content(headers: &[u8], body: &[u8]) -> Vec<u8> {
-    let raw = [headers, body].concat();
+    let raw = [&*mended(headers), body].concat();
     match parser().parse_headers(&raw) {
         Some(message) => message.root().root_part().decoded().into_owned(),
         None => body.to_vec(),
@@ -163,7 +166,7 @@ pub(crate) fn kind(headers: &[u8]) -> String {
 
 /// The text of a part, from its headers and its body as it was sent. For the first part, give the headers of the message.
 pub fn text(headers: &[u8], body: &[u8]) -> Text {
-    let raw = [headers, body].concat();
+    let raw = [&*mended(headers), body].concat();
     let Some(message) = parser().parse_headers(&raw) else {
         return Text::Plain(decode(body, None));
     };
@@ -174,26 +177,105 @@ pub fn text(headers: &[u8], body: &[u8]) -> Text {
         name.eq_ignore_ascii_case("html") || name.eq_ignore_ascii_case("x-amp-html")
     });
     let bytes = part.decoded();
-    let named = kind.and_then(|kind| Charset::from_label(kind.attribute("charset")?.as_bytes()));
+    let named = kind.and_then(|kind| charset(kind.attribute("charset")?.as_bytes()));
     let text = decode(&bytes, named.or_else(|| html.then(|| charset_in(&bytes)).flatten()));
     if html {
-        Text::Html(text)
-    } else {
-        Text::Plain(text)
+        return Text::Html(text);
     }
+    let is = |name: &str, value: &str| {
+        kind.is_some_and(|kind| kind.attribute(name).is_some_and(|got| got.eq_ignore_ascii_case(value)))
+    };
+    Text::Plain(if is("format", "flowed") {
+        flowed(&text, is("delsp", "yes"))
+    } else {
+        text
+    })
+}
+
+/// The headers as the parser can read them: with a blank line after them, and a transfer encoding such as `base64;` or `"base64"`
+/// without its extra signs. Only for reading, because the original bytes stay as they are.
+fn mended(headers: &[u8]) -> Cow<'_, [u8]> {
+    const ENCODING: &[u8] = b"content-transfer-encoding:";
+    let mut mended = Cow::Borrowed(headers);
+    let mut start = 0;
+    for line in headers.split_inclusive(|&byte| byte == b'\n') {
+        if line
+            .get(..ENCODING.len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(ENCODING))
+        {
+            let end = line.iter().position(|&byte| byte == b';').unwrap_or(line.len());
+            for (at, &byte) in line.iter().enumerate().skip(ENCODING.len()) {
+                if byte == b'"' || (at >= end && !b"\r\n".contains(&byte)) {
+                    mended.to_mut()[start + at] = b' ';
+                }
+            }
+        }
+        start += line.len();
+    }
+    let ended = headers.strip_suffix(b"\n").is_some_and(|rest| {
+        let last = rest.rsplit(|&byte| byte == b'\n').next().unwrap_or(rest);
+        last.iter().all(|byte| b" \t\r\x0c".contains(byte))
+    });
+    if !ended {
+        let more = mended.to_mut();
+        if !more.is_empty() && !more.ends_with(b"\n") {
+            more.extend_from_slice(b"\r\n");
+        }
+        more.extend_from_slice(b"\r\n");
+    }
+    mended
+}
+
+/// Text that the program of the sender wrapped (RFC 3676): a line that ends in a space goes on in the next one. Quotes stay as
+/// they are.
+fn flowed(text: &str, delsp: bool) -> String {
+    let (mut joined, mut open) = (String::new(), false);
+    for (at, line) in text.lines().enumerate() {
+        let quote = line.starts_with('>');
+        // The program puts a space before a line that starts with one, or with a sign that means something here.
+        let line = line.strip_prefix(' ').unwrap_or(line);
+        let signature = line == "-- ";
+        if at > 0 && (!open || quote || signature) {
+            joined.push('\n');
+        }
+        open = !quote && !signature && line.ends_with(' ');
+        joined.push_str(if open && delsp { &line[..line.len() - 1] } else { line });
+    }
+    joined
 }
 
 /// Without a charset, text that is not UTF-8 is most often from an old Windows program.
 fn decode(bytes: &[u8], charset: Option<Charset>) -> String {
     let western = || Charset::from_label(b"windows-1252");
     let guess = || {
-        if std::str::from_utf8(bytes).is_ok() {
+        if mostly_utf8(bytes) {
             None
         } else {
             western()
         }
     };
     charset.or_else(guess).unwrap_or_default().decode(bytes).into_owned()
+}
+
+/// Whether bytes are UTF-8, or UTF-8 with a few damaged ones and not another charset.
+fn mostly_utf8(bytes: &[u8]) -> bool {
+    let (mut good, mut bad) = (0, 0);
+    for chunk in bytes.utf8_chunks() {
+        good += chunk.valid().chars().filter(|c| !c.is_ascii()).count();
+        bad += usize::from(!chunk.invalid().is_empty());
+    }
+    bad == 0 || good > bad
+}
+
+/// The charset of a label. Careless programs call every text ASCII, so that says nothing. The old Korean and Chinese charsets that
+/// browsers refuse would turn all of a text into one sign.
+fn charset(label: &[u8]) -> Option<Charset> {
+    let label = label.trim_ascii();
+    let ascii = ["us-ascii", "ascii", "ansi_x3.4-1968"];
+    if ascii.iter().any(|name| label.eq_ignore_ascii_case(name.as_bytes())) {
+        return None;
+    }
+    Charset::from_label(label).filter(|charset| *charset != Charset::Replacement)
 }
 
 /// The charset that HTML names in itself, near its start.
@@ -208,7 +290,7 @@ fn charset_in(html: &[u8]) -> Option<Charset> {
         .find(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c))
         .unwrap_or(after.len());
     // The tag was just read as ASCII, so a charset in which it would not be, such as UTF-16, cannot be right.
-    Charset::from_label(&after.as_bytes()[..end]).filter(|charset| charset.decode(b"<meta") == "<meta")
+    charset(&after.as_bytes()[..end]).filter(|charset| charset.decode(b"<meta") == "<meta")
 }
 
 /// The headers again, if they hold bytes that are not UTF-8. The standard forbids those, and old programs send them.
@@ -216,14 +298,14 @@ fn readable(headers: &[u8], charset: Option<Charset>) -> Option<Message<'static>
     if std::str::from_utf8(headers).is_ok() {
         return None;
     }
-    let charset = charset.filter(|charset| *charset != Charset::default());
+    let charset = charset.filter(|charset| *charset != Charset::default() && !mostly_utf8(headers));
     parser()
         .parse_headers(&decode(headers, charset))
         .map(Message::into_owned)
 }
 
 fn charset_of(part: &MessagePart) -> Option<Charset> {
-    Charset::from_label(part.content_type()?.attribute("charset")?.as_bytes())
+    charset(part.content_type()?.attribute("charset")?.as_bytes())
 }
 
 fn read(raw: &[u8]) -> Option<Parsed> {
@@ -299,13 +381,39 @@ fn sender<'a>(headers: &(impl Iterator<Item = Header<'a>> + Clone)) -> (String, 
 /// Hidden characters stay visible in an address. Without them it could look the same as a real one.
 fn plain_address(address: &str) -> String {
     let odd = |c: char| hidden(c) || joiner(c) || blank(c) || c.is_control();
-    shortened(
-        address
-            .trim()
-            .chars()
-            .map(|c| if odd(c) { '\u{fffd}' } else { c })
-            .collect(),
-    )
+    let address: String = address
+        .trim()
+        .chars()
+        .map(|c| if odd(c) { '\u{fffd}' } else { c })
+        .collect();
+    let shown = match address.rsplit_once('@') {
+        Some((person, site)) if site.split('.').any(looks_like_another) => format!("{person}@{}", undisguised(site)),
+        _ => address,
+    };
+    shortened(shown.chars().collect())
+}
+
+/// Not from the Latin alphabet, which has the umlauts of `m\u{fc}ller.de`.
+fn foreign(c: char) -> bool {
+    c.is_alphabetic() && !matches!(c, '\0'..='\u{24f}' | '\u{1e00}'..='\u{1eff}')
+}
+
+/// Whether this part of a site has letters of another alphabet that can pass for Latin ones.
+fn looks_like_another(label: &str) -> bool {
+    let label = label.to_lowercase();
+    let latin = label.contains(|c: char| c.is_alphabetic() && !foreign(c));
+    let alike = |c: char| LOOKALIKES.iter().any(|row| row.contains(c));
+    label.contains(foreign) && (latin || label.chars().filter(|&c| foreign(c)).all(alike))
+}
+
+/// The form that starts with `xn--`, as browsers show such a site. Where there is none, a mark takes the place of each such letter.
+fn undisguised(site: &str) -> String {
+    let url =
+        (!site.contains(['/', '\\', '?', '#', ':', '%', '[', ']'])).then(|| Url::parse(&format!("http://{site}")));
+    match url.as_ref().and_then(|url| url.as_ref().ok()?.host_str()) {
+        Some(host) => host.into(),
+        None => site.replace(foreign, "\u{fffd}"),
+    }
 }
 
 /// The ids in a References or In-Reply-To header. Old programs write a sentence around the id, with the address of a person in it.
@@ -458,27 +566,83 @@ fn cut(raw: &[u8], message: &Message, charset: Option<Charset>) -> Option<Stored
         let next = parts
             .get(place + 1)
             .map_or(raw.len(), |next| next.offset_header() as usize);
-        let body = part.offset_body() as usize;
+        let start = part.offset_header() as usize;
+        let mut body = part.offset_body() as usize;
+        // Without a blank line, the parser takes every line up to the end of the part for a header, and finds no text.
+        if !part.is_multipart() && part.flags().contains(PartFlags::NO_BLANK_LINE) {
+            body = start + header_lines(raw.get(start..body)?);
+        }
         // For a part that holds others, this is what comes before the first of them.
         let end = if part.is_multipart() {
             next
         } else {
             part.offset_end() as usize
         };
-        let mut headers = bytes(part.offset_header() as usize, body)?;
+        let mut headers = bytes(start, body)?;
         if place == 0 {
             stored.headers = bytes(0, body)?;
             headers.clear();
         }
+        let kept = bytes(body, end)?;
+        let mut attachment = attachment(part, is_the_text(place, &parts), is_extra(place, &parts), charset);
+        if let Some(about) = &mut attachment {
+            let own = if place == 0 { &stored.headers } else { &headers };
+            // The parser did not see what Heron reads here.
+            if matches!(mended(own), Cow::Owned(_)) {
+                about.size = content(own, &kept).len();
+            }
+        }
         stored.parts.push(Part {
             parent: part.parent().and_then(|parent| places.get(&parent.id()).copied()),
             headers,
-            body: Some(bytes(body, end)?),
+            body: Some(kept),
             after: bytes(end, next)?,
-            attachment: attachment(part, is_the_text(place, &parts), charset),
+            attachment,
         });
     }
     Some(stored)
+}
+
+/// How much of this is header lines. The first line that is not one starts the text.
+fn header_lines(block: &[u8]) -> usize {
+    let mut length = 0;
+    for line in block.split_inclusive(|&byte| byte == b'\n') {
+        let folded = length > 0 && matches!(line.first(), Some(b' ' | b'\t'));
+        let named = line.iter().position(|&byte| byte == b':').is_some_and(|colon| {
+            let name = line[..colon].trim_ascii_end();
+            !name.is_empty() && name.iter().all(u8::is_ascii_graphic)
+        });
+        if !folded && !named {
+            break;
+        }
+        length += line.len();
+    }
+    length
+}
+
+fn type_of(part: &MessagePart) -> (String, String) {
+    let kind = part.content_type();
+    let sub = kind.and_then(|kind| kind.subtype()).unwrap_or("plain");
+    (
+        kind.map_or("text", |kind| kind.ctype()).to_lowercase(),
+        sub.to_lowercase(),
+    )
+}
+
+/// Whether an earlier form of the same alternative has the same type. Two of the same type are not two forms of one text, so the
+/// later one is a file. An empty one counts for neither.
+fn is_extra(place: usize, parts: &[MessagePart]) -> bool {
+    let Some(parent) = parts[place].parent() else {
+        return false;
+    };
+    let kind = parent.content_type().and_then(|kind| kind.subtype()).unwrap_or("");
+    let says = |part: &MessagePart| !part.raw_body().trim_ascii().is_empty();
+    let own = type_of(&parts[place]);
+    kind.eq_ignore_ascii_case("alternative")
+        && says(&parts[place])
+        && parts[..place]
+            .iter()
+            .any(|part| part.parent().map(|p| p.id()) == Some(parent.id()) && type_of(part) == own && says(part))
 }
 
 /// Whether the place of a part says that it is the text of the message, whatever its name is.
@@ -487,29 +651,13 @@ fn is_the_text(place: usize, parts: &[MessagePart]) -> bool {
         return false;
     };
     let kind = parent.content_type().and_then(|kind| kind.subtype()).unwrap_or("");
-    // Two of the same type are not two forms of one text, so the later one is a file.
-    let type_of = |part: &MessagePart| {
-        let kind = part.content_type();
-        let sub = kind.and_then(|kind| kind.subtype()).unwrap_or("plain");
-        (
-            kind.map_or("text", |kind| kind.ctype()).to_lowercase(),
-            sub.to_lowercase(),
-        )
-    };
-    let again = || {
-        let own = type_of(&parts[place]);
-        let mut before = parts[..place]
-            .iter()
-            .filter(|part| part.parent().map(|p| p.id()) == Some(parent.id()));
-        before.any(|part| type_of(part) == own)
-    };
     // The first part of a related one is the text, and the others are its pictures.
-    (kind.eq_ignore_ascii_case("alternative") && !again())
+    (kind.eq_ignore_ascii_case("alternative") && !is_extra(place, parts))
         || (kind.eq_ignore_ascii_case("related") && parts[place - 1].id() == parent.id())
 }
 
 /// All text of a message stays in the database, also when its type is unusual or damaged. Attachments can be removed later.
-fn attachment(part: &MessagePart, is_the_text: bool, charset: Option<Charset>) -> Option<Attachment> {
+fn attachment(part: &MessagePart, is_the_text: bool, extra: bool, charset: Option<Charset>) -> Option<Attachment> {
     let again = readable(part.raw_headers(), charset);
     let named = again.as_ref().map_or(*part, |headers| headers.root().root_part());
     let name = named.attachment_name().unwrap_or("");
@@ -536,8 +684,8 @@ fn attachment(part: &MessagePart, is_the_text: bool, charset: Option<Charset>) -
     };
     let shown = part.is_text() && !asked && (part.in_text_body() || part.in_html_body());
     let only_text = part.parent().is_none() && (part.is_text() || readable);
-    if part.is_multipart() || shown || (!asked && (only_text || (readable && (is_the_text || name.trim().is_empty()))))
-    {
+    let is_body = shown || (!asked && (only_text || (readable && (is_the_text || name.trim().is_empty()))));
+    if part.is_multipart() || (!extra && is_body) {
         return None;
     }
     Some(Attachment {
@@ -872,6 +1020,26 @@ mod tests {
     }
 
     #[test]
+    fn letters_of_another_alphabet_cannot_disguise_a_site() {
+        for (site, shown) in [
+            ("p\u{430}ypal.example", "xn--pypal-4ve.example"),
+            ("\u{441}\u{43e}\u{440}\u{435}.example", "xn--e1argc.example"),
+            ("shop.p\u{430}ypal.example", "shop.xn--pypal-4ve.example"),
+            ("m\u{fc}ller.example", "m\u{fc}ller.example"),
+            (
+                "\u{43f}\u{43e}\u{447}\u{442}\u{430}.example",
+                "\u{43f}\u{43e}\u{447}\u{442}\u{430}.example",
+            ),
+            ("\u{4f8b}\u{3048}.example", "\u{4f8b}\u{3048}.example"),
+            ("p\u{430}ypal.example/x", "p\u{fffd}ypal.example/x"),
+            ("p\u{430}y\u{200b}pal.example", "p\u{fffd}y\u{fffd}pal.example"),
+        ] {
+            let message = parse(format!("From: Ana <ana@{site}>\r\n\r\nHi").as_bytes());
+            assert_eq!(message.sender_address, format!("ana@{shown}"));
+        }
+    }
+
+    #[test]
     fn the_sender_is_found_and_cannot_be_disguised() {
         for (from, name, address) in [
             ("Park, Zoe <zoe@example.com>", "Park, Zoe", "zoe@example.com"),
@@ -938,6 +1106,79 @@ mod tests {
             attached(&same(b"Content-Type: application/pdf; name=\"caf\xe9.pdf\"\r\n\r\nx"))[0].0,
             "café.pdf"
         );
+    }
+
+    #[test]
+    fn a_part_without_a_blank_line_is_still_shown() {
+        let one = |part: &str| format!("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n{part}\r\n--b--");
+        for raw in [
+            one("Hello Sam"),
+            one("Content-Type: text/plain\r\nHello Sam"),
+            "Subject: Hi\r\nHello Sam".to_string(),
+        ] {
+            assert_eq!(same(raw.as_bytes()).preview, "Hello Sam", "{raw}");
+        }
+        let file = one("Content-Type: application/pdf; name=a.pdf\r\nContent-Transfer-Encoding: base64\r\nJVBERg==");
+        let message = same(file.as_bytes());
+        assert_eq!(attached(&message), [("a.pdf", "application/pdf", 4)]);
+        let part = &message.stored.parts[1];
+        assert_eq!(content(&part.headers, part.body.as_ref().unwrap()), b"%PDF");
+    }
+
+    #[test]
+    fn a_damaged_byte_or_a_poor_label_spoils_no_more_than_it_must() {
+        let message = same(
+            b"From: Zo\xc3\xab Park <zoe@example.com>\r\nSubject: Caf\xc3\xa9 \xff\r\n\r\nD\xc3\xa9j\xc3\xa0 \xff",
+        );
+        assert_eq!(
+            (
+                message.sender_name.as_str(),
+                message.subject.as_str(),
+                message.preview.as_str()
+            ),
+            ("Zoë Park", "Café \u{fffd}", "Déjà \u{fffd}")
+        );
+        let disguised = same(b"From: Zo\xc3\xab Ma\xc3\xb1as <ceo@exam\xffple.com>\r\n\r\n");
+        assert_eq!(disguised.sender_address, "ceo@exam\u{fffd}ple.com");
+        for label in ["us-ascii", "ASCII", "ANSI_X3.4-1968", "iso-2022-kr", "hz-gb-2312"] {
+            let raw = format!("Content-Type: text/plain; charset={label}\r\n\r\nCafé");
+            assert_eq!(same(raw.as_bytes()).preview, "Café", "{label}");
+        }
+    }
+
+    #[test]
+    fn a_second_text_of_the_same_type_is_listed() {
+        let two = "Content-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nFirst\r\n--b\r\nContent-Type: text/plain\r\n\r\nSecond\r\n--b--";
+        let message = same(two.as_bytes());
+        assert_eq!(attached(&message), [("", "text/plain", 6)]);
+        assert_eq!(message.preview, "First");
+    }
+
+    #[test]
+    fn a_transfer_encoding_with_extra_signs_is_read() {
+        for label in ["base64;", "\"base64\"", "Base64 ; a=b"] {
+            let raw = format!("Content-Type: application/pdf\r\nContent-Transfer-Encoding: {label}\r\n\r\nJVBERg==");
+            let message = same(raw.as_bytes());
+            assert_eq!(attached(&message), [("", "application/pdf", 4)], "{label}");
+            let body = message.stored.parts[0].body.as_ref().unwrap();
+            assert_eq!(content(&message.stored.headers, body), b"%PDF", "{label}");
+        }
+        assert!(text(b"Content-Transfer-Encoding: base64;\r\n\r\n", b"SGk=") == Text::Plain("Hi".into()));
+    }
+
+    #[test]
+    fn flowed_text_is_joined() {
+        let body = b"https://example.com/a/ \r\nb \r\nc\r\n> quoted \r\nnext \r\n From here\r\n-- \r\nSam";
+        for (more, expected) in [
+            (
+                "; delsp=yes",
+                "https://example.com/a/bc\n> quoted \nnextFrom here\n-- \nSam",
+            ),
+            ("", "https://example.com/a/ b c\n> quoted \nnext From here\n-- \nSam"),
+        ] {
+            let headers = format!("Content-Type: text/plain; format=flowed{more}\r\n\r\n");
+            assert!(text(headers.as_bytes(), body) == Text::Plain(expected.into()), "{more}");
+        }
     }
 
     #[test]

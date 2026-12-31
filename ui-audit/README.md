@@ -10,7 +10,7 @@ Measures the real window against the UI checklist. It needs no person and no AI 
 | `npm run test:audit` | Plants a fault for each page rule and proves that it is caught |
 | `npm run check:release` | Fails unless every rule a script cannot check is recorded for this version, with both approvals |
 
-The report and its marked screenshots are in `ui-audit/report/`, which git ignores.
+The report and its marked screenshots are in `ui-audit/report/`, which git ignores. A full run also puts a picture of every state in every look in `ui-audit/report/looks/`.
 
 ## When a check fails
 

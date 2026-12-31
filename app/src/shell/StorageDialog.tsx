@@ -1,10 +1,12 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { quit, storage, type Stored } from '../native';
+import type { UpdateState } from '../updates/updates';
 
 type Problem = Exclude<Stored, { is: 'ready' }>;
 
 type Props = {
   stored: Problem;
+  updates: UpdateState | null;
   onChange(next: Stored): void;
 };
 
@@ -34,7 +36,7 @@ function words(stored: Problem) {
       return (
         <>
           <p>Windows no longer has the key that opens the mail on this computer. If you can bring it back, for example from a backup of Windows, do that and then choose Try again.</p>
-          <p>If you start again, Heron moves the old mail into a folder of its own and makes a new key. The old mail can then never be read again, even if the old key comes back. The mail on your servers stays as it is.</p>
+          <p>If you start again, Heron moves the old mail into a folder of its own and makes a new key. Heron can then no longer read the old mail, even if the old key comes back. The mail on your servers stays as it is.</p>
         </>
       );
     case 'keyDamaged':
@@ -53,21 +55,29 @@ function words(stored: Problem) {
               <li key={folder}>{folder}</li>
             ))}
           </ul>
+          <p>Its attachments stay in the folder "attachments" beside it.</p>
         </>
       );
     case 'inUse':
-      return <p>Another copy of Heron is using the mail on this computer, for example in another Windows session. Close it there, and then choose Try again.</p>;
+      return <p>Another copy of Heron is using the mail on this computer, for example in another Windows session. Quit Heron there, for example with File &gt; Quit or from the tray icon, and then choose Try again.</p>;
     case 'newer':
       return <p>A newer version of Heron has used the mail on this computer, and this version cannot open it. Nothing was changed. Install the newest version of Heron.</p>;
     case 'failed':
-      return <p>Nothing was deleted. Windows or the database says: {stored.reason}</p>;
+      return (
+        <>
+          <p>Nothing was deleted. Windows or the database says: {stored.reason}</p>
+          <p>Make sure that the disk has room and that no other program is using the stored mail, such as a backup program. Then choose Try again, or restart the computer first.</p>
+        </>
+      );
   }
 }
 
 /** Says why the stored mail did not open. Nothing is moved until the person asks for it. */
-export function StorageDialog({ stored, onChange }: Props) {
+export function StorageDialog({ stored, updates, onChange }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [working, setWorking] = useState(false);
+  /** What the last try has to say, when the title stays as it was. */
+  const [said, setSaid] = useState('');
   /** Also known before the page draws again, for two quick clicks. */
   const busy = useRef(false);
   useLayoutEffect(() => {
@@ -82,13 +92,15 @@ export function StorageDialog({ stored, onChange }: Props) {
   // The buttons of the last state are gone, and focus with them.
   useLayoutEffect(() => dialog.current!.querySelector('button')!.focus(), [stored.is]);
 
-  async function run(call: () => Promise<Stored>) {
+  async function run(call: () => Promise<Stored>, tries = false) {
     if (busy.current) return;
     busy.current = true;
     setWorking(true);
+    setSaid('');
     const next = await answered(call());
     busy.current = false;
     setWorking(false);
+    if (tries && next.is === stored.is) setSaid('The problem is still there.');
     onChange(next);
   }
   const goOn = () =>
@@ -101,11 +113,14 @@ export function StorageDialog({ stored, onChange }: Props) {
       await storage!.showAside();
       return stored;
     });
-  const tryAgain = () => run(() => storage!.open());
-  const startAgain = (shown: 'unreadable' | 'keyMissing') => run(() => storage!.startAgain(shown));
+  const tryAgain = () => run(() => storage!.open(), true);
+  const startAgain = (shown: 'unreadable' | 'keyMissing') => run(() => storage!.startAgain(shown), true);
 
   const { is } = stored;
-  const buttons: [string, () => unknown][] =
+  // A newer Heron can help here, and this dialog covers the other places that look for one.
+  const update = is === 'newer' || is === 'failed' ? updates : null;
+  /** A third entry is for a button that is busy for a reason of its own. It keeps its place, and focus, when its name changes. */
+  const buttons: [string, () => unknown, boolean?][] =
     stored.is === 'aside'
       ? [
           ['Continue', goOn],
@@ -114,6 +129,9 @@ export function StorageDialog({ stored, onChange }: Props) {
       : [
           ['Try again', tryAgain],
           ...(is === 'unreadable' || is === 'keyMissing' ? [['Set aside and start again', () => startAgain(is)] as [string, () => unknown]] : []),
+          ...(update
+            ? [[update.action?.label ?? 'Check for updates', () => busy.current || update.busy || (update.action?.run ?? update.check)(), update.busy] as [string, () => unknown, boolean]]
+            : []),
           ['Quit Heron', () => busy.current || quit!()],
         ];
   return (
@@ -130,11 +148,13 @@ export function StorageDialog({ stored, onChange }: Props) {
       <h2 id="storage-title">{TITLES[stored.is]}</h2>
       <div className="dialog-body" role="group" aria-labelledby="storage-title" tabIndex={0}>
         {words(stored)}
-        <p role="status">{working && 'Working'}</p>
+        {update && <p role="status">{update.words}</p>}
+        {/* A space when there is nothing to say, so that the line keeps its height and the buttons stay in place. */}
+        <p role="status">{working ? 'Working' : said || '\u00a0'}</p>
       </div>
       <div className="dialog-buttons" key={stored.is}>
-        {buttons.map(([name, press]) => (
-          <button key={name} type="button" className="btn" aria-disabled={working || undefined} onClick={() => void press()}>
+        {buttons.map(([name, press, waits]) => (
+          <button key={waits === undefined ? name : 'update'} type="button" className="btn" aria-disabled={working || waits || undefined} onClick={() => void press()}>
             {name}
           </button>
         ))}

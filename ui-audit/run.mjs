@@ -4,6 +4,7 @@
 //   npm run build && npm run audit:ui -- --full   every release: more sizes, looks, and extreme colors
 //
 // Exits with 1 when anything breaks a rule. Writes ui-audit/report/ with a list and marked screenshots.
+// The full run also writes a picture of every state in every look, for a person to look at.
 import axe from 'axe-core';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
@@ -66,6 +67,7 @@ async function openPage(combo, note) {
 
 async function audit(combo) {
   let state = 'loading';
+  let seen = 0;
   const note = (rule, detail, more = {}) => findings.push({ rule, combo: combo.name, state, detail, where: '', text: '', ...more });
   const { context, page } = await openPage(combo, note);
   // Text scales with the user's setting, so its floor does too.
@@ -74,6 +76,10 @@ async function audit(combo) {
     await eachState(page, () => page.goto(url), async (name) => {
       state = name;
       visited.push(`${combo.name}: ${name}`);
+      if (full) {
+        const file = `${String(++seen).padStart(2, '0')}-${name.replace(/\W+/g, '-')}.jpg`;
+        await page.screenshot({ path: join(out, 'looks', combo.name, file), type: 'jpeg', quality: 80 });
+      }
       const result = await page.evaluate((l) => window.__uiAudit(l), limits);
       if (name === 'start') console.log(`${combo.name}: ${result.counts.pairs} graphics beside text, at most ${result.counts.farthest} px from its middle`);
       if (name === 'start' && !result.counts.pairs) note('no-errors', 'No graphic beside text was found, so none was checked.');

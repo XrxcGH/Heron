@@ -26,10 +26,11 @@ const PICTURES: &str = "pic://localhost/";
 /// The same colors and sizes as in the app.
 const TOKENS: &str = include_str!("../../src/theme/tokens.css");
 const STYLE: &str = include_str!("frame.css");
-/// The only script that runs in the frame. It reports how tall the message is, and which link is in use.
+/// The only script that runs in the frame. It reports how tall the message is, which link is in use, and the keys
+/// Escape and Ctrl+F.
 const SCRIPT: &str = include_str!("frame.js");
 /// The policy allows the script by this. A test prints the right one when the script changes.
-const SCRIPT_HASH: &str = "sha256-hKU+1+c222uD5jhCYsgmuPc45F43OYbCPgxcw4UH0WA=";
+const SCRIPT_HASH: &str = "sha256-KWNJNjTmDrQtOZVb4p/jfMGJ9ts2XLT1+yEIdfeJv9E=";
 /// The oldest one goes away when there are more, if the page forgot to say so.
 const MOST: usize = 1000;
 
@@ -308,19 +309,37 @@ fn nothing() -> Answer {
     answer
 }
 
+/// The page has the height of the message, whatever the message says. In the elements themselves, at the end, nothing in a message can win over it.
+const GUARD: &str = "display:block!important;height:auto!important;min-height:0!important;max-height:none!important;aspect-ratio:auto!important;margin:0!important;transition:none!important;overflow:visible!important";
+/// The same for the box, which scrolls what is too wide. A transition would win over the height that frame.js sets, and never come to rest.
+const BOX: &str = "display:block!important;height:auto!important;max-height:none!important;aspect-ratio:auto!important;margin:0!important;transition:none!important;overflow:auto hidden!important";
+
 /// `look` is for a message without colors of its own. Any other one is shown on white, which is what its sender saw.
 fn document(message: &Cleaned, look: Option<&Look>) -> String {
     let (theme, own) = look.and_then(own_look).unwrap_or(("light", String::new()));
     let Cleaned {
-        html, css, body, dir, ..
+        html,
+        css,
+        body,
+        class,
+        id,
+        dir,
+        ..
     } = message;
     // The box scrolls to the side that the message reads to.
     let dir = dir.map_or(String::new(), |dir| format!(" dir=\"{dir}\""));
-    let body = body.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+    let escape = |value: &str| value.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+    let named = |name: &str, value: &str| match value {
+        "" => String::new(),
+        _ => format!(" {name}=\"{}\"", escape(value)),
+    };
+    // The styles of the message can go by these. Those of Heron do not.
+    let names = named("class", class) + &named("id", id);
+    let body = escape(body);
     // The box holds what floats, and scrolls what is too wide. It has a name of its own, so that a style of the message for its own
     // boxes does not change it.
     format!(
-        "<!doctype html><html data-theme=\"{theme}\" style=\"{own}\"><head><meta charset=\"utf-8\"><style>{TOKENS}{STYLE}</style><style>{css}</style><style>html,body{{display:block!important;height:auto!important;min-height:0!important;max-height:none!important}}</style></head><body style=\"{body}\"><heron-box{dir} style=\"display:block;overflow:auto hidden\">{html}</heron-box><script>{SCRIPT}</script></body></html>"
+        "<!doctype html><html data-theme=\"{theme}\" style=\"{own};{GUARD}\"><head><meta charset=\"utf-8\"><style>{TOKENS}{STYLE}</style><style>{css}</style></head><body{names} style=\"{body};{GUARD}\"><heron-box{dir} style=\"{BOX}\">{html}</heron-box><script>{SCRIPT}</script></body></html>"
     )
 }
 
@@ -456,6 +475,21 @@ mod tests {
     }
 
     #[test]
+    fn the_body_keeps_its_names_and_its_end_can_be_reached() {
+        let frames = Frames::new().unwrap();
+        let raw = html("<body class=dark id='a\"><script>' style='overflow:hidden!important'>Hi");
+        let shown = show(&frames, &raw, true);
+        let page = page(&frames, &shown);
+        assert!(
+            page.contains(&format!(
+                "<body class=\"dark\" id=\"a&quot;>&lt;script>\" style=\"overflow:hidden!important;{GUARD}\">"
+            )),
+            "{page}"
+        );
+        assert!(page.contains(&format!(";{GUARD}\"><head>")), "{page}");
+    }
+
+    #[test]
     fn only_the_pictures_of_a_message_are_served() {
         let frames = Frames::new().unwrap();
         let raw = html("<img src=cid:a@x><img src=cid:gone><img src=http://127.0.0.1/a.png>");
@@ -580,12 +614,10 @@ mod tests {
     fn plain_text_follows_the_look_of_the_app_and_html_does_not() {
         let frames = Frames::new().unwrap();
         let plain = show(&frames, "Content-Type: text/plain\r\n\r\nHi", true);
-        assert!(
-            page(&frames, &plain).contains("<html data-theme=\"dark\" style=\"--accent:#ffcc00;--text-scale:1.25\">")
-        );
+        assert!(page(&frames, &plain).contains("<html data-theme=\"dark\" style=\"--accent:#ffcc00;--text-scale:1.25;"));
         let own = show(&frames, &html("<body style='color:red\"><script>'>Hi"), true);
         assert!(
-            page(&frames, &own).contains("<html data-theme=\"light\" style=\"\">")
+            page(&frames, &own).contains(&format!("<html data-theme=\"light\" style=\";{GUARD}\">"))
                 && page(&frames, &own).contains("<body style=\"color:red&quot;")
                 && !page(&frames, &own).contains("\"><script>'")
         );

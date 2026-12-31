@@ -11,13 +11,18 @@ use std::{
     error::Error,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{select, sync::Semaphore, time::timeout};
 use url::{Host, Url};
 
 const MOST_BYTES: usize = 20 << 20;
+/// For all pictures of one message, so that it cannot fill the connection and the memory without a click.
+const MOST_BYTES_FOR_ONE: usize = 100 << 20;
 /// A small file can say that it is huge, and showing it takes four bytes for each pixel. The photos of good cameras have
 /// up to 61 million.
 const MOST_PIXELS: u64 = 65_000_000;
@@ -76,6 +81,8 @@ pub struct Batch {
     turn: Semaphore,
     /// Has no turns to give. It only tells when the message is closed.
     open: Semaphore,
+    /// What has arrived, also of pictures that were refused or cut off.
+    received: AtomicUsize,
 }
 
 impl Default for Batch {
@@ -83,6 +90,7 @@ impl Default for Batch {
         Batch {
             turn: Semaphore::new(AT_ONCE_FOR_ONE),
             open: Semaphore::new(0),
+            received: AtomicUsize::new(0),
         }
     }
 }
@@ -97,6 +105,7 @@ impl Batch {
 pub struct Pictures {
     client: Client,
     limits: Limits,
+    message_bytes: usize,
     /// A message can hold a thousand pictures.
     turn: Semaphore,
 }
@@ -116,6 +125,7 @@ impl Pictures {
         Ok(Pictures {
             client,
             limits,
+            message_bytes: MOST_BYTES_FOR_ONE,
             turn: Semaphore::new(AT_ONCE),
         })
     }
@@ -133,12 +143,15 @@ impl Pictures {
         let _own = batch.turn.acquire().await.map_err(|_| Refused::Failed)?;
         let _turn = self.turn.acquire().await.map_err(|_| Refused::Failed)?;
         // For all of it, so a server that sends one byte at a time is cut off too.
-        timeout(self.limits.time, self.download(address))
+        timeout(self.limits.time, self.download(address, batch))
             .await
             .map_err(|_| Refused::TooSlow)?
     }
 
-    async fn download(&self, address: &Url) -> Result<Picture, Refused> {
+    async fn download(&self, address: &Url, batch: &Batch) -> Result<Picture, Refused> {
+        if batch.received.load(Ordering::Relaxed) > self.message_bytes {
+            return Err(Refused::TooLarge);
+        }
         let request = self
             .client
             .get(address.clone())
@@ -153,7 +166,8 @@ impl Pictures {
         }
         let mut bytes: Vec<u8> = vec![];
         while let Some(more) = answer.chunk().await.map_err(why)? {
-            if bytes.len() + more.len() > most {
+            let all = batch.received.fetch_add(more.len(), Ordering::Relaxed) + more.len();
+            if bytes.len() + more.len() > most || all > self.message_bytes {
                 return Err(Refused::TooLarge);
             }
             bytes.extend_from_slice(&more);
@@ -183,6 +197,10 @@ pub(crate) fn client(start: ClientBuilder, limits: Limits, names: Arc<dyn Names>
                 return next.error(Refused::Redirects);
             }
             match check(next.url(), limits.public) {
+                // A router can answer the reader's own public address from inside. A known limit: a name that leads there still does.
+                Ok(()) if matches!(next.url().host(), Some(Host::Ipv4(_) | Host::Ipv6(_))) => {
+                    next.error(Refused::Private)
+                }
                 Ok(()) => next.follow(),
                 Err(refused) => next.error(refused),
             }
@@ -431,10 +449,7 @@ fn bitmap(bytes: &[u8], at: usize) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
     use reqwest::Certificate;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Mutex,
-    };
+    use std::sync::Mutex;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -604,6 +619,64 @@ mod tests {
             (result, asked.lock().unwrap().len()),
             (Err(Refused::Redirects), REDIRECTS + 1)
         );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_never_leads_to_an_address_in_numbers() {
+        let (secret, asked) = server(answer("200 OK", GIF), false).await;
+        let limits = Limits {
+            public: |ip| ip.is_loopback(),
+            bytes: 1000,
+            time: Duration::from_millis(1500),
+        };
+        let all = Pictures::with(limits, Arc::new(Made(vec!["127.0.0.1"], AtomicUsize::new(0)))).unwrap();
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1.",
+            "2130706433",
+            "0x7f.1",
+            "017700000001",
+            "[::1]",
+        ] {
+            let to = format!("302 Found\r\nLocation: http://{host}:{secret}/");
+            let (port, _) = server(answer(&to, b""), false).await;
+            let result = get(&all, format!("http://shop.example:{port}/")).await;
+            assert_eq!(result, Err(Refused::Private), "{host}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 0);
+        // The address in the message itself can be in numbers.
+        assert!(get(&all, format!("http://127.0.0.1:{secret}/")).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_message_has_a_total_for_its_pictures() {
+        let (port, asked) = server(answer("200 OK", GIF), false).await;
+        let good = Url::parse(&format!("http://shop.example:{port}/")).unwrap();
+        let mut all = pictures(&["127.0.0.1"]);
+        // A newsletter with many pictures stays far below the real total.
+        let batch = Batch::default();
+        for _ in 0..100 {
+            assert!(all.fetch(&good, &batch).await.is_ok());
+        }
+        all.message_bytes = 3 * GIF.len();
+        let batch = Batch::default();
+        for _ in 0..3 {
+            assert!(all.fetch(&good, &batch).await.is_ok());
+        }
+        for _ in 0..2 {
+            assert_eq!(all.fetch(&good, &batch).await, Err(Refused::TooLarge));
+        }
+        // The last one was not asked for, and another message starts from nothing.
+        assert!(all.fetch(&good, &Batch::default()).await.is_ok());
+        assert_eq!(asked.lock().unwrap().len(), 105);
+        // What arrived of a picture that failed halfway counts too.
+        let half = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 500\r\n\r\nGIF89a".to_vec();
+        let (broken, _) = server(half, false).await;
+        all.message_bytes = GIF.len() + 3;
+        let batch = Batch::default();
+        let bad = Url::parse(&format!("http://shop.example:{broken}/")).unwrap();
+        assert_eq!(all.fetch(&bad, &batch).await, Err(Refused::Failed));
+        assert_eq!(all.fetch(&good, &batch).await, Err(Refused::TooLarge));
     }
 
     #[tokio::test]

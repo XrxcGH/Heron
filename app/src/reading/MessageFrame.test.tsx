@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import script from '../../src-tauri/src/frame.js?raw';
+import rust from '../../src-tauri/src/frame.rs?raw';
 import style from '../../src-tauri/src/frame.css?raw';
 import tokens from '../theme/tokens.css?raw';
 import addresses from './addresses.txt?raw';
@@ -14,9 +15,11 @@ import { ReadingPane } from './ReadingPane';
 import './reading.css';
 
 const LINK = 'https://example.org/a';
+const styleOf = (name: string) => new RegExp(`const ${name}: &str =\\s*"([^"]+)";`).exec(rust)![1]!;
+const [guard, box] = [styleOf('GUARD'), styleOf('BOX')];
 /** What the app builds for a message, with the same script and styles. */
-const document_ = (html: string) =>
-  `data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html><html data-theme="light"><style>${tokens}${style}</style><body><heron-box style="display:block;overflow:auto hidden">${html}</heron-box><script>${script}</script></body></html>`)}`;
+const document_ = (html: string, css = '', body = '') =>
+  `data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html><html data-theme="light" style="${guard}"><style>${tokens}${style}</style><style>${css}</style><body class="b" style="${body};${guard}"><heron-box style="${box}">${html}</heron-box><script>${script}</script></body></html>`)}`;
 
 function made(html: string, more: Partial<Shown> = {}) {
   let id = 0;
@@ -194,6 +197,34 @@ describe('a message in its frame', () => {
     await tall(100);
     await userEvent.click(page.frameLocator(page.elementLocator(frame()!)).getByText('more'));
     await tall(420);
+  });
+
+  it.each([
+    ['.b{height:200px!important;overflow:hidden!important}'],
+    ['.b{display:none!important}'],
+    ['.b{aspect-ratio:4/1}'],
+    [':root{aspect-ratio:4/1!important}'],
+    ['.b{margin-bottom:-500px!important}'],
+    ['*{aspect-ratio:4/1!important}'],
+    ['*{min-height:0!important}'],
+    ['*{max-height:200px!important}', 'max-height:none!important;'],
+    ['*{transition:all .3s}'],
+    ['*{transition:all .3s!important}'],
+    ['', '', 'height:300px!important;aspect-ratio:4/1!important'],
+  ])('has the height of its content with %s', async (css, own = '', body = '') => {
+    // The inner part flows out of the outer one.
+    const html = `<div style="height:100px;${own}"><div style="height:900px;width:50px;${own}"></div></div>`;
+    await draw(made('', { address: document_(html, css, body) }));
+    await tall(900);
+    // And it comes to rest there.
+    const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+    await wait(400);
+    const more = vi.fn();
+    window.addEventListener('message', more);
+    await wait(150);
+    window.removeEventListener('message', more);
+    expect(more).not.toHaveBeenCalled();
+    expect(frame()!.offsetHeight).toBe(900);
   });
 
   it('stays where the person scrolled to inside a very tall message', async () => {

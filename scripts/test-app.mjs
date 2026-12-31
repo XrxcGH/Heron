@@ -54,7 +54,7 @@ R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7
 Content-Type: text/html
 
 <base href="${at}/base/"><meta http-equiv=refresh content="1;url=${at}/refresh"><link rel=stylesheet href="${at}/css"><link rel=preconnect href="${at}"><link rel=prefetch href="${at}/prefetch">
-<style>@import url(${at}/import);@font-face{font-family:x;src:url(${at}/font)}body{font-family:x;background:url(${at}/bg)}.tall{height:100vh}</style>
+<style>@import url(${at}/import);@font-face{font-family:x;src:url(${at}/font)}body{font-family:x;background:url(${at}/bg)}.tall{height:100vh}.low{height:200px!important;overflow:hidden!important}</style><body class=low style="height:300px!important">
 <div style="height:333px;position:fixed">Hello</div><div class=tall>Tall</div><img src="${at}/img" srcset="${at}/srcset 2x"><img src=x onerror="parent.postMessage({bad:1},'*')"><script>parent.postMessage({bad:2},'*')</script>
 <svg><script>parent.postMessage({bad:3},'*')</script><image href="${at}/svg"/></svg><iframe src="${at}/iframe"></iframe><object data="${at}/object"></object><embed src="${at}/embed"><video src="${at}/video" autoplay poster="${at}/poster"></video>
 <form action="${at}/form"><input name=a autofocus onfocus="parent.postMessage({bad:4},'*')"><button>Send</button></form>
@@ -307,7 +307,7 @@ try {
   // Playwright keeps a page awake that nobody can see, so the rest goes without it.
   assert.deepEqual(faults, [], 'the page of the app had an error');
   await browser.close();
-  const ask = await connect(faults);
+  let ask = await connect(faults);
   /** How many pictures the page draws in a second. */
   const drawn = () =>
     ask(async () => {
@@ -376,6 +376,17 @@ try {
   await wait(500);
   assert.deepEqual(reached, [], 'the message reached the network');
   assert.deepEqual(faults, [], 'the page of the app had an error');
+  step = 'end the process that draws the page';
+  await ask(() => void (window.beforeTheEnd = true));
+  // Only those that the WebView2 of this test started.
+  const ended = execFileSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe' AND ParentProcessId=${webview}" | Where-Object { $_.CommandLine -like '*--type=renderer*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force; $_.ProcessId }`], { encoding: 'utf8', timeout: 30_000 }).trim();
+  assert.ok(ended, 'no process draws the page');
+  // A page that is gone may never answer, so each try has a limit.
+  const back = async () => {
+    const again = await connect(faults);
+    return (await again(() => !window.beforeTheEnd && document.querySelector('[role=option]') !== null)) && again;
+  };
+  ask = await until('the page to come back', () => Promise.race([back().catch(() => null), wait(1000)]));
   step = 'quit from the menu';
   await press('File');
   await until('the menu', () => ask(() => document.querySelector('[role=menu]') !== null));

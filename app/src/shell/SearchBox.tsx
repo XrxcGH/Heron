@@ -13,30 +13,45 @@ export function SearchBox({ commands, onLeave }: { commands: Command[]; onLeave(
   const results = useRef<HTMLDivElement>(null);
   /** What had focus before the search box, which gets it back after a command. */
   const before = useRef<HTMLElement | null>(null);
+  /** Whether the window lost focus while the box had it, as with Alt+Tab. */
+  const away = useRef(false);
   const id = useId();
-  const found = findCommands(commands, query).slice(0, SHOWN);
+  const all = findCommands(commands, query);
+  const found = all.slice(0, SHOWN);
+  // The results can get fewer while one far down is chosen.
+  const at = Math.min(active, found.length - 1);
   const showing = open && query.trim() !== '';
 
   useLayoutEffect(() => {
     if (showing) keepInside(results.current!);
   }, [showing, query]);
 
+  function goBack() {
+    if (before.current?.isConnected) before.current.focus();
+    else onLeave();
+  }
+
   function run(command: Command) {
     setQuery('');
     setOpen(false);
-    if (before.current?.isConnected) before.current.focus();
-    else onLeave();
+    goBack();
     command.run();
+  }
+
+  function choose(index: number) {
+    setActive(index);
+    document.getElementById(`${id}-${index}`)?.scrollIntoView({ block: 'nearest' });
   }
 
   function onKeyDown(event: KeyboardEvent) {
     if (event.key === 'Escape') {
+      if (!query) goBack();
       setQuery('');
       setOpen(false);
     } else if (!showing || !found.length) return;
-    else if (event.key === 'ArrowDown') setActive((active + 1) % found.length);
-    else if (event.key === 'ArrowUp') setActive((active - 1 + found.length) % found.length);
-    else if (event.key === 'Enter') run(found[active]!);
+    else if (event.key === 'ArrowDown') choose((at + 1) % found.length);
+    else if (event.key === 'ArrowUp') choose((at - 1 + found.length) % found.length);
+    else if (event.key === 'Enter') run(found[at]!);
     else return;
     event.preventDefault();
   }
@@ -52,7 +67,7 @@ export function SearchBox({ commands, onLeave }: { commands: Command[]; onLeave(
         aria-expanded={showing}
         aria-controls={`${id}-list`}
         aria-autocomplete="list"
-        aria-activedescendant={showing && found[active] ? `${id}-${active}` : undefined}
+        aria-activedescendant={showing && found[at] ? `${id}-${at}` : undefined}
         placeholder="Search or run a command"
         autoComplete="off"
         spellCheck={false}
@@ -63,10 +78,13 @@ export function SearchBox({ commands, onLeave }: { commands: Command[]; onLeave(
           setOpen(true);
         }}
         onFocus={(event) => {
-          before.current = event.relatedTarget as HTMLElement | null;
+          if (!away.current) before.current = event.relatedTarget as HTMLElement | null;
           setOpen(true);
         }}
-        onBlur={() => setOpen(false)}
+        onBlur={(event) => {
+          away.current = document.activeElement === event.currentTarget;
+          setOpen(false);
+        }}
         onKeyDown={onKeyDown}
       />
       {showing && (
@@ -77,7 +95,7 @@ export function SearchBox({ commands, onLeave }: { commands: Command[]; onLeave(
                 key={command.id}
                 id={`${id}-${index}`}
                 role="option"
-                aria-selected={index === active}
+                aria-selected={index === at}
                 className="search-result"
                 onMouseMove={() => setActive(index)}
                 onClick={() => run(command)}
@@ -89,6 +107,7 @@ export function SearchBox({ commands, onLeave }: { commands: Command[]; onLeave(
           </div>
           <p role="status">
             {found.length ? '' : 'No command, setting, or folder matches. '}
+            {all.length > SHOWN && `Showing ${SHOWN} of ${all.length}. Type more to narrow the list. `}
             Message search arrives in Stage 4.
           </p>
         </div>
