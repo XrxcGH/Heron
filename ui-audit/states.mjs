@@ -47,12 +47,14 @@ function standIn(document_) {
   };
 }
 
-/** What the app can say about its stored mail. The other answers look like the last one. */
+/** Every answer about stored mail that shows a dialog. */
 const STORED = [
   { is: 'unreadable' },
   { is: 'keyMissing' },
   { is: 'keyDamaged' },
   { is: 'aside', folders: [`C:\\Users\\Public\\${'com.example.heron.'.repeat(6)}\\mail\\Damaged mail 1`] },
+  { is: 'inUse' },
+  { is: 'newer' },
   { is: 'failed', reason: 'Access is denied.' },
 ];
 

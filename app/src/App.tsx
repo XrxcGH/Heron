@@ -590,10 +590,11 @@ export function App() {
         <span>{conversations.length.toLocaleString('en-US')} conversations</span>
       </footer>
       {question && frames && <LinkDialog question={question} onOpen={frames.open} onClose={() => setQuestion(null)} />}
-      {stored && stored.is !== 'ready' && <StorageDialog stored={stored} onChange={setStored} />}
+      {stored && stored.is !== 'ready' && <StorageDialog stored={stored} updates={updates} onChange={setStored} />}
       {offers && <StartupDialog onDone={() => change({ startupOffered: true })} />}
       {closing && tray && quit && (
         <TrayDialog
+          mailOpen={stored === null || stored.is === 'ready' || stored.is === 'aside'}
           onShown={tray.explained}
           onRead={() => change({ trayExplained: true })}
           onHidden={() => {

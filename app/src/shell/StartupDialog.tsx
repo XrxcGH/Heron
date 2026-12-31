@@ -30,8 +30,19 @@ export function StartupDialog({ onDone }: { onDone(): void }) {
     }
     busy.current = false;
   }
+  // Not while Windows is asked, so that a refusal is seen.
+  const notNow = () => busy.current || onDone();
   return (
-    <dialog ref={dialog} aria-labelledby="startup-title" onCancel={onDone}>
+    <dialog
+      ref={dialog}
+      aria-labelledby="startup-title"
+      // The browser closes on a second Escape even when the first cancel was prevented.
+      onKeyDown={(event) => busy.current && event.key === 'Escape' && event.preventDefault()}
+      onCancel={(event) => {
+        event.preventDefault();
+        notNow();
+      }}
+    >
       <h2 id="startup-title">Start Heron with Windows?</h2>
       <div className="dialog-body" role="group" aria-labelledby="startup-title" tabIndex={0}>
         <p>Heron has to be running to do its work on time. Once it can connect to an account, that includes bringing in new mail, sending scheduled messages, and running rules and reminders.</p>
@@ -42,7 +53,7 @@ export function StartupDialog({ onDone }: { onDone(): void }) {
         <button ref={yes} type="button" className="btn" onClick={() => void turnOn()}>
           Start with Windows
         </button>
-        <button type="button" className="btn" onClick={onDone}>
+        <button type="button" className="btn" onClick={notNow}>
           Not now
         </button>
       </div>

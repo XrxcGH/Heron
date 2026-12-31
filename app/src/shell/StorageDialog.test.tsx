@@ -5,9 +5,18 @@ import { page, userEvent } from 'vitest/browser';
 import { App } from '../App';
 import type { Stored } from '../native';
 import { render, settle, unmount } from '../test/render';
+import type { Progress } from '../updates/updates';
+import { StorageDialog } from './StorageDialog';
 
 const native = vi.hoisted(() => ({
   quit: vi.fn(),
+  updates: {
+    choose: vi.fn(async (): Promise<Progress> => ({ is: 'unknown' })),
+    check: vi.fn(async () => true),
+    download: vi.fn(),
+    restart: vi.fn(),
+    onProgress: vi.fn((_changed: (progress: Progress) => void) => () => {}),
+  },
   storage: {
     open: vi.fn<() => Promise<Stored>>(),
     startAgain: vi.fn<(shown: string) => Promise<Stored>>(),
@@ -15,7 +24,7 @@ const native = vi.hoisted(() => ({
     asideTold: vi.fn(async () => {}),
   },
 }));
-vi.mock('../native', () => ({ frames: null, updates: null, tray: null, startup: null, setUnread: () => {}, setWindowMode: () => {}, ...native }));
+vi.mock('../native', () => ({ frames: null, tray: null, startup: null, setUnread: () => {}, setWindowMode: () => {}, ...native }));
 
 beforeEach(async () => {
   localStorage.clear();
@@ -51,6 +60,8 @@ it('shows nothing when the mail is ready', async () => {
 
 const AGAIN = ['Try again', 'Set aside and start again', 'Quit Heron'];
 const STOP = ['Try again', 'Quit Heron'];
+/** Where a newer Heron can help, the person can look for one here, because this dialog covers Settings. */
+const LOOK = ['Try again', 'Check for updates', 'Quit Heron'];
 
 it.each<[Stored, string, string[]]>([
   [{ is: 'unreadable' }, 'Heron cannot read its stored mail', AGAIN],
@@ -58,8 +69,8 @@ it.each<[Stored, string, string[]]>([
   [{ is: 'keyDamaged' }, 'The key to your stored mail is damaged', STOP],
   [aside, 'Your old mail was set aside', ['Continue', 'Open folder']],
   [{ is: 'inUse' }, 'Heron is already open somewhere else', STOP],
-  [{ is: 'newer' }, 'This mail needs a newer Heron', STOP],
-  [{ is: 'failed', reason: 'Access is denied.' }, 'Heron could not open its stored mail', STOP],
+  [{ is: 'newer' }, 'This mail needs a newer Heron', LOOK],
+  [{ is: 'failed', reason: 'Access is denied.' }, 'Heron could not open its stored mail', LOOK],
 ])('shows $is in a small window', async (stored, title, buttons) => {
   document.title = 'Heron';
   document.documentElement.lang = 'en';
@@ -77,6 +88,106 @@ it.each<[Stored, string, string[]]>([
   expect(violations.map((v) => v.id)).toEqual([]);
 });
 
+const tell = async (progress: Progress) => {
+  await act(async () => native.updates.onProgress.mock.lastCall![0](progress));
+  await settle();
+};
+const button = (name: string) => [...open()!.querySelectorAll('button')].find((each) => each.textContent === name)!;
+/** The status bar behind the dialog has a button of the same name. */
+const inDialog = (name: string) => page.getByRole('dialog').getByRole('button', { name, exact: true });
+const pressInDialog = async (name: string) => {
+  await inDialog(name).click();
+  await settle();
+};
+
+it.each<Stored>([{ is: 'newer' }, { is: 'failed', reason: 'Access is denied.' }])('looks for an update and installs it while $is', async (stored) => {
+  await start(stored);
+  const said = () => [...open()!.querySelectorAll('[role="status"]')].map((each) => each.textContent).join('');
+  expect(said().trim()).toBe('Not checked yet.');
+  await press('Check for updates');
+  expect(native.updates.check).toHaveBeenCalledOnce();
+  const look = button('Check for updates');
+  await tell({ is: 'checking' });
+  expect(said().trim()).toBe('Looking for a newer Heron.');
+  expect(look.getAttribute('aria-disabled')).toBe('true');
+  await act(async () => look.click());
+  expect(native.updates.check).toHaveBeenCalledOnce();
+  await tell({ is: 'offered', version: '1.2.3' });
+  expect(said().trim()).toBe('Heron 1.2.3 is available.');
+  // The same button, so it keeps focus when its name changes.
+  expect(look.textContent).toBe('Download');
+  expect(document.activeElement).toBe(look);
+  await pressInDialog('Download');
+  expect(native.updates.download).toHaveBeenCalledOnce();
+  await tell({ is: 'ready', version: '1.2.3' });
+  await pressInDialog('Restart to update');
+  expect(native.updates.restart).toHaveBeenCalledOnce();
+});
+
+it.each<Stored>([{ is: 'newer' }, { is: 'failed', reason: 'Access is denied.' }])('fits $is with an update at large text', async (stored) => {
+  localStorage.setItem('heron.settings', JSON.stringify({ textSize: 150 }));
+  await page.viewport(480, 480);
+  await start(stored);
+  await tell({ is: 'ready', version: '10.20.30-beta.40' });
+  for (const name of ['Try again', 'Restart to update', 'Quit Heron']) await expect.element(inDialog(name)).toBeInViewport({ ratio: 1 });
+});
+
+it('shows nothing about updates where Heron has none', async () => {
+  await render(<StorageDialog stored={{ is: 'newer' }} updates={null} onChange={() => {}} />);
+  expect([...open()!.querySelectorAll('button')].map((each) => each.textContent)).toEqual(STOP);
+  expect(open()!.querySelectorAll('[role="status"]')).toHaveLength(1);
+});
+
+it('says to quit the other Heron, because closing its window does not stop it', async () => {
+  await start({ is: 'inUse' });
+  expect(open()!.textContent).toContain('Quit Heron there, for example with File > Quit or from the tray icon, and then choose Try again.');
+});
+
+const PROBLEM = 'The problem is still there.';
+
+it('says each time that trying again did not help', async () => {
+  await start({ is: 'inUse' });
+  const status = () => open()!.querySelector('.dialog-body [role="status"]')!;
+  const heard: string[] = [];
+  new MutationObserver(() => heard.push(status().textContent!.trim())).observe(status(), { childList: true, characterData: true, subtree: true });
+  expect(status().textContent!.trim()).toBe('');
+  for (let i = 0; i < 2; i++) {
+    let answer = (_stored: Stored) => {};
+    native.storage.open.mockReturnValue(new Promise((done) => (answer = done)));
+    await press('Try again');
+    await act(async () => answer({ is: 'inUse' }));
+  }
+  await settle();
+  expect(heard).toEqual(['Working', PROBLEM, 'Working', PROBLEM]);
+  // Another problem has a title of its own, which says enough.
+  native.storage.open.mockResolvedValue({ is: 'newer' });
+  await press('Try again');
+  expect(open()!.textContent).not.toContain(PROBLEM);
+});
+
+it('keeps the buttons in place while it works', async () => {
+  await page.viewport(480, 480);
+  await start({ is: 'inUse' });
+  let answer = (_stored: Stored) => {};
+  native.storage.open.mockReturnValue(new Promise((done) => (answer = done)));
+  const top = () => button('Try again').getBoundingClientRect().top;
+  const before = top();
+  await press('Try again');
+  expect(top()).toBe(before);
+  await act(async () => answer({ is: 'inUse' }));
+  expect(top()).toBe(before);
+});
+
+it('says what to do after a failure', async () => {
+  await start({ is: 'failed', reason: 'Access is denied.' });
+  expect(open()!.textContent).toContain('Make sure that the disk has room and that no other program is using the stored mail, such as a backup program. Then choose Try again, or restart the computer first.');
+});
+
+it('does not promise that a new key loses the old mail for good', async () => {
+  await start({ is: 'keyMissing' });
+  expect(open()!.textContent).toContain('Heron can then no longer read the old mail, even if the old key comes back.');
+});
+
 it('starts again only by its button, and then says where the old mail is', async () => {
   await start({ is: 'unreadable' });
   await escape();
@@ -87,6 +198,7 @@ it('starts again only by its button, and then says where the old mail is', async
   await press('Set aside and start again');
   expect(native.storage.startAgain).toHaveBeenCalledExactlyOnceWith('unreadable');
   expect(open()!.textContent).toContain(FOLDER);
+  expect(open()!.textContent).toContain('Its attachments stay in the folder "attachments" beside it.');
   expect(focused()).toBe('Continue');
   await press('Open folder');
   expect(native.storage.showAside).toHaveBeenCalledOnce();

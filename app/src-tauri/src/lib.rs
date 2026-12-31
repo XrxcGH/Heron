@@ -7,7 +7,7 @@ mod updates;
 use frame::Frames;
 use tauri::{
     webview::{NewWindowResponse, PageLoadEvent},
-    Emitter, Manager, WebviewWindowBuilder,
+    Emitter, Manager, RunEvent, WebviewWindowBuilder,
 };
 
 /// Tauri's own settings for WebView2, which these replace, and two more: no address outside the app can be reached, also not for calls. Pictures come
@@ -95,6 +95,12 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(tray::on_window_event)
-        .run(tauri::generate_context!())
-        .expect("Heron could not start");
+        .build(tauri::generate_context!())
+        .expect("Heron could not start")
+        // Every way out comes by here, also a restart. Only the installer of an update ends Heron without it.
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                storage::close(app);
+            }
+        });
 }

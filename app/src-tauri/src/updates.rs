@@ -1,6 +1,6 @@
 //! Keeps Heron up to date from its releases on GitHub. The window asks for each step, and cannot choose where an update comes from.
 
-use crate::{startup, tray};
+use crate::{startup, storage, tray};
 use heron_net::updates::{is_from_github, is_release, list, update_client};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -511,7 +511,12 @@ pub async fn download_update(app: AppHandle, updates: State<'_, Updates>) -> Res
 #[tauri::command(async)]
 pub fn restart_to_update(app: AppHandle, updates: State<Updates>) {
     // The updater has hidden the window and the tray icon by the time that an installer fails.
-    updates.restart(Ready::install, || {
+    let install = |ready: Ready, restart: bool| {
+        // The installer ends Heron at once.
+        storage::close(&app);
+        ready.install(restart);
+    };
+    updates.restart(install, || {
         startup::show_after_restart();
         app.restart()
     });
@@ -522,9 +527,12 @@ pub fn quit(app: &AppHandle) {
     let hide = || {
         tray::hide(app);
     };
-    let handle = app.clone();
-    app.state::<Updates>()
-        .quit(hide, Ready::install, move || handle.exit(0));
+    let (handle, closing) = (app.clone(), app.clone());
+    let install = move |ready: Ready, restart: bool| {
+        storage::close(&closing);
+        ready.install(restart);
+    };
+    app.state::<Updates>().quit(hide, install, move || handle.exit(0));
 }
 
 #[cfg(test)]
