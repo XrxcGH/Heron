@@ -39,16 +39,25 @@ export const updates: Updates | null = inApp
 /** What the app says about its stored mail. */
 export type Stored =
   | { is: 'ready' }
-  | { is: 'unreadable' | 'keyMissing' | 'inUse' | 'newer' }
+  | { is: 'unreadable' | 'keyMissing' | 'keyDamaged' | 'inUse' | 'newer' }
   | { is: 'aside'; folders: string[] }
   | { is: 'failed'; reason: string };
 
 export const storage = inApp
   ? {
       open: () => invoke<Stored>('open_mail', {}),
-      startAgain: () => invoke<Stored>('start_again', {}),
+      /** With the problem that the person saw. Nothing happens when it is another one by now. */
+      startAgain: (shown: 'unreadable' | 'keyMissing') => invoke<Stored>('start_again', { shown }),
       showAside: () => invoke<void>('show_aside', {}),
       asideTold: () => invoke<void>('aside_told', {}),
+    }
+  : null;
+
+/** Whether Windows starts Heron. */
+export const startup = inApp
+  ? {
+      isOn: () => invoke<boolean>('starts_with_windows', {}),
+      set: (on: boolean) => invoke<void>('set_start_with_windows', { on }),
     }
   : null;
 

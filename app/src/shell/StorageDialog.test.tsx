@@ -10,12 +10,12 @@ const native = vi.hoisted(() => ({
   quit: vi.fn(),
   storage: {
     open: vi.fn<() => Promise<Stored>>(),
-    startAgain: vi.fn<() => Promise<Stored>>(),
+    startAgain: vi.fn<(shown: string) => Promise<Stored>>(),
     showAside: vi.fn(async () => {}),
     asideTold: vi.fn(async () => {}),
   },
 }));
-vi.mock('../native', () => ({ frames: null, updates: null, tray: null, setUnread: () => {}, setWindowMode: () => {}, ...native }));
+vi.mock('../native', () => ({ frames: null, updates: null, tray: null, startup: null, setUnread: () => {}, setWindowMode: () => {}, ...native }));
 
 beforeEach(async () => {
   localStorage.clear();
@@ -55,6 +55,7 @@ const STOP = ['Try again', 'Quit Heron'];
 it.each<[Stored, string, string[]]>([
   [{ is: 'unreadable' }, 'Heron cannot read its stored mail', AGAIN],
   [{ is: 'keyMissing' }, 'The key to your stored mail is missing', AGAIN],
+  [{ is: 'keyDamaged' }, 'The key to your stored mail is damaged', STOP],
   [aside, 'Your old mail was set aside', ['Continue', 'Open folder']],
   [{ is: 'inUse' }, 'Heron is already open somewhere else', STOP],
   [{ is: 'newer' }, 'This mail needs a newer Heron', STOP],
@@ -84,7 +85,7 @@ it('starts again only by its button, and then says where the old mail is', async
   expect(native.storage.startAgain).not.toHaveBeenCalled();
   native.storage.startAgain.mockResolvedValue(aside);
   await press('Set aside and start again');
-  expect(native.storage.startAgain).toHaveBeenCalledOnce();
+  expect(native.storage.startAgain).toHaveBeenCalledExactlyOnceWith('unreadable');
   expect(open()!.textContent).toContain(FOLDER);
   expect(focused()).toBe('Continue');
   await press('Open folder');
@@ -93,6 +94,15 @@ it('starts again only by its button, and then says where the old mail is', async
   await press('Continue');
   expect(native.storage.asideTold).toHaveBeenCalledOnce();
   expect(open()).toBe(null);
+});
+
+it('sends the problem it showed, and shows the one that is there by then', async () => {
+  await start({ is: 'keyMissing' });
+  native.storage.startAgain.mockResolvedValue({ is: 'unreadable' });
+  await press('Set aside and start again');
+  expect(native.storage.startAgain).toHaveBeenCalledExactlyOnceWith('keyMissing');
+  await expect.element(page.getByRole('dialog', { name: 'Heron cannot read its stored mail' })).toBeVisible();
+  expect(focused()).toBe('Try again');
 });
 
 it('takes Escape as Continue once the old mail is set aside', async () => {

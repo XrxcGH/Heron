@@ -14,6 +14,7 @@ export const answered = (call: Promise<Stored>) => call.catch((error): Stored =>
 const TITLES: Record<Problem['is'], string> = {
   unreadable: 'Heron cannot read its stored mail',
   keyMissing: 'The key to your stored mail is missing',
+  keyDamaged: 'The key to your stored mail is damaged',
   aside: 'Your old mail was set aside',
   inUse: 'Heron is already open somewhere else',
   newer: 'This mail needs a newer Heron',
@@ -34,6 +35,13 @@ function words(stored: Problem) {
         <>
           <p>Windows no longer has the key that opens the mail on this computer. If you can bring it back, for example from a backup of Windows, do that and then choose Try again.</p>
           <p>If you start again, Heron moves the old mail into a folder of its own and makes a new key. The old mail can then never be read again, even if the old key comes back. The mail on your servers stays as it is.</p>
+        </>
+      );
+    case 'keyDamaged':
+      return (
+        <>
+          <p>The key that Windows keeps for the mail on this computer is damaged. Nothing was changed. If you can bring the key back, for example from a backup of Windows, do that and then choose Try again.</p>
+          <p>If you cannot, open Credential Manager in Windows, choose Windows Credentials, and under Generic Credentials remove "Heron: Database key". Then choose Try again. Heron says that the key is missing and lets you start again. The mail on your servers stays as it is.</p>
         </>
       );
     case 'aside':
@@ -94,8 +102,9 @@ export function StorageDialog({ stored, onChange }: Props) {
       return stored;
     });
   const tryAgain = () => run(() => storage!.open());
-  const startAgain = () => run(() => storage!.startAgain());
+  const startAgain = (shown: 'unreadable' | 'keyMissing') => run(() => storage!.startAgain(shown));
 
+  const { is } = stored;
   const buttons: [string, () => unknown][] =
     stored.is === 'aside'
       ? [
@@ -104,7 +113,7 @@ export function StorageDialog({ stored, onChange }: Props) {
         ]
       : [
           ['Try again', tryAgain],
-          ...(stored.is === 'unreadable' || stored.is === 'keyMissing' ? [['Set aside and start again', startAgain] as [string, () => unknown]] : []),
+          ...(is === 'unreadable' || is === 'keyMissing' ? [['Set aside and start again', () => startAgain(is)] as [string, () => unknown]] : []),
           ['Quit Heron', () => busy.current || quit!()],
         ];
   return (

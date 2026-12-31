@@ -1,7 +1,8 @@
 //! Opens Heron's mail database, and tells the window what is wrong when it cannot.
 
-use heron_store::{is_damage, KeyStore, OpenError, Store, WindowsKeys};
-use serde::Serialize;
+use crate::tray;
+use heron_store::{is_damage, KeyError, KeyStore, OpenError, Store, WindowsKeys};
+use serde::{Deserialize, Serialize};
 use std::{
     env,
     path::{Path, PathBuf},
@@ -21,11 +22,20 @@ pub enum Stored {
     },
     Unreadable,
     KeyMissing,
+    KeyDamaged,
     InUse,
     Newer,
     Failed {
         reason: String,
     },
+}
+
+/// The problem that the person saw when they chose to start again.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Shown {
+    Unreadable,
+    KeyMissing,
 }
 
 pub struct Storage {
@@ -35,13 +45,20 @@ pub struct Storage {
     store: Mutex<Option<Store>>,
 }
 
+const TEST_FOLDER: &str = "HERON_TEST_FOLDER";
+
+/// What Heron calls its entries in Windows.
+pub fn name() -> &'static str {
+    match env::var_os(TEST_FOLDER) {
+        Some(_) => "Heron test",
+        None => "Heron",
+    }
+}
+
 /// The test of the finished app sets HERON_TEST_FOLDER, so that it never touches real mail or the real key.
 pub fn for_app(data: PathBuf) -> Storage {
-    let (dir, name) = match env::var_os("HERON_TEST_FOLDER") {
-        Some(folder) => (PathBuf::from(folder), "Heron test"),
-        None => (data.join("mail"), "Heron"),
-    };
-    let keys = WindowsKeys::new(name)
+    let dir = env::var_os(TEST_FOLDER).map_or_else(|| data.join("mail"), PathBuf::from);
+    let keys = WindowsKeys::new(name())
         .map(|keys| Box::new(keys) as Box<dyn KeyStore>)
         .map_err(|error| error.to_string());
     Storage::new(dir, keys)
@@ -65,16 +82,17 @@ impl Storage {
     }
 
     /// Sets a database that cannot be read aside, after the person chose that. Never deletes anything.
-    fn start_again(&self) -> Stored {
+    /// Does nothing when the problem is another one by now, because the person has not read what starting again does for it.
+    fn start_again(&self, shown: Shown) -> Stored {
         let keys = match &self.keys {
             Ok(keys) => keys.as_ref(),
             Err(reason) => return Stored::Failed { reason: reason.clone() },
         };
         let mut store = self.store();
-        let made_room = match opened(&mut store, &self.dir, keys) {
-            Stored::Unreadable => Store::set_aside(&self.dir).map(drop),
-            Stored::KeyMissing => new_key(&self.dir, keys),
-            other => return other,
+        let made_room = match (opened(&mut store, &self.dir, keys), shown) {
+            (Stored::Unreadable, Shown::Unreadable) => Store::set_aside(&self.dir).map(drop),
+            (Stored::KeyMissing, Shown::KeyMissing) => new_key(&self.dir, keys),
+            (other, _) => return other,
         };
         match made_room {
             Ok(()) => opened(&mut store, &self.dir, keys),
@@ -129,6 +147,7 @@ fn problem(error: OpenError) -> Stored {
         OpenError::Unreadable => Stored::Unreadable,
         OpenError::Database(ref cause) | OpenError::Upgrade(ref cause) if is_damage(cause) => Stored::Unreadable,
         OpenError::KeyMissing => Stored::KeyMissing,
+        OpenError::Key(KeyError::Damaged) => Stored::KeyDamaged,
         OpenError::InUse => Stored::InUse,
         OpenError::Newer => Stored::Newer,
         other => Stored::Failed {
@@ -138,7 +157,7 @@ fn problem(error: OpenError) -> Stored {
 }
 
 /// The store can try for seconds, so it works away from the window.
-async fn away(app: AppHandle, work: fn(&Storage) -> Stored) -> Stored {
+async fn away(app: AppHandle, work: impl FnOnce(&Storage) -> Stored + Send + 'static) -> Stored {
     spawn_blocking(move || work(&app.state::<Storage>()))
         .await
         .unwrap_or_else(|error| Stored::Failed {
@@ -148,12 +167,18 @@ async fn away(app: AppHandle, work: fn(&Storage) -> Stored) -> Stored {
 
 #[tauri::command]
 pub async fn open_mail(app: AppHandle) -> Stored {
-    away(app, Storage::open).await
+    let stored = away(app.clone(), Storage::open).await;
+    if stored != Stored::Ready {
+        // Windows can start Heron without its window, and nobody would see what is wrong there.
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || tray::show(&handle));
+    }
+    stored
 }
 
 #[tauri::command]
-pub async fn start_again(app: AppHandle) -> Stored {
-    away(app, Storage::start_again).await
+pub async fn start_again(app: AppHandle, shown: Shown) -> Stored {
+    away(app, move |storage| storage.start_again(shown)).await
 }
 
 /// Opens the folder that holds the mail that was set aside. The page cannot say which folder.
@@ -175,7 +200,7 @@ pub async fn aside_told(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use heron_store::{KeyError, MemoryKeys, Secret};
+    use heron_store::{MemoryKeys, Secret};
     use std::{fs, sync::Arc};
 
     /// Keys that outlive a `Storage`, as Windows keeps them when Heron stops.
@@ -228,7 +253,7 @@ mod tests {
         let mail = storage(dir.path(), &Keys::default());
         assert_eq!(mail.open(), Stored::Ready);
         assert_eq!(mail.open(), Stored::Ready);
-        assert_eq!(mail.start_again(), Stored::Ready);
+        assert_eq!(mail.start_again(Shown::Unreadable), Stored::Ready);
         assert_eq!(folders(dir.path()), 0);
     }
 
@@ -239,7 +264,7 @@ mod tests {
         assert_eq!(mail.open(), Stored::Unreadable);
         assert_eq!(fs::read(dir.path().join("heron.db")).unwrap(), GARBAGE);
         assert_eq!(folders(dir.path()), 0);
-        assert_eq!(mail.start_again(), aside(dir.path()));
+        assert_eq!(mail.start_again(Shown::Unreadable), aside(dir.path()));
         assert_eq!(fs::read(dir.path().join("Damaged mail 1/heron.db")).unwrap(), GARBAGE);
         assert_eq!(mail.open(), aside(dir.path()));
         drop(mail);
@@ -258,7 +283,7 @@ mod tests {
         let mail = storage(dir.path(), &keys);
         assert_eq!(mail.open(), Stored::KeyMissing);
         assert_eq!(folders(dir.path()), 0);
-        assert_eq!(mail.start_again(), aside(dir.path()));
+        assert_eq!(mail.start_again(Shown::KeyMissing), aside(dir.path()));
         assert_eq!(fs::read(dir.path().join("Damaged mail 1/heron.db")).unwrap(), GARBAGE);
         assert!(keys.get("Database key").unwrap().is_some());
     }
@@ -267,13 +292,13 @@ mod tests {
     fn a_lost_key_without_a_database_makes_no_extra_folder() {
         let (dir, keys) = damaged();
         let mail = storage(dir.path(), &keys);
-        assert_eq!(mail.start_again(), aside(dir.path()));
+        assert_eq!(mail.start_again(Shown::Unreadable), aside(dir.path()));
         drop(mail);
         fs::remove_file(dir.path().join("heron.db")).unwrap();
         keys.delete("Database key").unwrap();
         let mail = storage(dir.path(), &keys);
         assert_eq!(mail.open(), Stored::KeyMissing);
-        assert_eq!(mail.start_again(), aside(dir.path()));
+        assert_eq!(mail.start_again(Shown::KeyMissing), aside(dir.path()));
         assert_eq!(folders(dir.path()), 1);
     }
 
@@ -285,6 +310,47 @@ mod tests {
         assert_eq!(first.open(), Stored::Ready);
         let second = storage(dir.path(), &keys);
         assert_eq!(second.open(), Stored::InUse);
-        assert_eq!(second.start_again(), Stored::InUse);
+        assert_eq!(second.start_again(Shown::KeyMissing), Stored::InUse);
+    }
+
+    #[test]
+    fn a_key_that_went_away_after_damage_was_shown_changes_nothing() {
+        let (dir, keys) = damaged();
+        let mail = storage(dir.path(), &keys);
+        assert_eq!(mail.open(), Stored::Unreadable);
+        keys.delete("Database key").unwrap();
+        assert_eq!(mail.start_again(Shown::Unreadable), Stored::KeyMissing);
+        assert_eq!(fs::read(dir.path().join("heron.db")).unwrap(), GARBAGE);
+        assert_eq!(folders(dir.path()), 0);
+        assert!(keys.get("Database key").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_key_that_came_back_after_it_was_missing_changes_nothing() {
+        let (dir, keys) = damaged();
+        let key = keys.get("Database key").unwrap().unwrap();
+        keys.delete("Database key").unwrap();
+        let mail = storage(dir.path(), &keys);
+        assert_eq!(mail.open(), Stored::KeyMissing);
+        keys.set("Database key", &key).unwrap();
+        assert_eq!(mail.start_again(Shown::KeyMissing), Stored::Unreadable);
+        assert_eq!(fs::read(dir.path().join("heron.db")).unwrap(), GARBAGE);
+        assert_eq!(folders(dir.path()), 0);
+        assert!(keys.get("Database key").unwrap() == Some(key));
+    }
+
+    #[test]
+    fn a_damaged_key_is_left_alone_until_the_person_removes_it() {
+        let (dir, keys) = damaged();
+        let short = Secret::new(vec![7; 16]);
+        keys.set("Database key", &short).unwrap();
+        let mail = storage(dir.path(), &keys);
+        assert_eq!(mail.open(), Stored::KeyDamaged);
+        assert_eq!(mail.start_again(Shown::KeyMissing), Stored::KeyDamaged);
+        assert_eq!(fs::read(dir.path().join("heron.db")).unwrap(), GARBAGE);
+        assert_eq!(folders(dir.path()), 0);
+        assert!(keys.get("Database key").unwrap() == Some(short));
+        keys.delete("Database key").unwrap();
+        assert_eq!(mail.open(), Stored::KeyMissing);
     }
 }
