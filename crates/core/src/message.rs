@@ -394,7 +394,7 @@ fn plain_address(address: &str) -> String {
 
 /// Not from the Latin alphabet, which has the umlauts of `m\u{fc}ller.de`.
 fn foreign(c: char) -> bool {
-    c.is_alphabetic() && !matches!(c, ..='\u{24f}' | '\u{1e00}'..='\u{1eff}')
+    c.is_alphabetic() && !matches!(c, '\0'..='\u{24f}' | '\u{1e00}'..='\u{1eff}')
 }
 
 /// Whether this part of a site has letters of another alphabet that can pass for Latin ones.
