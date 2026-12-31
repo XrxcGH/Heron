@@ -274,7 +274,7 @@ async function accountStates(page, open, state) {
   await state('accounts: none');
   await page.evaluate(() => sessionStorage.removeItem('ui-audit-accounts'));
   await openAccounts();
-  await page.getByText('Garden club').waitFor();
+  await page.getByRole('heading', { name: 'Garden club' }).waitFor();
   await state('accounts');
   await press('Add account');
   await state('dialog: add an account');

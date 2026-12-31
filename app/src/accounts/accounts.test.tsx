@@ -423,7 +423,7 @@ it.each(['light', 'dark'])('passes axe and fits a small window with large text i
   await press('Find servers');
   await good();
   await type('Account name', 'Studio');
-  await type('Email address', LONG);
+  await type('Email address', `x${LONG}`);
   await press('Find servers');
   await type('Password', 'made-up');
   await userEvent.fill(dialog()!.querySelectorAll<HTMLInputElement>('fieldset input')[3]!, 'smtp.example.org');
