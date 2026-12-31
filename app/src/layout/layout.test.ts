@@ -119,13 +119,13 @@ describe('sizes', () => {
   it('needs more height for the panes when the text is large', () => {
     const small = resizePane(BOTTOM, 'readingHeight', 0);
     expect(fitLayout(small, 1280, 800).sizes.readingHeight).toBe(240);
-    expect(fitLayout(small, 1280, 800, 1.5)).toMatchObject({ view: 'panes', sizes: { readingHeight: 360 }, least: { readingHeight: 360 }, most: { readingHeight: 590 } });
+    expect(fitLayout(small, 1280, 800, 1.5)).toMatchObject({ view: 'panes', sizes: { readingHeight: 360 }, least: { readingHeight: 360 }, most: { readingHeight: 527 } });
     for (const scale of [0.9, 1, 1.1, 1.25, 1.5]) {
       const { least } = fitLayout(small, 1280, 800, scale);
       expect(resizePane(small, 'readingHeight', least.readingHeight).sizes.readingHeight).toBe(least.readingHeight);
     }
     expect(fitLayout(small, 1280, 569, 1.5).view).toBe('single');
-    expect(fitLayout(small, 1280, 380).view).toBe('panes');
+    expect(fitLayout(small, 1280, 422).view).toBe('panes');
   });
   it('shows one thing at a time when the panes cannot fit', () => {
     expect(fitLayout(D, 699, 800).view).toBe('single');

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
+import { flushSync } from 'react-dom';
 import type { Command } from './commands/commands';
 import {
   arrangePanes,
@@ -44,6 +45,8 @@ import './shell/shell.css';
 const TAB_NAMES: Record<Tab, string> = { people: 'People', updates: 'Updates', newsletters: 'Newsletters', promotions: 'Promotions' };
 const LATER = 'Stage 3';
 const capital = (text: string) => text[0]!.toUpperCase() + text.slice(1);
+/** Hiding the reading pane is the Gmail-style view, and every way into it brings the list back. */
+const singleView = (layout: Layout) => (layout.view === 'single' ? layout : togglePane(layout, 'reading'));
 
 const darkQuery = matchMedia('(prefers-color-scheme: dark)');
 
@@ -97,7 +100,8 @@ function useNow(): number {
 function focusContent() {
   requestAnimationFrame(() => {
     const places = ['.pane-list [role="listbox"]', '.reading-scroll', '.pane-empty button', '.pane-list .pane-head button', '.pane-head button'];
-    places.map((place) => document.querySelector<HTMLElement>(place)).find(Boolean)?.focus();
+    // Without scrolling, or a short window would lose the subject of the message that just opened.
+    places.map((place) => document.querySelector<HTMLElement>(place)).find(Boolean)?.focus({ preventScroll: true });
   });
 }
 
@@ -131,7 +135,6 @@ export function App() {
   const [row, setRow] = useState<{ row: RowId } | null>(null);
   /** In a very small window, whether the folders show in place of the mail. */
   const [navOpen, setNavOpen] = useState(false);
-  const [closedAccounts, setClosedAccounts] = useState<string[]>([]);
   const [started] = useState(() => Date.now());
   const now = useNow();
   /** What opened Settings, which gets focus back. */
@@ -197,6 +200,7 @@ export function App() {
   const fit = fitLayout(layout, size.width, size.height, textScale);
   // The folders open over the mail only while there is no room beside it.
   if (navOpen && !fit.tight) setNavOpen(false);
+  // What is on screen, not what is stored. The top bar button and the View menu both show this.
   const single = fit.view === 'single';
   const reading = single && messageOpen && selected !== null;
   const drawn = arrangePanes(layout, fit.view, reading, fit.tight, navOpen);
@@ -219,9 +223,10 @@ export function App() {
     });
   }, []);
   function closeSettings() {
-    setPage('mail');
-    if (opener.current?.isConnected && opener.current !== document.body) opener.current.focus();
-    else focusContent();
+    // The mail has to show again before anything in it can take focus.
+    flushSync(() => setPage('mail'));
+    if (opener.current !== document.body) opener.current?.focus();
+    if (document.activeElement === document.body) focusContent();
   }
   // Reading a message marks it read, whichever way it was reached.
   const visible = page === 'mail' && selected !== null && (!single || messageOpen) ? selected.id : null;
@@ -237,11 +242,20 @@ export function App() {
     focusContent();
   }
 
+  function escape(from: EventTarget) {
+    if (page === 'settings') closeSettings();
+    else if (navOpen) {
+      setNavOpen(false);
+      focusContent();
+    } else if (reading) backToList();
+    else if (from instanceof Element && from.closest('.pane-reading')) focusContent();
+  }
+
   function onKeyDown(event: KeyboardEvent) {
     if (event.ctrlKey && event.key.toLowerCase() === 'f') {
       event.preventDefault();
       document.getElementById('search')?.focus();
-    } else if (event.key === 'Escape' && !event.defaultPrevented && reading && page === 'mail' && help === null && question === null && !closing && !offers && (stored === null || stored.is === 'ready')) backToList();
+    } else if (event.key === 'Escape' && !event.defaultPrevented && help === null && question === null && !closing && !offers && (stored === null || stored.is === 'ready')) escape(event.target);
   }
 
   // Keys work even when nothing in the page has focus.
@@ -267,35 +281,53 @@ export function App() {
   const noRoom = (fits: boolean) => (fits ? {} : { unavailable: 'Needs a larger window' });
 
   const viewItems: MenuItem[] = [
-    { label: 'Three panes', radio: true, checked: layout.view === 'panes', onSelect: () => setLayout((l) => ({ ...l, view: 'panes' })), ...noRoom(!cramped) },
-    { label: 'Gmail-style', radio: true, checked: layout.view === 'single', onSelect: () => setLayout((l) => ({ ...l, view: 'single' })) },
+    {
+      group: 'Layout',
+      items: [
+        { label: 'Three panes', radio: true, checked: !single, onSelect: () => setLayout((l) => ({ ...l, view: 'panes' })), ...noRoom(!cramped) },
+        { label: 'Gmail-style view', radio: true, checked: single, onSelect: () => setLayout(singleView) },
+      ],
+    },
     'line',
-    ...(['nav', 'list'] as const).map((id) => ({
-      label: PANE_NAMES[id],
-      checked: !layout.hidden.includes(id),
-      onSelect: () => setLayout((l) => togglePane(l, id)),
-      ...(id === 'list' && single ? { unavailable: 'Three panes only' } : id === 'nav' && fit.tight ? { unavailable: 'Needs a larger window' } : {}),
-    })),
+    {
+      group: 'Panes',
+      items: (['nav', 'list'] as const).map((id) => ({
+        label: PANE_NAMES[id],
+        // The Gmail-style view always has the list.
+        checked: !layout.hidden.includes(id) || (id === 'list' && single),
+        onSelect: () => setLayout((l) => togglePane(l, id)),
+        ...(id === 'list' && single ? { unavailable: 'Three panes only' } : id === 'nav' && fit.tight ? { unavailable: 'Needs a larger window' } : {}),
+      })),
+    },
     'line',
-    ...(['right', 'bottom', 'off'] as const).map((place) => ({
-      label: place === 'off' ? 'Reading pane off' : `Reading pane at the ${place}`,
-      radio: true,
-      checked: readingPlace(layout) === place,
-      onSelect: () => setLayout((l) => (place !== 'off' ? placeReading(l, place) : l.view === 'single' ? l : togglePane(l, 'reading'))),
-      ...(place === 'off' ? {} : noRoom(room[place])),
-    })),
+    {
+      group: 'Reading pane',
+      items: (['right', 'bottom', 'off'] as const).map((place) => ({
+        label: place === 'off' ? 'Reading pane off' : `Reading pane at the ${place}`,
+        radio: true,
+        checked: (single ? 'off' : readingPlace(layout)) === place,
+        onSelect: () => setLayout((l) => (place === 'off' ? singleView(l) : placeReading(l, place))),
+        ...(place === 'off' ? {} : noRoom(room[place])),
+      })),
+    },
     'line',
-    ...DENSITIES.map((density) => ({
-      label: capital(density),
-      radio: true,
-      checked: settings.density === density,
-      onSelect: () => change({ density }),
-    })),
+    {
+      group: 'Density',
+      named: true,
+      items: DENSITIES.map((density) => ({
+        label: capital(density),
+        radio: true,
+        checked: settings.density === density,
+        onSelect: () => change({ density }),
+      })),
+    },
     'line',
     { label: 'Reset layout', onSelect: () => setLayout(() => DEFAULT_LAYOUT) },
   ];
 
   const { right: roomRight, bottom: roomBottom } = room;
+  // Any earlier `check` does the same as the newest, so the commands do not wait for a new one.
+  const check = updates?.check;
   const commands = useMemo<Command[]>(() => {
     // From Settings, these go back to the mail, where the change shows.
     const arrange = (edit: (layout: Layout) => Layout) => () => {
@@ -313,12 +345,14 @@ export function App() {
         keywords: 'preview layout',
         run: arrange((l) => placeReading(l, place)),
       })),
-      { id: 'single', title: 'Gmail-style view', group: 'Command', keywords: 'single full width layout reading pane off hide', run: arrange((l) => (l.view === 'single' ? l : togglePane(l, 'reading'))) },
+      { id: 'single', title: 'Gmail-style view', group: 'Command', keywords: 'single full width layout reading pane off hide', run: arrange(singleView) },
       ...(fit.tight ? [] : [{ id: 'nav', title: 'Show or hide folders', group: 'Command', keywords: 'pane navigation sidebar', run: arrange((l) => togglePane(l, 'nav')) } satisfies Command]),
       ...(single ? [] : [{ id: 'list', title: 'Show or hide the message list', group: 'Command', keywords: 'pane', run: arrange((l) => togglePane(l, 'list')) } satisfies Command]),
       { id: 'settings', title: 'Settings', group: 'Command', keywords: 'options preferences', run: () => openSettings(null) },
       { id: 'keys', title: 'Keyboard shortcuts', group: 'Command', keywords: 'help keys', run: () => setHelp('keys') },
       { id: 'about', title: 'About Heron', group: 'Command', keywords: 'help version license', run: () => setHelp('about') },
+      ...(check ? [{ id: 'check', title: 'Check for updates', group: 'Command', keywords: 'upgrade new version', run: check } satisfies Command] : []),
+      ...(quit ? [{ id: 'quit', title: 'Quit', group: 'Command', keywords: 'exit close stop', run: quit } satisfies Command] : []),
       ...(Object.keys(ROWS) as RowId[]).filter((id) => startup || id !== 'startup').map((id): Command => ({ id: `row-${id}`, title: ROWS[id].title, group: 'Setting', keywords: ROWS[id].words, run: () => openSettings(id) })),
       ...MODES.map((mode): Command => ({ id: mode, title: `Mode: ${capital(mode)}`, group: 'Setting', keywords: 'theme appearance', run: () => change({ mode }) })),
       ...DENSITIES.map((density): Command => ({ id: density, title: `Density: ${capital(density)}`, group: 'Setting', keywords: 'spacing rows', run: () => change({ density }) })),
@@ -373,8 +407,8 @@ export function App() {
   const nav = () =>
     pane(
       'nav',
-      'Mail',
-      <Navigation accounts={box.accounts} marks={marks} current={folder} unread={counts} closed={closedAccounts} onClosedChange={setClosedAccounts} onSelect={chooseFolder} />,
+      'Folders',
+      <Navigation accounts={box.accounts} marks={marks} current={folder} unread={counts} closed={settings.closedAccounts} onClosedChange={(closedAccounts) => change({ closedAccounts })} onSelect={chooseFolder} />,
     );
 
   function chooseFolder(next: FolderRef) {
@@ -464,12 +498,12 @@ export function App() {
   const message = () =>
     pane(
       'reading',
-      single ? 'Message' : 'Reading',
+      'Reading pane',
       selected ? (
         <ReadingPane key={selected.id} account={marks[selected.accountId]!} conversation={selected} unreadIds={opened?.id === selected.id ? opened.unreadIds : []} frames={frames} askPictures={settings.pictures === 'ask' || selected.folder === 'spam'} />
       ) : (
         <div className="pane-empty">
-          <p>Choose a message to read it here.</p>
+          <p>Choose a conversation to read it here.</p>
           {layout.hidden.includes('list') && (
             <button
               type="button"
@@ -554,6 +588,7 @@ export function App() {
             aria-pressed={single}
             aria-disabled={cramped || undefined}
             aria-label="Gmail-style view"
+            aria-describedby={cramped ? 'view-why' : undefined}
             title={cramped ? 'Three panes need a larger window' : single ? 'Switch to three panes' : 'Switch to Gmail-style view'}
             onClick={() => {
               if (!cramped) setLayout((l) => togglePane(l, 'reading'));
@@ -561,20 +596,26 @@ export function App() {
           >
             <Icon name={single ? 'single' : 'panes'} />
           </button>
+          {/* The tooltip says it to a pointer only. */}
+          {cramped && (
+            <span id="view-why" className="button-why">
+              Three panes need a larger window
+            </span>
+          )}
           <button type="button" className="btn ghost icon-only" aria-label="Settings" title="Settings" onClick={() => openSettings(null)}>
             <Icon name="settings" />
           </button>
         </div>
       </header>
       <div className="column" ref={pageRef}>
-        {page === 'settings' ? (
+        {page === 'settings' && (
           <SettingsPage settings={settings} accounts={box.accounts} marks={marks} tabNames={TAB_NAMES} updates={updates} onChange={change} onClose={closeSettings} goTo={row} />
-        ) : (
-          <main className="panes" aria-label="Mail" style={{ gridTemplate: gridTemplate(drawn, fit.sizes) }}>
-            <h1 className="sr-only">Mail</h1>
-            {parts}
-          </main>
         )}
+        {/* Stays behind Settings, so the list keeps its place and the messages stay open. */}
+        <main className={`panes${page === 'settings' ? ' behind' : ''}`} aria-label="Mail" style={{ gridTemplate: gridTemplate(drawn, fit.sizes) }}>
+          <h1 className="sr-only">Mail</h1>
+          {parts}
+        </main>
       </div>
       <footer className="statusbar">
         <span>

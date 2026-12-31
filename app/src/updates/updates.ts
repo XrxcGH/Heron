@@ -91,13 +91,17 @@ export function useUpdates(choice: Settings['updates']): UpdateState | null {
   };
   const actions: Partial<Record<Progress['is'], UpdateState['action']>> = {
     offered: { label: 'Download', run: download },
-    broken: { label: 'Try again', run: download },
-    refused: { label: 'Try again', run: download },
+    broken: { label: 'Download again', run: download },
+    refused: { label: 'Download again', run: download },
     ready: { label: 'Restart to update', run: app.restart },
   };
   const version = 'version' in progress ? progress.version : '';
   return {
-    words: `${failed && version ? 'Heron could not look for a newer version. ' : ''}${WORDS[progress.is](version)}`,
+    // After "Never check", an offer is forgotten, and "Not checked yet" would not be true.
+    words:
+      progress.is === 'unknown' && choice === 'never'
+        ? 'Heron does not check for updates unless you ask.'
+        : `${failed && version ? 'Heron could not look for a newer version. ' : ''}${WORDS[progress.is](version)}`,
     action: actions[progress.is] ?? null,
     busy: progress.is === 'checking' || progress.is === 'downloading',
     shows: progress.is === 'offered' || progress.is === 'ready' || (asked && progress.is !== 'unknown'),
