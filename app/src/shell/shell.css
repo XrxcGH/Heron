@@ -35,6 +35,8 @@
   top: calc(100% + 4px);
   right: 0;
   visibility: hidden;
+  /* In a small window it lies over the search box. */
+  pointer-events: none;
   padding: var(--space-1) var(--space-2);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-xs);
