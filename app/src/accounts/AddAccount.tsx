@@ -2,7 +2,7 @@ import { useId, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { Dialog } from './Dialog';
 import { Google } from './Google';
-import { draft, Field, failureAt, focusInvalid, ServerList, serverErrors, Told, toSignIn, useGone, useOneAtATime, type Drafts, type Failure } from './parts';
+import { draft, FailureText, Field, failureAt, focusInvalid, ServerList, serverErrors, Told, toSignIn, useGone, useOneAtATime, type Drafts, type Failure } from './parts';
 import type { Accounts, Found } from './source';
 import { FAILED, NO_SERVERS, ONE_SERVER, type Words } from './words';
 
@@ -262,6 +262,7 @@ export function AddAccount({ accounts, taken, onAdded, onClose }: Props) {
                 error={errors.password}
                 failure={at === 'password' ? failureId : undefined}
               />
+              <FailureText at="password" failure={failure} open={open} id={failureId} />
               <p role="status">{saving ? 'Saving the account' : working ? 'Checking the sign-in' : ''}</p>
               {failed && <Told words={failed} />}
             </>

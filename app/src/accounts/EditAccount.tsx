@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { Dialog } from './Dialog';
 import { Google } from './Google';
-import { draft, Field, failureAt, focusInvalid, ServerList, serverErrors, Told, toSignIn, useGone, useOneAtATime, type Drafts, type Failure } from './parts';
+import { draft, FailureText, Field, failureAt, focusInvalid, ServerList, serverErrors, Told, toSignIn, useGone, useOneAtATime, type Drafts, type Failure } from './parts';
 import type { Account, Accounts, Details } from './source';
 import { FAILED, type Words } from './words';
 
@@ -133,6 +133,7 @@ export function EditAccount({ accounts, account, signInAgain, onSaved, onClose }
             error={errors.password}
             failure={failureAt(failure, true) === 'password' ? failureId : undefined}
           />
+          <FailureText at="password" failure={failure} open id={failureId} />
           {!signInAgain && <p>Leave the password empty to change only the name.</p>}
         </>
       )}

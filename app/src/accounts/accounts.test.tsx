@@ -158,7 +158,7 @@ it.each([
   expect(app.check).not.toHaveBeenCalled();
 });
 
-it.each(Object.keys(CHECK) as CheckError[])('says what happened and what to do for %s, at its side', async (error) => {
+it.each(Object.keys(CHECK) as CheckError[])('says what happened and what to do for %s, below the password', async (error) => {
   const app = made();
   app.check.mockResolvedValue({ side: 'sending', error });
   await lookUp(app);
@@ -166,7 +166,7 @@ it.each(Object.keys(CHECK) as CheckError[])('says what happened and what to do f
   await press('Sign in and add');
   const alert = page.getByRole('alert').element();
   expect(alert.textContent).toBe(`Sending mail: ${CHECK[error].what}${CHECK[error].todo}`);
-  expect(alert.parentElement!.textContent).toContain('smtp.example.com');
+  expect(alert.previousElementSibling!.contains(focused())).toBe(true);
   expect(focused().getAttribute('aria-describedby')).toBe(alert.id);
   expect((focused() as HTMLInputElement).value).toBe('made-up');
   expect(app.add).not.toHaveBeenCalled();
@@ -183,7 +183,25 @@ it('ties a server failure to the server name when the form is open', async () =>
   await type('Password', 'made-up');
   await press('Sign in and add');
   expect(focused()).toBe(inputs[0]);
-  expect(inputs[0]!.getAttribute('aria-describedby')).toBeTruthy();
+  const alert = page.getByRole('alert').filter({ hasText: 'Reading mail' }).element();
+  expect(inputs[0]!.getAttribute('aria-describedby')).toBe(alert.id);
+  expect(alert.previousElementSibling!.contains(inputs[0]!)).toBe(true);
+});
+
+it('shows why a password was refused in a small window', async () => {
+  await page.viewport(480, 480);
+  const app = made();
+  app.findServers.mockResolvedValue([]);
+  app.check.mockResolvedValue({ side: 'reading', error: 'refused' });
+  await lookUp(app);
+  const inputs = dialog()!.querySelectorAll<HTMLInputElement>('fieldset input');
+  await userEvent.fill(inputs[0]!, 'imap.example.org');
+  await userEvent.fill(inputs[3]!, 'smtp.example.org');
+  await type('Password', 'made-up');
+  await press('Sign in and add');
+  expect(label()).toBe('Password');
+  await expect.element(page.getByRole('alert').filter({ hasText: 'Reading mail: The server does not accept' })).toBeInViewport({ ratio: 1 });
+  await expect.element(focused() as HTMLElement).toBeInViewport({ ratio: 1 });
 });
 
 it.each(Object.keys(SIGN_IN) as SignInError[])('says what happened and what to do for %s from Google', async (error) => {

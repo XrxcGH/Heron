@@ -67,7 +67,10 @@ export function useGone() {
 }
 
 export function focusInvalid() {
-  document.querySelector<HTMLElement>('dialog [aria-invalid="true"]')?.focus();
+  const field = document.querySelector<HTMLElement>('dialog [aria-invalid="true"]');
+  field?.focus();
+  // What is wrong stands below the field, which a small window can cut off.
+  for (const id of field?.getAttribute('aria-describedby')?.split(' ') ?? []) document.getElementById(id)?.scrollIntoView({ block: 'nearest' });
 }
 
 /** One server as it is typed. */
@@ -123,6 +126,13 @@ export function failureAt(failure: Failure | null, open: boolean): 'password' | 
   return !open || ABOUT_PASSWORD.includes(failure.error) ? 'password' : failure.side;
 }
 
+/** What a server said, below the field that it belongs to. Nothing when that is not `at`. */
+export function FailureText({ at, failure, open, id }: { at: 'password' | Side; failure: Failure | null; open: boolean; id: string }) {
+  if (!failure || failureAt(failure, open) !== at) return null;
+  const { what, todo } = CHECK[failure.error];
+  return <Told id={id} words={{ what: `${SIDES[failure.side]}: ${what}`, todo }} />;
+}
+
 type ServersProps = {
   drafts: Drafts;
   /** Fields to change them, instead of only showing them. */
@@ -133,7 +143,7 @@ type ServersProps = {
   onChange?(next: Drafts): void;
 };
 
-/** Both servers, with a failure below the one it is about. */
+/** Both servers, with a failure below the one whose name is wrong. */
 export function ServerList({ drafts, open, errors = {}, failure = null, failureId, onChange }: ServersProps) {
   const id = useId();
   return (
@@ -141,20 +151,19 @@ export function ServerList({ drafts, open, errors = {}, failure = null, failureI
       {SIDE_LIST.map((side) => {
         const one = drafts[side];
         const change = (part: Partial<Draft>) => onChange?.({ ...drafts, [side]: { ...one, ...part } });
-        const told = failure?.side === side && <Told id={failureId} words={{ what: `${SIDES[side]}: ${CHECK[failure.error].what}`, todo: CHECK[failure.error].todo }} />;
         if (!open)
           return (
             <div key={side} className="account-server">
               <p>
                 <strong>{SIDES[side]}:</strong> {one.host}, port {one.port}, {SECURITY[one.security]}, signing in as {one.name}
               </p>
-              {told}
             </div>
           );
         return (
           <fieldset key={side} className="account-server">
             <legend>{SIDES[side]}</legend>
             <Field label="Server" value={one.host} error={errors[`${side}.host`]} failure={failureAt(failure, open) === side ? failureId : undefined} onChange={(event) => change({ host: event.target.value })} />
+            {failureId && <FailureText at={side} failure={failure} open={open} id={failureId} />}
             <Field label="Port" type="number" min={1} max={65535} value={one.port} error={errors[`${side}.port`]} onChange={(event) => change({ port: event.target.value })} />
             <div className="account-field">
               <label htmlFor={`${id}-${side}`}>Encryption</label>
@@ -167,7 +176,6 @@ export function ServerList({ drafts, open, errors = {}, failure = null, failureI
               </select>
             </div>
             <Field label="Sign-in name" autoComplete="off" value={one.name} error={errors[`${side}.name`]} onChange={(event) => change({ name: event.target.value })} />
-            {told}
           </fieldset>
         );
       })}
