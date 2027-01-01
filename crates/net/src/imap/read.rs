@@ -144,10 +144,11 @@ fn list<'a>(input: &mut &'a [u8], depth: u8, left: &mut usize) -> Option<Vec<Val
             }
             _ => {
                 // A part such as `BODY[HEADER.FIELDS (SUBJECT)]` is one word.
+                // A flag or label can hold an open bracket of its own.
                 let mut inside = false;
-                let length = rest.iter().position(|b| {
+                let length = rest.iter().enumerate().position(|(at, b)| {
                     inside = match b {
-                        b'[' => true,
+                        b'[' => inside || rest[..at].eq_ignore_ascii_case(b"BODY"),
                         b']' => false,
                         _ => inside,
                     };
@@ -291,6 +292,14 @@ pub(super) fn code(reply: &[u8], name: &str) -> Option<u64> {
     number(&rest[..rest.iter().position(|b| *b == b']')?])
 }
 
+/// For `OK [MESSAGELIMIT 1000 23221]`, the lowest number that the command got to (RFC 9738). `None` for another end,
+/// and `Some(None)` for a number that cannot be read.
+pub(super) fn limited(end: &[u8]) -> Option<Option<u32>> {
+    let rest = end.strip_prefix(b"OK [MESSAGELIMIT ")?;
+    let code = rest.split(|b| *b == b']').next()?;
+    Some(code.split(|b| *b == b' ').nth(1).and_then(number))
+}
+
 /// The count of `12 EXISTS`.
 pub(super) fn exists(reply: &[u8]) -> Option<u32> {
     number(reply.strip_suffix(b" EXISTS")?)
@@ -350,6 +359,8 @@ mod tests {
             panic!("{all:?}")
         };
         let texts: Vec<_> = list.iter().filter_map(Value::bytes).collect();
+        let open = values(b"(a[ [b) c").unwrap();
+        assert!(matches!(&open[..], [Value::List(two), _] if two.len() == 2), "{open:?}");
         let expected: [&[u8]; 5] = [b"a", b"b \"c\\", b") (", b"BODY[HEADER.FIELDS (SUBJECT)]", b"NIL"];
         assert_eq!(texts, expected);
         for bad in ["(a", "a)", "\"a", "{9}\r\nab", &"(".repeat(100)] {

@@ -45,6 +45,9 @@ const LONGEST_SIGN_IN: Duration = Duration::from_secs(60);
 /// asked, so every round ends before a minute. That is also far below the 29 minutes of the standard and the 10 minutes
 /// of Gmail.
 const ROUND: Duration = Duration::from_secs(40);
+/// A command is given up when it brings no data for this long, however much else the server says. A large mailbox on a
+/// slow line brings data all the time, and each reply has a limit of its own.
+const LONGEST_WITHOUT_DATA: Duration = Duration::from_secs(30 * 60);
 /// A larger message is not loaded. Gmail takes up to 50 MB and most others less, and a whole message is held in memory.
 pub const MOST_MESSAGE: u32 = 64 << 20;
 /// Far more than a folder holds. A server cannot fill the memory with numbers.
@@ -230,6 +233,10 @@ pub struct Imap {
     /// The server mentioned a change since the folder was opened or its numbers were asked for.
     news: bool,
     round: Duration,
+    /// [`LONGEST_WITHOUT_DATA`], which tests make shorter.
+    longest: Duration,
+    /// The last command got only down to this number, because of a limit of the server.
+    limited: Option<u32>,
 }
 
 impl std::fmt::Debug for Imap {
@@ -265,6 +272,8 @@ impl Imap {
             broken: false,
             news: false,
             round: connector.round,
+            longest: LONGEST_WITHOUT_DATA,
+            limited: None,
         };
         let mut words = BTreeSet::new();
         imap.command("CAPABILITY", |reply| {
@@ -336,6 +345,8 @@ impl Imap {
             }
         })
         .await?;
+        // Then the caller compares the whole folder, which is asked for in parts.
+        since.changes.lost |= self.limited.is_some();
         // What EXISTS said here is the state of the folder, and not news.
         self.news = false;
         let uid_validity = validity.ok_or(CheckError::Unexpected)?;
@@ -365,35 +376,63 @@ impl Imap {
         let gmail = self.offers.gmail;
         let labels = if gmail { " X-GM-LABELS" } else { "" };
         let mut changes = Changes::default();
-        self.command(&format!("UID FETCH 1:* (UID FLAGS{labels}){modifier}"), |reply| {
-            if let Some(fetch) = read::fetch(reply) {
-                add_change(&mut changes, fetch, gmail);
+        let (mut set, mut top) = ("1:*".to_string(), u32::MAX);
+        loop {
+            let command = format!("UID FETCH {set} (UID FLAGS{labels}){modifier}");
+            self.command(&command, |reply| {
+                if let Some(fetch) = read::fetch(reply) {
+                    add_change(&mut changes, fetch, gmail);
+                }
+            })
+            .await?;
+            match self.rest(&mut top)? {
+                Some(rest) => set = rest,
+                None => return Ok(changes),
             }
-        })
-        .await?;
-        Ok(changes)
+        }
+    }
+
+    /// The numbers below those that the last command got to, when a limit of the server cut it short.
+    fn rest(&mut self, top: &mut u32) -> Result<Option<String>, ImapError> {
+        let Some(low) = self.limited else {
+            return Ok(None);
+        };
+        // Each part must get further, or this would not end.
+        if low >= *top {
+            self.broken = true;
+            return Err(CheckError::Unexpected.into());
+        }
+        *top = low;
+        Ok((low > 1).then(|| format!("1:{}", low - 1)))
     }
 
     /// The numbers of all messages in the open folder, in order.
     pub async fn numbers(&mut self) -> Result<Vec<u32>, ImapError> {
         self.news = false;
-        let (mut all, mut answered, mut bad) = (BTreeSet::new(), false, false);
-        self.command("UID SEARCH ALL", |reply| {
-            if let Some(found) = read::search(reply) {
-                answered = true;
-                match found {
-                    Some(found) if all.len() + found.len() <= MOST_MESSAGES => all.extend(found),
-                    _ => bad = true,
+        let mut all = BTreeSet::new();
+        let (mut command, mut top) = ("UID SEARCH ALL".to_string(), u32::MAX);
+        loop {
+            let (mut answered, mut bad) = (false, false);
+            self.command(&command, |reply| {
+                if let Some(found) = read::search(reply) {
+                    answered = true;
+                    match found {
+                        Some(found) if all.len() + found.len() <= MOST_MESSAGES => all.extend(found),
+                        _ => bad = true,
+                    }
                 }
+            })
+            .await?;
+            // Without an answer that can be read, the folder would look empty, and its mail would be removed.
+            if !answered || bad {
+                self.broken = true;
+                return Err(CheckError::Unexpected.into());
             }
-        })
-        .await?;
-        // Without an answer that can be read, the folder would look empty, and its mail would be removed.
-        if !answered || bad {
-            self.broken = true;
-            return Err(CheckError::Unexpected.into());
+            match self.rest(&mut top)? {
+                Some(rest) => command = format!("UID SEARCH UID {rest}"),
+                None => return Ok(all.into_iter().collect()),
+            }
         }
-        Ok(all.into_iter().collect())
     }
 
     /// Dates, sizes, flags, and for Gmail ids and labels.
@@ -457,6 +496,8 @@ impl Imap {
         let wanted: Vec<u32> = uids.iter().filter(|uid| fits(uid)).copied().collect();
         let (more_refused, more_missing) = self
             .groups(&wanted, BODY_GROUP, "UID BODY.PEEK[]", |uid, fetch| match fetch.body {
+                // An empty text for a message with a size did not arrive. Stored, it would pass for the whole message.
+                Some(body) if body.is_empty() && sizes.get(&uid) != Some(&0) => ControlFlow::Continue(false),
                 Some(body) if take(uid, &body) => ControlFlow::Continue(true),
                 Some(_) => ControlFlow::Break(()),
                 None => ControlFlow::Continue(false),
@@ -552,17 +593,28 @@ impl Imap {
 
     async fn idle(&mut self, stop: impl Future<Output = ()>) -> Result<(), ImapError> {
         let tag = self.send("IDLE").await?;
+        let give_up = Instant::now() + self.longest;
         loop {
             let reply = self.stream.response().await?;
             if reply.starts_with(b"+") {
                 break;
             }
-            let reply = reply.strip_prefix(b"* ").ok_or(ImapError::Rejected)?;
+            let Some(reply) = reply.strip_prefix(b"* ") else {
+                if !reply.starts_with(format!("h{tag} ").as_bytes()) {
+                    return Err(ImapError::Rejected);
+                }
+                // It offers IDLE and refuses it, so from now on it is asked with NOOP.
+                (self.offers.idle, self.broken) = (false, false);
+                return Ok(());
+            };
             self.note(reply)?;
+            if Instant::now() >= give_up {
+                return Err(CheckError::TooSlow.into());
+            }
         }
         let end = Instant::now() + self.round;
         tokio::pin!(stop);
-        while !self.news {
+        while !self.news && Instant::now() < end {
             // Waiting for the first byte can be given up without losing any of the reply.
             let first = tokio::select! {
                 () = &mut stop => break,
@@ -580,7 +632,7 @@ impl Imap {
         }
         self.write("DONE").await?;
         let mut flags = false;
-        self.finish(tag, MOST_BYTES, |reply| {
+        self.finish(tag, MOST_BYTES, "", |reply| {
             flags |= read::fetch(reply).is_some();
             ControlFlow::Continue(())
         })
@@ -592,7 +644,7 @@ impl Imap {
     /// For a reply that nobody asked for.
     fn note(&mut self, reply: &[u8]) -> Result<(), ImapError> {
         if let Some(why) = reply.strip_prefix(b"BYE") {
-            return Err(trouble(why).unwrap_or(ImapError::Lost));
+            return Err(trouble(why, "").unwrap_or(ImapError::Lost));
         }
         self.news |= read::mentions(reply) || read::fetch(reply).is_some();
         Ok(())
@@ -618,8 +670,14 @@ impl Imap {
             true => usize::MAX,
             false => MOST_BYTES,
         };
+        let folder = command
+            .strip_prefix("EXAMINE \"")
+            .and_then(|rest| rest.rsplit_once('"'));
+        let folder = folder.map_or_else(String::new, |(path, _)| {
+            path.replace("\\\"", "\"").replace("\\\\", "\\")
+        });
         let tag = self.send(command).await?;
-        self.finish(tag, most, on).await
+        self.finish(tag, most, &folder, on).await
     }
 
     async fn send(&mut self, command: &str) -> Result<u32, ImapError> {
@@ -653,10 +711,13 @@ impl Imap {
         &mut self,
         tag: u32,
         most: usize,
+        folder: &str,
         mut on: impl FnMut(&[u8]) -> ControlFlow<()>,
     ) -> Result<(), ImapError> {
         let tag = format!("h{tag} ");
         let mut bytes = 0usize;
+        let mut give_up = Instant::now() + self.longest;
+        self.limited = None;
         for _ in 0..2 * MOST_MESSAGES {
             let reply = self.stream.response().await?;
             bytes = bytes.saturating_add(reply.len());
@@ -665,7 +726,13 @@ impl Imap {
             }
             if let Some(reply) = reply.strip_prefix(b"* ") {
                 if let Some(why) = reply.strip_prefix(b"BYE") {
-                    return Err(trouble(why).unwrap_or(ImapError::Lost));
+                    return Err(trouble(why, folder).unwrap_or(ImapError::Lost));
+                }
+                let data = read::fetch(reply).is_some() || reply.starts_with(b"SEARCH") || reply.starts_with(b"LIST ");
+                if data {
+                    give_up = Instant::now() + self.longest;
+                } else if Instant::now() >= give_up {
+                    return Err(CheckError::TooSlow.into());
                 }
                 self.news |= read::mentions(reply);
                 if on(reply).is_break() {
@@ -674,9 +741,14 @@ impl Imap {
                 }
             } else if let Some(end) = reply.strip_prefix(tag.as_bytes()) {
                 self.broken = false;
+                if let Some(low) = read::limited(end) {
+                    self.limited = Some(low.ok_or(CheckError::Unexpected)?);
+                }
                 return match end.split(|b| *b == b' ').next() {
                     Some(word) if word.eq_ignore_ascii_case(b"OK") => Ok(()),
-                    Some(word) if word.eq_ignore_ascii_case(b"NO") => Err(trouble(end).unwrap_or(ImapError::Rejected)),
+                    Some(word) if word.eq_ignore_ascii_case(b"NO") => {
+                        Err(trouble(end, folder).unwrap_or(ImapError::Rejected))
+                    }
                     _ => Err(CheckError::Unexpected.into()),
                 };
             }
@@ -705,8 +777,8 @@ async fn sign_in(wire: &mut Secure, name: &str, auth: Auth<'_>) -> Result<(), Im
     let said = lines.join("\n");
     match (status, auth) {
         (Status::Ok, _) => Ok(()),
-        (Status::No, Auth::Password(_)) => Err(trouble(said.as_bytes()).unwrap_or(CheckError::Refused.into())),
-        (Status::No, Auth::Token(_)) => Err(trouble(said.as_bytes()).unwrap_or(ImapError::Token)),
+        (Status::No, Auth::Password(_)) => Err(trouble(said.as_bytes(), "").unwrap_or(CheckError::Refused.into())),
+        (Status::No, Auth::Token(_)) => Err(trouble(said.as_bytes(), "").unwrap_or(ImapError::Token)),
         _ => Err(CheckError::Unexpected.into()),
     }
 }
@@ -723,12 +795,21 @@ fn xoauth2(name: &str, token: &str) -> Zeroizing<String> {
 }
 
 /// What the words of a server say about trying again. Gmail has no codes for some of these.
-fn trouble(text: &[u8]) -> Option<ImapError> {
-    let text = String::from_utf8_lossy(text).to_lowercase();
+fn trouble(text: &[u8], folder: &str) -> Option<ImapError> {
+    let mut text = String::from_utf8_lossy(text).to_lowercase();
+    // A server can repeat the name of the folder, which can hold any of these words. A shorter name cannot.
+    for name in [folder.to_string(), utf7(folder)] {
+        if name.len() >= 7 {
+            text = text.replace(&name.to_lowercase(), "");
+        }
+    }
     let says = |words: &[&str]| words.iter().any(|word| text.contains(word));
-    if says(&["overquota", "exceeded", "bandwidth limit"]) {
+    // Codes and connections first. Dovecot's limit on connections also says "exceeded".
+    if says(&["[unavailable]", "[inuse]", "[limit]", "connections"]) {
+        Some(CheckError::Busy.into())
+    } else if says(&["overquota", "exceeded", "bandwidth limit"]) {
         Some(ImapError::Limit)
-    } else if says(&["[unavailable]", "[inuse]", "[limit]", "too many"]) {
+    } else if says(&["too many"]) {
         Some(CheckError::Busy.into())
     } else {
         None
@@ -752,6 +833,11 @@ fn only_reads(line: &str) -> bool {
         return !what.contains("BODY[")
             && !what.contains("BINARY")
             && !what.replace("RFC822.SIZE", "").contains("RFC822");
+    }
+    // The rest of a search that a limit of the server cut short.
+    let lower = command.strip_prefix("UID SEARCH UID 1:");
+    if lower.is_some_and(|number| number.bytes().all(|b| b.is_ascii_digit())) {
+        return true;
     }
     ["CAPABILITY", "ENABLE QRESYNC", "NOOP", "IDLE", "UID SEARCH ALL"].contains(&command)
         || ["LIST ", "EXAMINE "].iter().any(|start| command.starts_with(start))

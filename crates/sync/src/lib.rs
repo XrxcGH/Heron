@@ -36,6 +36,8 @@ const LONGEST: Duration = Duration::from_secs(15 * 60);
 /// Gmail counts over a day, so asking soon is of no use.
 const AFTER_LIMIT: Duration = Duration::from_secs(60 * 60);
 const AFTER_STORAGE: Duration = Duration::from_secs(5 * 60);
+/// The longest pause before a sync that a server asks for again and again.
+const SLOWEST: Duration = Duration::from_secs(60);
 
 /// What the app gives the engine.
 // The engine's futures stay on their own thread.
@@ -151,6 +153,7 @@ async fn session<H: Host>(
 ) -> Result<Never, SyncError> {
     let mut imap = engine::connect(host, connector, account).await?;
     let mut again = false;
+    let mut pause = Duration::ZERO;
     loop {
         let seen = engine::sync(host, &mut imap, account, EVERY).await?;
         host.event(Event::State(None));
@@ -165,7 +168,8 @@ async fn session<H: Host>(
         if again {
             continue;
         }
-        let end = Instant::now() + EVERY;
+        let began = Instant::now();
+        let end = began + EVERY;
         let mut asked = false;
         while !asked && Instant::now() < end {
             let stop = async {
@@ -173,6 +177,13 @@ async fn session<H: Host>(
                 asked = true;
             };
             if imap.wait_until(stop).await? {
+                // A server can say at every turn that there is news. What comes at once waits longer each time.
+                if began.elapsed() < FIRST {
+                    drop(timeout(pause, check.notified()).await);
+                    pause = (pause * 2).clamp(Duration::from_secs(1), SLOWEST);
+                } else {
+                    pause = Duration::ZERO;
+                }
                 break;
             }
         }

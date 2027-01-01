@@ -17,7 +17,7 @@ openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 
 openssl x509 -in ca.pem -outform der -out ca.der
 
 # One user for each test.
-for user in first with-qresync without-qresync cut renumbered full killed two-a two-b watch; do
+for user in first with-qresync without-qresync cut renumbered full killed two-a two-b watch unreadable; do
   echo "$user:made-up-password"
 done > users
 

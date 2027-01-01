@@ -366,6 +366,97 @@ async fn a_message_that_is_too_large_is_not_loaded() {
 }
 
 #[tokio::test]
+async fn an_empty_text_for_a_message_with_a_size_did_not_arrive() {
+    let mut made = Made::gmail(2);
+    made.answers = vec![("UID FETCH 2 (UID BODY", "* 1 FETCH (UID 2 BODY[] \"\")\r\n".to_string())];
+    let server = MadeUp::start(made).await;
+    let mut imap = opened(&server).await;
+    let messages = imap.messages(&[2], |_, _| panic!("nothing to store")).await.unwrap();
+    assert_eq!(messages.missing, [2]);
+}
+
+#[test]
+fn the_words_of_a_server_are_told_apart() {
+    let busy = Some(ImapError::Server(CheckError::Busy));
+    for (said, expected) in [
+        (
+            "Maximum number of connections from user+IP exceeded (mail_max_userip_connections=10)",
+            busy,
+        ),
+        ("NO [LIMIT] Rate limit exceeded", busy),
+        ("[UNAVAILABLE] bandwidth limit", busy),
+        ("Too many simultaneous connections. (Failure)", busy),
+        ("Too many commands", busy),
+        ("Account exceeded command or bandwidth limits.", Some(ImapError::Limit)),
+        ("NO [OVERQUOTA] Quota", Some(ImapError::Limit)),
+        ("FETCH failed", None),
+    ] {
+        assert_eq!(trouble(said.as_bytes(), ""), expected, "{said}");
+    }
+    // The name of a folder, as the server writes it and as people read it.
+    for (said, folder) in [
+        ("NO Mailbox doesn't exist: Limits exceeded", "Limits exceeded"),
+        ("NO Unknown Mailbox: Too many &- more", "Too many &- more"),
+        ("NO Unknown Mailbox: Too many & more", "Too many &- more"),
+    ] {
+        assert_eq!(trouble(said.as_bytes(), folder), None, "{said}");
+    }
+}
+
+#[tokio::test]
+async fn a_folder_with_such_words_in_its_name_is_only_refused() {
+    let mut made = Made::gmail(0);
+    made.answers = vec![("EXAMINE", String::new())];
+    let server = MadeUp::start(made).await;
+    let mut imap = server.connect().await.unwrap();
+    // The made-up server says OK here, without what an opened folder says.
+    assert_eq!(
+        imap.open("Bandwidth limit", None).await,
+        Err(ImapError::Server(CheckError::Unexpected))
+    );
+}
+
+#[tokio::test]
+async fn a_limit_on_messages_is_followed_to_the_oldest() {
+    for qresync in [false, true] {
+        let mut made = Made::gmail(30);
+        made.qresync = qresync;
+        made.message_limit = Some(8);
+        let server = MadeUp::start(made).await;
+        let mut imap = opened(&server).await;
+        assert_eq!(imap.numbers().await, Ok((1..=30).map(|n| n * 2).collect()));
+        assert_eq!(imap.states().await.unwrap().changed.len(), 30);
+        assert_eq!(imap.changes_since(0).await.unwrap().changed.len(), 30);
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_refuses_idle_is_asked_with_noop() {
+    let mut made = Made::gmail(3);
+    made.no_idle = true;
+    let server = MadeUp::start(made).await;
+    let mut imap = opened(&server).await;
+    imap.round = Duration::from_millis(20);
+    assert_eq!(imap.wait().await, Ok(false));
+    assert!(!imap.offers().idle);
+    server.arrive(ALL_MAIL);
+    assert_eq!(imap.wait().await, Ok(true));
+    assert_eq!(server.state().commands.last().map(String::as_str), Some("NOOP"));
+}
+
+#[tokio::test]
+async fn a_command_without_data_is_given_up_and_one_with_data_is_not() {
+    let mut made = Made::gmail(30);
+    made.answers = vec![("UID SEARCH", "* OK still here\r\n".to_string())];
+    let server = MadeUp::start(made).await;
+    let mut imap = opened(&server).await;
+    // No time at all, so that only data keeps a command going.
+    imap.longest = Duration::ZERO;
+    assert_eq!(imap.states().await.unwrap().changed.len(), 30);
+    assert_eq!(imap.numbers().await, Err(ImapError::Server(CheckError::TooSlow)));
+}
+
+#[tokio::test]
 async fn each_problem_has_its_error() {
     let server = MadeUp::start(Made::gmail(3)).await;
     let (connector, at) = (server.connector(), server.server());
@@ -507,6 +598,7 @@ fn only_reading_commands_are_let_through() {
         "h5 NOOP",
         "DONE",
         "h6 UID SEARCH ALL",
+        "h6 UID SEARCH UID 1:41",
         "h7 LIST \"\" \"*\"",
     ] {
         assert!(only_reads(good), "{good}");
@@ -521,6 +613,7 @@ fn only_reading_commands_are_let_through() {
         "h1 uid fetch 1 body[text]",
         "h1 EXAMINE x\rh2 DELETE y",
         "h1 EXAMINE x\nh2 DELETE y",
+        "h1 UID SEARCH UID 1:41 UID 1",
         "h1 UID MOVE 1 x",
         "h1 UID COPY 1 x",
         "h1 UID EXPUNGE 1",
