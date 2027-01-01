@@ -42,7 +42,7 @@ const CHECKS: [CheckError; 10] = [
     CheckError::Characters,
     CheckError::Unexpected,
 ];
-const SIGN_INS: [SignInError; 11] = [
+const SIGN_INS: [SignInError; 12] = [
     SignInError::ClientFile,
     SignInError::NoSecret,
     SignInError::Declined,
@@ -54,6 +54,7 @@ const SIGN_INS: [SignInError; 11] = [
     SignInError::Unreachable,
     SignInError::NoReturn,
     SignInError::Unexpected,
+    SignInError::OtherAccount,
 ];
 
 impl Problem {
@@ -92,6 +93,7 @@ impl Problem {
                 SignInError::Unreachable => "signIn.unreachable",
                 SignInError::NoReturn => "signIn.noReturn",
                 SignInError::Unexpected => "signIn.unexpected",
+                SignInError::OtherAccount => "signIn.otherAccount",
             },
         }
     }
@@ -609,7 +611,7 @@ mod tests {
             let code = format!("{side}.{}", value["error"].as_str().unwrap());
             assert_eq!(problem.code(), code);
         }
-        assert_eq!(Problem::all().count(), 31);
+        assert_eq!(Problem::all().count(), 32);
         let unexpected = json!({ "from": "check", "side": "reading", "error": "unexpected" });
         assert_eq!(to_value(Problem::read("reading.fromLater")).unwrap(), unexpected);
     }

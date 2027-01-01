@@ -123,8 +123,9 @@ const RENUMBERED: &str = "SELECT message.id FROM message CROSS JOIN renumbered
 
 impl Store {
     /// Stores a message with its attachments, its place, and in Gmail its labels, and finds its conversation. Returns
-    /// its id. A message that is already stored is not stored again, so a sync that was stopped can start over. One
-    /// that is marked as damaged gets its text again, and keeps its id, conversation, and history.
+    /// its id. A message with a number on the server, or with a Gmail id, is not stored again, so a sync that was
+    /// stopped can start over. Without either, it is a new one each time, because nothing says that it is the same.
+    /// One that is marked as damaged gets its text again, and keeps its id, conversation, and history.
     pub fn add_message(&mut self, message: &Parsed, arrived: Arrived, labels: &[String]) -> Result<i64, MailError> {
         let gmail = syncing(&self.db, arrived.account)? == "gmail";
         if gmail && arrived.gmail.is_none() {
@@ -182,7 +183,8 @@ impl Store {
             }
             Err(error) => {
                 // A commit that fails can still be in the log, and come back at the next start. Then the message needs
-                // its files.
+                // its files, which `remove_leftovers` must not take before that.
+                self.unsure |= committing;
                 if !committing {
                     for (name, _) in files.iter().flatten() {
                         let _ = fs::remove_file(folder.join(name));
@@ -206,11 +208,16 @@ impl Store {
             return Ok(Some((id, true)));
         }
         if let Some((gmail_id, _)) = arrived.gmail {
-            let same = "SELECT id FROM message WHERE account_id = ?1 AND gmail_id = ?2";
-            let same = self
-                .db
-                .query_row(same, [arrived.account, gmail_id as i64], |row| row.get(0));
-            return Ok(same.optional()?.map(|id| (id, false)));
+            // Without a number, a folder holds a message once.
+            let same = "SELECT id, ?3 IS NULL AND EXISTS (SELECT 1 FROM place
+                WHERE message_id = message.id AND folder_id = ?4 AND server_uid IS NULL)
+                FROM message WHERE account_id = ?1 AND gmail_id = ?2";
+            let same = self.db.query_row(
+                same,
+                params![arrived.account, gmail_id as i64, place.server_uid, place.folder],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            );
+            return Ok(same.optional()?);
         }
         let (Some(_), Some(message_id)) = (place.server_uid, &message.message_id) else {
             return Ok(None);
@@ -371,7 +378,11 @@ impl Store {
     }
 
     /// Deletes the files of messages that are gone, and those of a message that was never finished. Returns how many.
+    /// Does nothing after a commit that failed, until the database is opened again.
     pub fn remove_leftovers(&mut self) -> Result<usize, MailError> {
+        if self.unsure {
+            return Ok(0);
+        }
         let entries = match fs::read_dir(self.folder()?) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
             entries => entries?,
@@ -997,7 +1008,15 @@ mod tests {
 
     #[test]
     fn a_commit_that_fails_keeps_the_files() {
-        let (_dir, mut store) = store();
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let mut store = Store::open(dir.path(), &keys).unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO account (id, position, name, address, kind, servers) VALUES (1, 1, 'Studio', 'sam@example.com', 'imap', '{}');
+                 INSERT INTO folder (id, account_id, path, role) VALUES (1, 1, 'INBOX', 'inbox');",
+            )
+            .unwrap();
         // A check that SQLite makes only at the commit.
         store
             .db
@@ -1013,7 +1032,11 @@ mod tests {
             Err(MailError::Database(_))
         ));
         assert_eq!(files(&store).len(), 1);
-        // The log did not bring it back, so the file is a leftover.
+        // The log could still bring it back, so nothing is a leftover yet.
+        assert_eq!(store.remove_leftovers().unwrap(), 0);
+        assert_eq!(files(&store).len(), 1);
+        // Opened again, and it did not come back.
+        store.reopen(&keys).unwrap();
         assert_eq!(store.remove_leftovers().unwrap(), 1);
     }
 
@@ -1071,6 +1094,18 @@ mod tests {
         }
         assert_eq!(places(&store.db, gmail).unwrap(), [at(2, 5), at(4, 9)]);
         assert_eq!(files(&store).len(), 3);
+    }
+
+    #[test]
+    fn a_message_without_a_number_has_one_place_in_a_folder_only_with_a_gmail_id() {
+        let (_dir, mut store) = store();
+        let raw = with_pdf("a", "");
+        let gmail = add(&mut store, 2, &raw, 1);
+        assert_eq!(add(&mut store, 2, &raw, 1), gmail);
+        assert_ne!(add(&mut store, 1, &raw, 1), add(&mut store, 1, &raw, 1));
+        let sql = "SELECT count(*) FROM place WHERE message_id = ?1";
+        let count: i64 = store.db.query_row(sql, [gmail], |row| row.get(0)).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

@@ -2,9 +2,17 @@
 
 use crate::{
     files::{delete_message, intact},
+    sync::forget_server,
     KeyStore, MailError, Secret, Store,
 };
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+};
+
+/// Beside the database, the names of all sign-ins that it or an earlier one stored. They are not secrets.
+const NAMES: &str = "heron.sign-ins";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
@@ -91,22 +99,34 @@ impl Store {
 
     /// Changes how an account signs in. After an error, and also when Heron stops at any point, the account has either its old servers with
     /// its old sign-in, or the new ones with the new one. A mix would send a password to the wrong server.
+    ///
+    /// `moved` says that the mail is now read from another server, or under another name. Then, and when `kind` changes,
+    /// no number or label of the old one counts, and the next sync finds the messages again as after a renumbering.
+    #[allow(clippy::too_many_arguments)]
     pub fn change_account(
         &mut self,
         uid: &str,
         name: &str,
         kind: &str,
         servers: &str,
+        moved: bool,
         keys: &dyn KeyStore,
         secret: &Secret,
     ) -> Result<(), MailError> {
         let sign_in = self.keep_sign_in(keys, secret)?;
         let work = self.db.transaction()?;
+        let sql = "SELECT id, kind FROM account WHERE uid = ?1";
+        let old = work.query_row(sql, [uid], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)));
+        let (account, old_kind) = old.optional()?.ok_or(MailError::Unknown)?;
         work.execute(STRAY, [uid])?;
         let sql =
             "UPDATE account SET name = ?2, kind = ?3, servers = ?4, sign_in = ?5, changed = unixepoch() WHERE uid = ?1";
         found(work.execute(sql, params![uid, name, kind, servers, sign_in])?)?;
         work.execute("DELETE FROM stray_sign_in WHERE name = ?1", [&sign_in])?;
+        if moved || old_kind != kind {
+            forget_server(&work, account)?;
+        }
+        intact(&work)?;
         work.commit()?;
         // The change is done. If Windows keeps the old one for now, the next start deletes it.
         let _ = self.forget_sign_ins(keys);
@@ -118,8 +138,32 @@ impl Store {
         let sql = "INSERT INTO stray_sign_in VALUES ('Sign-in ' || lower(hex(randomblob(16)))) RETURNING name";
         // Not `query_row`, which does not see that the row could not be stored.
         let name: String = self.db.query_one(sql, [], |row| row.get(0))?;
+        // Before Windows has it, so that no sign-in is ever missing from the list.
+        let mut names = File::options()
+            .create(true)
+            .append(true)
+            .open(self.file.with_file_name(NAMES))?;
+        writeln!(names, "{name}")?;
         keys.set(&name, secret)?;
         Ok(name)
+    }
+
+    /// Marks the sign-ins that an earlier database stored and this one does not use, such as after the person started
+    /// again. A database that was set aside is read without them, and one that is put back asks to sign in again.
+    // shortcut: the list keeps every name ever stored, and each is deleted again at each start. Rewrite it when people
+    // change their sign-ins often enough for that to show.
+    pub(crate) fn find_strays(&self) -> Result<(), MailError> {
+        let names = match fs::read_to_string(self.file.with_file_name(NAMES)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            names => names?,
+        };
+        // Only sign-ins, so that a changed list cannot name the database key or the Google client file.
+        for name in names.lines().filter(|name| name.starts_with("Sign-in ")) {
+            let sql = "INSERT OR IGNORE INTO stray_sign_in
+                SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM account WHERE sign_in = ?1)";
+            self.db.execute(sql, [name])?;
+        }
+        Ok(intact(&self.db)?)
     }
 
     /// Deletes the sign-ins that no account uses.
@@ -295,7 +339,7 @@ mod tests {
         store.rename_account(&first, "Work").unwrap();
         let keys = MemoryKeys::default();
         store
-            .change_account(&second, "House", "gmail", r#"{"a":1}"#, &keys, &secret("newer"))
+            .change_account(&second, "House", "gmail", r#"{"a":1}"#, false, &keys, &secret("newer"))
             .unwrap();
         let accounts = store.accounts().unwrap();
         let seen: Vec<_> = accounts
@@ -308,7 +352,7 @@ mod tests {
         ];
         assert_eq!(seen, both);
         assert!(matches!(store.rename_account("x", "Work"), Err(MailError::Unknown)));
-        let gone = store.change_account("x", "Work", "imap", "{}", &keys, &secret("newer"));
+        let gone = store.change_account("x", "Work", "imap", "{}", false, &keys, &secret("newer"));
         assert!(matches!(gone, Err(MailError::Unknown)));
     }
 
@@ -342,7 +386,7 @@ mod tests {
 
         // After the name is in the database.
         keys.no_set = true;
-        let changed = store.change_account(&uid, "Studio", "imap", "[2]", &keys, &secret("new"));
+        let changed = store.change_account(&uid, "Studio", "imap", "[2]", false, &keys, &secret("new"));
         assert!(matches!(changed, Err(MailError::Key(_))));
         assert_eq!(
             (pair(&store, &keys), rows(&store, "stray_sign_in")),
@@ -362,14 +406,14 @@ mod tests {
         assert_eq!(rows(&store, "stray_sign_in"), 0);
 
         // The change itself fails.
-        let changed = store.change_account(&uid, "Studio", "no such kind", "[2]", &keys, &secret("new"));
+        let changed = store.change_account(&uid, "Studio", "no such kind", "[2]", false, &keys, &secret("new"));
         assert!(matches!(changed, Err(MailError::Database(_))));
         assert_eq!(pair(&store, &keys), before);
 
         // After the change, before Windows deletes the old sign-in.
         keys.no_delete = true;
         store
-            .change_account(&uid, "Studio", "imap", "[2]", &keys, &secret("new"))
+            .change_account(&uid, "Studio", "imap", "[2]", false, &keys, &secret("new"))
             .unwrap();
         let after = ("[2]".to_string(), "new".to_string());
         assert_eq!((pair(&store, &keys), keys.sign_ins().len()), (after.clone(), 3));
@@ -386,6 +430,52 @@ mod tests {
         keys.no_delete = false;
         Store::open(dir.path(), &keys).unwrap();
         assert_eq!(keys.sign_ins().len(), 0);
+    }
+
+    #[test]
+    fn a_moved_account_keeps_its_mail_and_none_of_its_numbers() {
+        let (_dir, mut store) = store();
+        let uid = add(&mut store, "Studio");
+        fill(&mut store, &uid);
+        let number = |store: &Store| store.db.execute("UPDATE folder SET uid_validity = 7, mod_seq = 9", []);
+        number(&store).unwrap();
+        let keys = MemoryKeys::default();
+        let places = "SELECT count(*) FROM place";
+        let count = |store: &Store, sql: &str| store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        // A new password alone changes nothing about the mail.
+        store
+            .change_account(&uid, "Studio", "imap", "{}", false, &keys, &secret("newer"))
+            .unwrap();
+        assert_eq!((count(&store, places), rows(&store, "renumbered")), (3, 0));
+        for (kind, moved) in [("imap", true), ("gmail", false)] {
+            number(&store).unwrap();
+            store
+                .change_account(&uid, "Studio", kind, "{}", moved, &keys, &secret("newer"))
+                .unwrap();
+            assert_eq!((count(&store, places), rows(&store, "renumbered")), (0, 3), "{kind}");
+            let left = "SELECT count(*) FROM folder WHERE uid_validity IS NOT NULL OR mod_seq IS NOT NULL";
+            assert_eq!((count(&store, left), store.count_messages(&uid).unwrap()), (0, 3));
+        }
+    }
+
+    /// `set_aside` and a new key both end in a new database in the same folder.
+    #[test]
+    fn a_new_database_deletes_the_sign_ins_of_the_old_one_and_nothing_else() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), Keys::default());
+        let mut store = Store::open(dir.path(), &keys).unwrap();
+        store
+            .add_account("Studio", "ana@example.com", "imap", "{}", &keys, &secret("made-up"))
+            .unwrap();
+        keys.set("Google client", &secret("client")).unwrap();
+        drop(store);
+        // Still in use.
+        drop(Store::open(dir.path(), &keys).unwrap());
+        assert_eq!(keys.sign_ins(), ["made-up"]);
+        Store::set_aside(dir.path()).unwrap();
+        Store::open(dir.path(), &keys).unwrap();
+        assert_eq!(keys.sign_ins().len(), 0);
+        assert!(keys.get("Google client").unwrap().is_some());
+        assert!(keys.get("Database key").unwrap().is_some());
     }
 
     #[test]
@@ -463,7 +553,7 @@ mod tests {
         assert_eq!(store.original(1).unwrap(), raw.as_bytes());
         assert_eq!(store.count_messages("old").unwrap(), 1);
         store
-            .change_account("old", "Old", "imap", "[2]", &keys, &secret("made-up"))
+            .change_account("old", "Old", "imap", "[2]", false, &keys, &secret("made-up"))
             .unwrap();
         assert!(store.accounts().unwrap()[0].sign_in.is_some());
         add(&mut store, "Studio");

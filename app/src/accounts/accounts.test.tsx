@@ -5,6 +5,7 @@ import { page, userEvent } from 'vitest/browser';
 import { render, settle, unmount } from '../test/render';
 import { AccountsPage } from './AccountsPage';
 import { account, details, found, made, server } from './made';
+import { draft, toSignIn } from './parts';
 import type { CheckError, SignInError } from './source';
 import { CHECK, GOOGLE_APP_PASSWORD, NO_SERVERS, NOT_REMOVED, SIGN_IN, TAKEN } from './words';
 
@@ -588,4 +589,15 @@ it('scrolls to what appears after a click in a small window', async () => {
   await press('Find servers');
   await press('Sign in with Google');
   await expect.element(button('Stop waiting')).toBeInViewport({ ratio: 1 });
+});
+
+it('takes the spaces out of an app password for Gmail that was pasted in groups, and out of no other', () => {
+  const sent = (host: string, typed: string) => {
+    const one = draft(server(host), 'reading', 'ana@example.com');
+    return toSignIn({ reading: one, sending: one }, 'ana@example.com', typed, true).password;
+  };
+  expect(sent('imap.gmail.com', 'abcd efgh ijkl mnop')).toBe('abcdefghijklmnop');
+  expect(sent('IMAP.googlemail.com', ' abcd\u00a0efgh\u00a0ijkl\u00a0mnop ')).toBe('abcdefghijklmnop');
+  for (const typed of ['abcd efgh ijkl', 'abcd efgh ijkl mno1', 'abc defgh ijkl mnop', 'abcd efgh ijkl mnop qrst']) expect(sent('imap.gmail.com', typed)).toBe(typed);
+  expect(sent('imap.example.com', 'abcd efgh ijkl mnop')).toBe('abcd efgh ijkl mnop');
 });

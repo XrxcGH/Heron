@@ -90,6 +90,8 @@ pub struct Store {
     pub copies: Vec<PathBuf>,
     /// The database was gone, and this is its copy from before an upgrade. Also until `aside_was_told`.
     pub older: bool,
+    /// A commit failed, and it can still be in the log. Until the database is opened again, no file is a leftover.
+    unsure: bool,
     /// The files that say so at the next start.
     untold: Vec<PathBuf>,
     /// Held until the database is closed.
@@ -111,6 +113,7 @@ impl Store {
             return Err(OpenError::KeyMissing);
         };
         self.db = connect(&self.file, &key)?;
+        self.unsure = false;
         Ok(())
     }
 
@@ -266,11 +269,12 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
         aside,
         copies,
         older,
+        unsure: false,
         untold,
         _lock: lock,
     };
     // Windows can refuse for now. The next start tries again.
-    let _ = store.forget_sign_ins(keys);
+    let _ = store.find_strays().and_then(|()| store.forget_sign_ins(keys));
     Ok(store)
 }
 

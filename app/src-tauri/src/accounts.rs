@@ -189,16 +189,23 @@ fn add(storage: &Storage, signing: &SigningIn, account: NewAccount) -> Result<bo
 
 fn edit(storage: &Storage, signing: &SigningIn, id: &str, change: Change) -> Result<(), ()> {
     let Change { name, sign_in, google } = change;
+    if sign_in.is_none() && !google {
+        return storage.with(|store, _| store.rename_account(id, &name));
+    }
+    let accounts = storage.with(|store, _| store.accounts())?;
+    let account = accounts.iter().find(|account| account.uid == id).ok_or(())?;
     let (kind, servers, secret) = match sign_in {
         Some(sign_in) => taken_apart(sign_in)?,
-        None if google => {
-            let accounts = storage.with(|store, _| store.accounts())?;
-            let account = accounts.iter().find(|account| account.uid == id).ok_or(())?;
-            ("gmail", json(&Details::Google)?, signing.take(&account.address)?)
-        }
-        None => return storage.with(|store, _| store.rename_account(id, &name)),
+        None => ("gmail", json(&Details::Google)?, signing.take(&account.address)?),
     };
-    storage.with(|store, keys| store.change_account(id, &name, kind, &servers, keys, &secret))
+    // Where the mail is read: the IMAP server, and the name there. Message numbers count only for both.
+    let mailbox = |servers: &str| match serde_json::from_str(servers) {
+        Ok(Details::Password { servers, reading, .. }) => Some((servers.imap.host.to_ascii_lowercase(), reading)),
+        Ok(Details::Google) => Some(("imap.gmail.com".into(), account.address.clone())),
+        _ => None,
+    };
+    let moved = mailbox(&account.servers) != mailbox(&servers);
+    storage.with(|store, keys| store.change_account(id, &name, kind, &servers, moved, keys, &secret))
 }
 
 /// If Heron stops halfway, the account is still there with what is left of its mail, and can be removed again.
@@ -300,8 +307,14 @@ pub async fn google_sign_in(
     let Some(client) = away(app, |storage, _| storage.with(|_, keys| Ok(client(keys)?))).await? else {
         return Ok(Some(SignInError::ClientFile));
     };
+    // Nothing is kept unless Gmail takes the token for this address.
+    let signed = async {
+        let tokens = signin::google_sign_in(&client, &address, open_in_browser).await?;
+        signin::google_check_address(&address, &tokens.access).await?;
+        Ok::<_, SignInError>(tokens)
+    };
     let answer = select! {
-        answer = signin::google_sign_in(&client, &address, open_in_browser) => answer,
+        answer = signed => answer,
         _ = stopped => return Err(()),
     };
     Ok(match answer {
@@ -453,6 +466,50 @@ mod tests {
         assert_eq!(list(&storage).unwrap(), listed[1..]);
         assert_eq!(secret(&storage, other).unwrap(), b"made-up");
         assert_eq!(remove(&storage, id, |_, _| {}), Err(()));
+    }
+
+    #[test]
+    fn only_another_place_to_read_from_takes_the_numbers_out_of_use() {
+        let (_dir, storage) = storage();
+        let nobody = SigningIn::default();
+        add(&storage, &nobody, new("ana@example.com", "imap.example.com")).unwrap();
+        let id = list(&storage).unwrap().remove(0).id;
+        let numbered = || {
+            let found = storage.with(|store, _| {
+                let account = store.accounts()?.remove(0).id;
+                store.set_folders(account, &[("INBOX", Some("inbox"))])?;
+                let folder = store.folders(account)?.remove(0);
+                let before = folder.uid_validity;
+                store.set_uid_validity(folder.id, 7)?;
+                Ok(before)
+            });
+            found.unwrap()
+        };
+        assert_eq!(numbered(), None);
+        let mut sent = sign_in("IMAP.example.com", "newer");
+        sent["servers"]["imap"]["port"] = json!(143);
+        sent["servers"]["smtp"]["host"] = json!("other.example.com");
+        edit(
+            &storage,
+            &nobody,
+            &id,
+            change(json!({ "name": "Work", "signIn": sent })),
+        )
+        .unwrap();
+        assert_eq!(numbered(), Some(7));
+        let next = change(json!({ "name": "Work", "signIn": sign_in("mail.example.com", "newer") }));
+        edit(&storage, &nobody, &id, next).unwrap();
+        assert_eq!(numbered(), None);
+        let mut sent = sign_in("mail.example.com", "newer");
+        sent["reading"] = json!("sam@example.com");
+        edit(
+            &storage,
+            &nobody,
+            &id,
+            change(json!({ "name": "Work", "signIn": sent })),
+        )
+        .unwrap();
+        assert_eq!(numbered(), None);
     }
 
     #[test]

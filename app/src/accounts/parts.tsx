@@ -104,7 +104,12 @@ export function draft(server: Server | null, side: Side, address: string, name?:
   };
 }
 
-export function toSignIn(drafts: Drafts, address: string, password: string, appPassword: boolean) {
+/** Google shows an app password as four groups of four letters. The spaces are not part of it. */
+const GROUPS = /^\s*[a-z]{4}(\s+[a-z]{4}){3}\s*$/i;
+const GMAIL = /^imap\.(gmail|googlemail)\.com$/i;
+
+export function toSignIn(drafts: Drafts, address: string, typed: string, appPassword: boolean) {
+  const password = GMAIL.test(drafts.reading.host.trim()) && GROUPS.test(typed) ? typed.replace(/\s/g, '') : typed;
   const server = ({ host, port, security, name }: Draft): Server => ({
     host: host.trim(),
     port: Number(port),

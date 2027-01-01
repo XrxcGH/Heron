@@ -75,6 +75,40 @@ pub(crate) fn numbered(db: &Connection, folder: i64, uid_validity: Option<u32>) 
     Ok(account)
 }
 
+/// Takes every number of a folder out of use. Its messages wait in `renumbered` until they are found again. Returns how
+/// many places went.
+fn forget_numbers(db: &Connection, folder: i64, uid_validity: Option<u32>) -> rusqlite::Result<usize> {
+    db.execute(
+        "INSERT OR IGNORE INTO renumbered (account_id, folder_id, message_id)
+         SELECT account_id, folder_id, message_id FROM place WHERE folder_id = ?1 AND server_uid IS NOT NULL",
+        [folder],
+    )?;
+    let old = db.execute(
+        "DELETE FROM place WHERE folder_id = ?1 AND server_uid IS NOT NULL",
+        [folder],
+    )?;
+    db.execute("DELETE FROM refused WHERE folder_id = ?1", [folder])?;
+    db.execute(
+        "UPDATE folder SET uid_validity = ?2, mod_seq = NULL, changed = unixepoch() WHERE id = ?1",
+        params![folder, uid_validity],
+    )?;
+    Ok(old)
+}
+
+/// For an account that reads from another server now. Nothing that the old one numbered or labeled counts there.
+pub(crate) fn forget_server(db: &Connection, account: i64) -> rusqlite::Result<()> {
+    let folders: Vec<i64> = db
+        .prepare("SELECT id FROM folder WHERE account_id = ?1")?
+        .query_map([account], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for folder in folders {
+        forget_numbers(db, folder, None)?;
+    }
+    // Gmail gives the labels again. Another server has none.
+    db.execute("DELETE FROM label WHERE account_id = ?1", [account])?;
+    Ok(())
+}
+
 /// Gives a message these labels and no others. Returns whether they changed.
 pub(crate) fn set_labels(db: &Connection, account: i64, message: i64, labels: &[String]) -> rusqlite::Result<bool> {
     let old: Vec<(i64, String)> = db
@@ -194,20 +228,7 @@ impl Store {
         if folder_now(&work, folder)?.1 == Some(uid_validity) {
             return Ok(false);
         }
-        work.execute(
-            "INSERT OR IGNORE INTO renumbered (account_id, folder_id, message_id)
-             SELECT account_id, folder_id, message_id FROM place WHERE folder_id = ?1 AND server_uid IS NOT NULL",
-            [folder],
-        )?;
-        let old = work.execute(
-            "DELETE FROM place WHERE folder_id = ?1 AND server_uid IS NOT NULL",
-            [folder],
-        )?;
-        work.execute("DELETE FROM refused WHERE folder_id = ?1", [folder])?;
-        work.execute(
-            "UPDATE folder SET uid_validity = ?2, mod_seq = NULL, changed = unixepoch() WHERE id = ?1",
-            params![folder, uid_validity],
-        )?;
+        let old = forget_numbers(&work, folder, Some(uid_validity))?;
         intact(&work)?;
         work.commit()?;
         Ok(old > 0)
