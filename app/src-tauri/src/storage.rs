@@ -6,10 +6,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     env,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError, TryLockError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, MutexGuard, PoisonError, TryLockError,
+    },
     thread,
 };
-use tauri::{async_runtime::spawn_blocking, AppHandle, Manager, State};
+use tauri::{async_runtime::spawn_blocking, AppHandle, Emitter, Manager, State};
 
 /// What the window shows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -46,7 +49,14 @@ pub struct Storage {
     keys: Result<Box<dyn KeyStore>, String>,
     /// Stays open while Heron runs.
     store: Mutex<Option<Store>>,
+    /// A later read found damage beyond single messages. Only starting again ends this.
+    wide: AtomicBool,
+    /// Tells the page about that.
+    tell: Box<dyn Fn() + Send + Sync>,
 }
+
+/// How many damaged messages one use of the database sets aside. The store says that the damage is wide before that.
+const MOST_MARKED: usize = 32;
 
 const TEST_FOLDER: &str = "HERON_TEST_FOLDER";
 
@@ -66,12 +76,19 @@ pub fn updates_folder(data: &Path) -> PathBuf {
 }
 
 /// The test of the finished app sets HERON_TEST_FOLDER, so that it never touches real mail or the real key.
-pub fn for_app(data: PathBuf) -> Storage {
+pub fn for_app(data: PathBuf, app: AppHandle) -> Storage {
     let dir = env::var_os(TEST_FOLDER).map_or_else(|| data.join("mail"), PathBuf::from);
     let keys = WindowsKeys::new(name())
         .map(|keys| Box::new(keys) as Box<dyn KeyStore>)
         .map_err(|error| error.to_string());
-    Storage::new(dir, keys)
+    let mut storage = Storage::new(dir, keys);
+    storage.tell = Box::new(move || {
+        let _ = app.emit_to("main", "storage", Stored::Unreadable);
+        // As in `open_mail`, because Heron may be without its window.
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || tray::show(&handle));
+    });
+    storage
 }
 
 impl Storage {
@@ -80,13 +97,15 @@ impl Storage {
             dir,
             keys,
             store: Mutex::new(None),
+            wide: AtomicBool::new(false),
+            tell: Box::new(|| {}),
         }
     }
 
     /// Opens the database if it is not open yet. Also answers for an open one, because the page can reload.
     pub fn open(&self) -> Stored {
         match &self.keys {
-            Ok(keys) => opened(&mut self.store(), &self.dir, keys.as_ref()),
+            Ok(keys) => self.opened(&mut self.store(), keys.as_ref()),
             Err(reason) => Stored::Failed { reason: reason.clone() },
         }
     }
@@ -99,13 +118,16 @@ impl Storage {
             Err(reason) => return Stored::Failed { reason: reason.clone() },
         };
         let mut store = self.store();
-        let made_room = match (opened(&mut store, &self.dir, keys), shown) {
+        let made_room = match (self.opened(&mut store, keys), shown) {
             (Stored::Unreadable, Shown::Unreadable) => Store::set_aside(&self.dir).map(drop),
             (Stored::KeyMissing, Shown::KeyMissing) => new_key(&self.dir, keys),
             (other, _) => return other,
         };
         match made_room {
-            Ok(()) => opened(&mut store, &self.dir, keys),
+            Ok(()) => {
+                self.wide.store(false, Ordering::Relaxed);
+                self.opened(&mut store, keys)
+            }
             Err(error) => problem(error),
         }
     }
@@ -126,10 +148,44 @@ impl Storage {
         }
     }
 
-    /// Uses the open database. Fails when it is not open.
-    pub fn with<T>(&self, work: impl FnOnce(&mut Store, &dyn KeyStore) -> Result<T, MailError>) -> Result<T, ()> {
-        let keys = self.keys.as_ref().map_err(drop)?;
-        work(self.store().as_mut().ok_or(())?, keys.as_ref()).map_err(drop)
+    /// Uses the open database. Fails when it is not open. Every use goes through here, because after damage the
+    /// database has to be opened again. Then `work` runs once more, so it has to be safe to repeat.
+    pub fn with<T>(&self, mut work: impl FnMut(&mut Store, &dyn KeyStore) -> Result<T, MailError>) -> Result<T, ()> {
+        let keys = self.keys.as_ref().map_err(drop)?.as_ref();
+        let mut open = self.store();
+        for _ in 0..MOST_MARKED {
+            let store = open.as_mut().ok_or(())?;
+            let error = match work(store, keys) {
+                Ok(done) => return Ok(done),
+                Err(error) => error,
+            };
+            if !store.is_damage(&error) {
+                return Err(());
+            }
+            let MailError::MessageDamaged(id) = error else {
+                break;
+            };
+            // One that was marked before is refused without being read, and the database is still good.
+            if !store.is_damage(&MailError::Unknown) {
+                return Err(());
+            }
+            if store.reopen(keys).is_err() || !matches!(store.mark_damaged(id), Ok(true)) {
+                break;
+            }
+        }
+        // The damage is wide.
+        *open = None;
+        self.wide.store(true, Ordering::Relaxed);
+        drop(open);
+        (self.tell)();
+        Err(())
+    }
+
+    fn opened(&self, store: &mut Option<Store>, keys: &dyn KeyStore) -> Stored {
+        if self.wide.load(Ordering::Relaxed) {
+            return Stored::Unreadable;
+        }
+        opened(store, &self.dir, keys)
     }
 
     fn store(&self) -> MutexGuard<'_, Option<Store>> {
@@ -230,14 +286,18 @@ pub async fn aside_told(app: AppHandle) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use heron_store::{MemoryKeys, Secret};
-    use std::{fs, sync::Arc};
+    use heron_core::parse;
+    use heron_store::{Arrived, MemoryKeys, Place, Secret};
+    use std::{
+        fs,
+        sync::{atomic::AtomicUsize, Arc},
+    };
 
     /// Keys that outlive a `Storage`, as Windows keeps them when Heron stops.
     #[derive(Clone, Default)]
-    struct Keys(Arc<MemoryKeys>);
+    pub(crate) struct Keys(Arc<MemoryKeys>);
 
     impl KeyStore for Keys {
         fn get(&self, name: &str) -> Result<Option<Secret>, KeyError> {
@@ -253,8 +313,73 @@ mod tests {
 
     const GARBAGE: [u8; 8192] = [7; 8192];
 
-    fn storage(dir: &Path, keys: &Keys) -> Storage {
+    pub(crate) fn storage(dir: &Path, keys: &Keys) -> Storage {
         Storage::new(dir.to_path_buf(), Ok(Box::new(keys.clone())))
+    }
+
+    /// An account with these folders, each numbered with UIDVALIDITY 7. Returns its row, its uid, and the folder rows.
+    pub(crate) fn account(
+        storage: &Storage,
+        address: &str,
+        folders: &[(&str, Option<&str>)],
+    ) -> (i64, String, Vec<i64>) {
+        storage
+            .with(|store, keys| {
+                store.add_account("Studio", address, "imap", "{}", keys, &Secret::new(vec![1]))?;
+                let account = store.accounts()?.pop().unwrap();
+                store.set_folders(account.id, folders)?;
+                let stored = store.folders(account.id)?;
+                let mut rows = vec![];
+                for (path, _) in folders {
+                    let folder = stored.iter().find(|folder| folder.path == *path).unwrap().id;
+                    store.set_uid_validity(folder, 7)?;
+                    rows.push(folder);
+                }
+                Ok((account.id, account.uid, rows))
+            })
+            .unwrap()
+    }
+
+    /// Stores a message that the server has under this number, which is also when it arrived, in seconds.
+    pub(crate) fn add(storage: &Storage, account: i64, folder: i64, number: u32, raw: &str) -> i64 {
+        storage
+            .with(|store, _| {
+                let place = Place {
+                    folder,
+                    server_uid: Some(number),
+                    seen: false,
+                    flagged: false,
+                    answered: false,
+                };
+                let arrived = Arrived {
+                    account,
+                    received: number.into(),
+                    gmail: None,
+                    uid_validity: Some(7),
+                    place,
+                };
+                store.add_message(&parse(raw.as_bytes()), arrived, &[])
+            })
+            .unwrap()
+    }
+
+    /// Adds a message with a long text, and damages one page in the middle of that text. Closes the database before
+    /// and after, so that everything is in its file and the new pages are at its end.
+    pub(crate) fn add_damaged(dir: &Path, keys: &Keys, account: i64, folder: i64, number: u32) -> i64 {
+        let file = dir.join("heron.db");
+        let length = || fs::metadata(&file).unwrap().len() as usize;
+        let before = length();
+        let mail = storage(dir, keys);
+        assert_eq!(mail.open(), Stored::Ready);
+        let text = "a line of a long text\r\n".repeat(10_000);
+        let raw = format!("Message-ID: <long{number}@example.com>\r\nSubject: Long {number}\r\n\r\n{text}");
+        let id = add(&mail, account, folder, number, &raw);
+        drop(mail);
+        let page = (before + length()) / 2 / 4096;
+        let mut bytes = fs::read(&file).unwrap();
+        bytes[page * 4096 + 2000] ^= 1;
+        fs::write(&file, bytes).unwrap();
+        id
     }
 
     fn folders(dir: &Path) -> usize {
@@ -270,6 +395,43 @@ mod tests {
             copies: vec![],
             older: false,
         }
+    }
+
+    #[test]
+    fn many_damaged_messages_are_wide_until_the_person_starts_again() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), Keys::default());
+        let mail = storage(dir.path(), &keys);
+        assert_eq!(mail.open(), Stored::Ready);
+        let (row, _, boxes) = account(&mail, "ana@example.com", &[("INBOX", Some("inbox"))]);
+        drop(mail);
+        let ids: Vec<i64> = (1..=21)
+            .map(|number| add_damaged(dir.path(), &keys, row, boxes[0], number))
+            .collect();
+        let told = Arc::new(AtomicUsize::new(0));
+        let count = told.clone();
+        let mut mail = storage(dir.path(), &keys);
+        mail.tell = Box::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(mail.open(), Stored::Ready);
+        let read = |id: i64| mail.with(|store, _| store.message(id).map(drop));
+        // The store lets 20 wait, and the database stays open.
+        for &id in &ids[..20] {
+            assert_eq!(read(id), Err(()));
+            assert!(mail.store().is_some(), "{id}");
+        }
+        // One that is marked already changes nothing.
+        assert_eq!(read(ids[0]), Err(()));
+        assert!(mail.store().is_some());
+        assert_eq!(told.load(Ordering::Relaxed), 0);
+        assert_eq!(read(ids[20]), Err(()));
+        assert!(mail.store().is_none());
+        assert_eq!(told.load(Ordering::Relaxed), 1);
+        assert_eq!(read(ids[0]), Err(()));
+        assert_eq!(told.load(Ordering::Relaxed), 1);
+        assert_eq!(mail.open(), Stored::Unreadable);
+        assert_eq!(mail.start_again(Shown::Unreadable), aside(dir.path()));
+        assert_eq!(mail.with(|store, _| store.accounts()).map(|all| all.len()), Ok(0));
     }
 
     #[test]

@@ -158,16 +158,18 @@ function useUnread(source: MailSource | null): { counts: Map<string, number>; kn
 }
 
 /** One conversation, read again when it changes. `value` is `undefined` while it is read, and `null` when it is gone. */
-function useConversation(source: MailSource, id: string | null) {
-  const [read, setRead] = useState<{ source: MailSource; id: string; value?: MailConversation | null } | null>(null);
+function useConversation(source: MailSource, id: string | null, folder: FolderRef) {
+  // Only Spam and Trash show other messages than the rest, so only they make it another reading.
+  const junk = folder.folder === 'spam' || folder.folder === 'trash' ? folder.folder : '';
+  const [read, setRead] = useState<{ source: MailSource; id: string; junk: string; value?: MailConversation | null } | null>(null);
   const [attempt, setAttempt] = useState(0);
   useLayoutEffect(() => {
     if (id === null) return;
     const asking = asker(
-      () => source.conversation(id),
-      (value) => setRead({ source, id, value }),
+      () => source.conversation(id, folder),
+      (value) => setRead({ source, id, junk, value }),
       // What is on screen stays, if it was read before.
-      () => setRead((old) => (old?.source === source && old.id === id && old.value !== undefined ? old : { source, id })),
+      () => setRead((old) => (old?.source === source && old.id === id && old.junk === junk && old.value !== undefined ? old : { source, id, junk })),
     );
     const stop = source.onChange((change) => change.conversations.includes(id) && asking.ask());
     asking.ask();
@@ -175,8 +177,8 @@ function useConversation(source: MailSource, id: string | null) {
       stop();
       asking.stop();
     };
-  }, [source, id, attempt]);
-  const here = read !== null && read.source === source && read.id === id ? read : null;
+  }, [source, id, junk, attempt]);
+  const here = read !== null && read.source === source && read.id === id && read.junk === junk ? read : null;
   return {
     value: here?.value,
     failed: here !== null && here.value === undefined,
@@ -212,6 +214,7 @@ export function App() {
   /** `null` until the app has answered. */
   const [stored, setStored] = useState<Stored | null>(null);
   useEffect(() => void (storage && answered(storage.open()).then(setStored)), []);
+  useEffect(() => storage?.onDamage(setStored), []);
   /** Whether the window waits to close until the person knows about the tray. */
   const [closing, setClosing] = useState(false);
   useEffect(() => tray?.onClosing(() => setClosing(true)), []);
@@ -348,7 +351,7 @@ export function App() {
     if (document.activeElement === document.body) focusContent();
   }
   const visible = page === 'mail' && selected !== null && (!single || messageOpen) ? selected.id : null;
-  const conversation = useConversation(source, selected !== null && (!single || messageOpen) ? selected.id : null);
+  const conversation = useConversation(source, selected !== null && (!single || messageOpen) ? selected.id : null, folder);
   /** Reading a message marks it read, whichever way it was reached. */
   const [opened, setOpened] = useState<{ source: MailSource; id: string; unreadIds: string[]; justRead: boolean } | null>(null);
   if (visible !== null && (opened?.id !== visible || opened.source !== source) && conversation.value) {

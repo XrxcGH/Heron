@@ -22,6 +22,7 @@ const native = vi.hoisted(() => ({
     startAgain: vi.fn<(shown: string) => Promise<Stored>>(),
     showAside: vi.fn(async () => {}),
     asideTold: vi.fn(async () => {}),
+    onDamage: vi.fn((_tell: (stored: Stored) => void) => () => {}),
   },
 }));
 vi.mock('../native', () => ({ accounts: null, frames: null, tray: null, startup: null, setUnread: () => {}, setWindowMode: () => {}, ...native }));
@@ -57,6 +58,13 @@ it('shows nothing when the mail is ready', async () => {
   await start({ is: 'ready' });
   expect(native.storage.open).toHaveBeenCalled();
   expect(open()).toBe(null);
+});
+
+it('shows the dialog when the app finds later that the mail cannot be read', async () => {
+  await start({ is: 'ready' });
+  native.storage.onDamage.mock.lastCall![0]({ is: 'unreadable' });
+  await settle();
+  expect(open()!.textContent).toContain('Heron cannot read its stored mail');
 });
 
 const AGAIN = ['Try again', 'Set aside and start again', 'Quit Heron'];

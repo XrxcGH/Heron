@@ -1,7 +1,11 @@
 //! What the account screens ask for: finding servers, signing in, and the list of accounts. A call that fails says only that it failed,
 //! because a reason could hold what was sent.
 
-use crate::{frame::open_in_browser, storage::Storage};
+use crate::{
+    frame::open_in_browser,
+    mail::{self, Problem},
+    storage::Storage,
+};
 use heron_net::{
     setup::{self, CheckError, Found, Servers, Side},
     signin::{self, ClientFile, SignInError, Tokens},
@@ -9,6 +13,7 @@ use heron_net::{
 use heron_store::{KeyError, KeyStore, MailError, Secret};
 use serde::{Deserialize, Serialize};
 use std::{
+    mem,
     sync::{Mutex, MutexGuard, PoisonError},
     thread,
     time::Duration,
@@ -80,9 +85,9 @@ pub struct Listed {
     kind: String,
     /// The person removed it, but Heron did not finish that.
     removing: bool,
-    // shortcut: always null until accounts sync, which finds out both.
+    /// Milliseconds since 1970.
     last_sync: Option<i64>,
-    problem: Option<()>,
+    problem: Option<Problem>,
 }
 
 #[derive(Serialize)]
@@ -153,8 +158,8 @@ fn list(storage: &Storage) -> Result<Vec<Listed>, ()> {
         address: account.address,
         kind: account.kind,
         removing: account.removing,
-        last_sync: None,
-        problem: None,
+        last_sync: account.last_sync.map(mail::millis),
+        problem: account.problem.as_deref().map(Problem::read),
     });
     Ok(listed.collect())
 }
@@ -197,7 +202,7 @@ fn edit(storage: &Storage, signing: &SigningIn, id: &str, change: Change) -> Res
 }
 
 /// If Heron stops halfway, the account is still there with what is left of its mail, and can be removed again.
-fn remove(storage: &Storage, id: &str, tell: impl Fn(usize, usize)) -> Result<(), ()> {
+fn remove(storage: &Storage, id: &str, mut tell: impl FnMut(usize, usize)) -> Result<(), ()> {
     let total = storage.with(|store, _| {
         store.begin_removing(id)?;
         store.count_messages(id)
@@ -316,22 +321,35 @@ pub fn stop_google_sign_in(signing: State<SigningIn>) {
 
 #[tauri::command]
 pub async fn add_account(app: AppHandle, account: NewAccount) -> Result<bool, ()> {
-    away(app, move |storage, signing| add(storage, signing, account)).await
+    let added = away(app.clone(), move |storage, signing| add(storage, signing, account)).await;
+    mail::changed(&app, true, vec![]);
+    added
 }
 
 #[tauri::command]
 pub async fn edit_account(app: AppHandle, id: String, change: Change) -> Result<(), ()> {
-    away(app, move |storage, signing| edit(storage, signing, &id, change)).await
+    let edited = away(app.clone(), move |storage, signing| edit(storage, signing, &id, change)).await;
+    mail::changed(&app, true, vec![]);
+    edited
 }
 
 #[tauri::command]
 pub async fn remove_account(app: AppHandle, id: String, progress: Channel<(usize, usize)>) -> Result<(), ()> {
-    away(app, move |storage, _| {
+    let page = app.clone();
+    let removed = away(app.clone(), move |storage, _| {
+        let mut told = false;
         remove(storage, &id, |done, total| {
+            // The account is out of the mail from the first step on, also while the rest of it takes a while.
+            if !mem::replace(&mut told, true) {
+                mail::changed(&page, true, vec![]);
+            }
             let _ = progress.send((done, total));
         })
     })
-    .await
+    .await;
+    // Also after an error, because the account shows nowhere once its removal began.
+    mail::changed(&app, true, vec![]);
+    removed
 }
 
 #[cfg(test)]

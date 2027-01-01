@@ -30,6 +30,10 @@ fn main() {
         "add_account",
         "edit_account",
         "remove_account",
+        "mail_accounts",
+        "mail_unread",
+        "list_mail",
+        "read_conversation",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(commands)).expect("Heron could not be built");
 }

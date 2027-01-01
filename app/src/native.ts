@@ -53,6 +53,8 @@ export const storage = inApp
       startAgain: (shown: 'unreadable' | 'keyMissing') => invoke<Stored>('start_again', { shown }),
       showAside: () => invoke<void>('show_aside', {}),
       asideTold: () => invoke<void>('aside_told', {}),
+      /** Calls back when a later read finds that the stored mail can no longer be read. Returns how to stop. */
+      onDamage: (tell: (stored: Stored) => void) => onEvent<Stored>('storage', tell),
     }
   : null;
 

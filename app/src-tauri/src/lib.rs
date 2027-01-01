@@ -1,5 +1,6 @@
 mod accounts;
 mod frame;
+mod mail;
 mod startup;
 mod storage;
 mod tray;
@@ -34,6 +35,7 @@ pub fn run() {
         .manage(updates::Updates::default())
         .manage(tray::Tray::default())
         .manage(accounts::SigningIn::default())
+        .manage(mail::Syncing::default())
         .manage(Frames::new().expect("Heron could not prepare its picture downloads"))
         .register_uri_scheme_protocol("mail", |app, request| {
             app.app_handle().state::<Frames>().document(request.uri().path())
@@ -74,14 +76,18 @@ pub fn run() {
             accounts::stop_google_sign_in,
             accounts::add_account,
             accounts::edit_account,
-            accounts::remove_account
+            accounts::remove_account,
+            mail::mail_accounts,
+            mail::mail_unread,
+            mail::list_mail,
+            mail::read_conversation
         ])
         .setup(|app| {
             let window = app.config().app.windows[0].clone();
             let handle = app.handle().clone();
             let data = app.path().app_local_data_dir()?;
             app.state::<updates::Updates>().keep_in(storage::updates_folder(&data));
-            app.manage(storage::for_app(data));
+            app.manage(storage::for_app(data, handle.clone()));
             let hidden = startup::starts_hidden();
             let main = WebviewWindowBuilder::from_config(app, &window)?
                 .visible(!hidden)
