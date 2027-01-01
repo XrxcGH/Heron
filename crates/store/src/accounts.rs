@@ -1,11 +1,15 @@
 //! The list of accounts. Their passwords and tokens are never in the database.
 
-use crate::{files::intact, KeyStore, MailError, Secret, Store};
+use crate::{
+    files::{delete_message, intact},
+    KeyStore, MailError, Secret, Store,
+};
 use rusqlite::params;
-use std::fs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
+    /// The row, which is what sync uses.
+    pub id: i64,
     /// Never changes, and is never used again.
     pub uid: String,
     pub name: String,
@@ -18,6 +22,10 @@ pub struct Account {
     pub sign_in: Option<String>,
     /// The person removed it, and some of its mail can be gone.
     pub removing: bool,
+    /// When sync last succeeded, in seconds since 1970 in UTC.
+    pub last_sync: Option<i64>,
+    /// The code that `set_problem` got.
+    pub problem: Option<String>,
 }
 
 /// The sign-in of an account is no longer in use.
@@ -28,7 +36,10 @@ impl Store {
     pub fn accounts(&self) -> Result<Vec<Account>, MailError> {
         let accounts = self
             .db
-            .prepare("SELECT uid, name, address, kind, servers, sign_in, removing FROM account ORDER BY position, id")?
+            .prepare(
+                "SELECT uid, name, address, kind, servers, sign_in, removing, id, last_sync, problem FROM account
+                 ORDER BY position, id",
+            )?
             .query_map([], |row| {
                 Ok(Account {
                     uid: row.get(0)?,
@@ -38,6 +49,9 @@ impl Store {
                     servers: row.get(4)?,
                     sign_in: row.get(5)?,
                     removing: row.get(6)?,
+                    id: row.get(7)?,
+                    last_sync: row.get(8)?,
+                    problem: row.get(9)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -144,25 +158,12 @@ impl Store {
             .query_map(params![uid, most as i64], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         let mut files: Vec<String> = vec![];
-        {
-            let mut listed = work.prepare(
-                "SELECT file FROM part JOIN attachment ON part_id = part.id WHERE message_id = ?1 AND file IS NOT NULL",
-            )?;
-            let mut delete = work.prepare("DELETE FROM message WHERE id = ?1")?;
-            for id in &ids {
-                for file in listed.query_map([id], |row| row.get(0))? {
-                    files.push(file?);
-                }
-                delete.execute([id])?;
-            }
+        for &id in &ids {
+            delete_message(&work, id, &mut files)?;
         }
         intact(&work)?;
         work.commit()?;
-        let folder = self.folder()?;
-        // Their keys are gone, so nothing can read them any more. If another program holds one, it is a leftover.
-        for file in files {
-            let _ = fs::remove_file(folder.join(file));
-        }
+        self.delete_files(files)?;
         Ok(ids.len())
     }
 
@@ -190,7 +191,7 @@ mod tests {
     use super::*;
     use crate::{Arrived, KeyError, MemoryKeys, Place};
     use heron_core::parse;
-    use std::{collections::BTreeMap, sync::Mutex};
+    use std::{collections::BTreeMap, fs, sync::Mutex};
 
     /// Windows, which can refuse to store or to delete a sign-in.
     #[derive(Default)]
@@ -270,9 +271,10 @@ mod tests {
                 account,
                 received: 0,
                 gmail: None,
+                uid_validity: None,
                 place,
             };
-            store.add_message(&parse(raw.as_bytes()), arrived).unwrap();
+            store.add_message(&parse(raw.as_bytes()), arrived, &[]).unwrap();
         }
     }
 
@@ -425,13 +427,28 @@ mod tests {
     #[test]
     fn mail_from_before_sign_ins_had_names_is_kept() {
         let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
-        let mut store = crate::open(dir.path(), &keys, &crate::UPGRADES[..1]).unwrap();
+        let store = crate::open(dir.path(), &keys, &crate::UPGRADES[..1]).unwrap();
         let sql = "INSERT INTO account (uid, position, name, address, kind, servers) VALUES ('old', 1, 'Old', 'sam@example.com', 'imap', '[1]')";
         store.db.execute(sql, []).unwrap();
-        fill(&mut store, "old");
+        // As version 1 stored a message, with its headers in the row.
+        let raw = "Subject: Old\r\n\r\nText";
+        let message = parse(raw.as_bytes()).stored;
+        let sql = "INSERT INTO conversation (id, account_id) SELECT 1, id FROM account";
+        store.db.execute(sql, []).unwrap();
+        let sql = "INSERT INTO message
+            (id, account_id, conversation_id, received, sender_name, sender_address, subject, preview, size, headers)
+            SELECT 1, id, 1, 0, '', '', 'Old', 'Text', 1, ?1 FROM account";
+        store.db.execute(sql, [&message.headers]).unwrap();
+        let part = &message.parts[0];
+        let sql = "INSERT INTO part (message_id, position, headers, body, after) VALUES (1, 0, ?1, ?2, ?3)";
+        store
+            .db
+            .execute(sql, params![part.headers, part.body, part.after])
+            .unwrap();
         drop(store);
         let mut store = Store::open(dir.path(), &keys).unwrap();
         let old = Account {
+            id: store.accounts().unwrap()[0].id,
             uid: "old".into(),
             name: "Old".into(),
             address: "sam@example.com".into(),
@@ -439,9 +456,12 @@ mod tests {
             servers: "[1]".into(),
             sign_in: None,
             removing: false,
+            last_sync: None,
+            problem: None,
         };
         assert_eq!(store.accounts().unwrap(), [old]);
-        assert_eq!((files(&store), store.count_messages("old").unwrap()), (3, 3));
+        assert_eq!(store.original(1).unwrap(), raw.as_bytes());
+        assert_eq!(store.count_messages("old").unwrap(), 1);
         store
             .change_account("old", "Old", "imap", "[2]", &keys, &secret("made-up"))
             .unwrap();

@@ -3,6 +3,7 @@
 mod accounts;
 mod files;
 mod keys;
+mod sync;
 
 // SQLCipher calls this crate by name, so it only has to be in the program.
 use aws_lc_sqlcipher as _;
@@ -22,10 +23,11 @@ use std::{
 use zeroize::Zeroizing;
 
 pub use accounts::Account;
-pub use files::{Arrived, MailError, OldAttachments, Place};
+pub use files::{Arrived, MailError, OldAttachments, Place, ServerPlace};
 #[cfg(windows)]
 pub use keys::WindowsKeys;
 pub use keys::{KeyError, KeyStore, MemoryKeys, Secret};
+pub use sync::{Damaged, Flags, Folder, Refused};
 
 const FILE: &str = "heron.db";
 /// A copy made before an upgrade, and used if the database is gone at the next start.
@@ -43,7 +45,11 @@ const TRIES: u32 = 10;
 const PAUSE: Duration = Duration::from_millis(100);
 
 /// Each entry upgrades the database by one version. An entry never changes once a release has it.
-const UPGRADES: &[&str] = &[include_str!("schema.sql"), include_str!("sign-ins.sql")];
+const UPGRADES: &[&str] = &[
+    include_str!("schema.sql"),
+    include_str!("sign-ins.sql"),
+    include_str!("sync.sql"),
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
@@ -70,6 +76,8 @@ pub enum OpenError {
 
 pub struct Store {
     db: Connection,
+    /// The database.
+    file: PathBuf,
     /// Holds a folder of encrypted attachments for each database.
     files: PathBuf,
     /// Every folder with a database that was set aside, until `aside_was_told`. The person may not know about them, because Heron can stop
@@ -89,6 +97,29 @@ impl Store {
     /// Opens the database in `dir`, or makes one if there is none. A database that cannot be opened is left as it is.
     pub fn open(dir: &Path, keys: &dyn KeyStore) -> Result<Store, OpenError> {
         open(dir, keys, UPGRADES)
+    }
+
+    /// Closes the database and opens it again, which SQLCipher needs after it found a damaged page. The lock stays, so
+    /// no other program gets in between. After an error, the store is of no use any more.
+    pub fn reopen(&mut self, keys: &dyn KeyStore) -> Result<(), OpenError> {
+        // Closed first. Nothing is ever stored in this stand-in.
+        self.db = Connection::open_in_memory()?;
+        let Some(key) = find_key(keys, true)? else {
+            return Err(OpenError::KeyMissing);
+        };
+        self.db = connect(&self.file, &key)?;
+        Ok(())
+    }
+
+    /// Whether this error, or an earlier one, means that a page is damaged. Call `reopen` then, because every later
+    /// read fails. After `MailError::MessageDamaged`, call `mark_damaged` next. Any other damage is wide.
+    pub fn is_damage(&self, error: &MailError) -> bool {
+        let found = match error {
+            MailError::MessageDamaged(_) => true,
+            MailError::Database(error) => is_damage(error),
+            _ => false,
+        };
+        found || files::intact(&self.db).is_err()
     }
 
     /// Moves a database that cannot be read, and its copy from an upgrade, into a folder of their own, so that the next `open` makes a
@@ -227,6 +258,7 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
     }
     let store = Store {
         db,
+        file,
         files: dir.join(files::FOLDER),
         aside,
         copies,
