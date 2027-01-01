@@ -30,6 +30,35 @@ jobs:
           node-version: 24
       - run: npm run check:text
 
+  # Syncs with a real mail server. Dovecot and the tests run on this one computer.
+  mail-server:
+    name: Mail server test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust version in rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install Dovecot
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dovecot-imapd
+          dovecot --version
+      - name: Start Dovecot
+        run: bash scripts/dovecot/start.sh "$RUNNER_TEMP/dovecot"
+      - name: Sync with Dovecot
+        run: cargo test -p heron-sync --test dovecot --locked
+        env:
+          HERON_DOVECOT: ${{ runner.temp }}/dovecot
+      - name: Dovecot's log
+        if: failure()
+        run: tail -n 300 "$RUNNER_TEMP"/dovecot/*.log || true
+
   windows:
     name: Windows checks
     runs-on: windows-2025
