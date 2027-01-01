@@ -6,6 +6,8 @@ export type HelpTopic = 'keys' | 'about';
 
 const KEYS: [string, string][] = [
   ['Ctrl+F', 'Search or run a command'],
+  ['Ctrl+F in the reading pane', 'Find in this conversation'],
+  ['Ctrl+Plus, Ctrl+Minus, and Ctrl+0', 'Make the message larger or smaller, or reset it'],
   ['Up and Down', 'Move through the message list'],
   ['Page Up and Page Down', 'Move a screen at a time'],
   ['Home and End', 'Go to the first or last conversation'],

@@ -19,6 +19,8 @@ heron-core = { path = "../../crates/core" }
 heron-net = { path = "../../crates/net" }
 heron-store = { path = "../../crates/store" }
 open = { version = "5", features = ["shellexecute-on-windows"] }
+# Only for the dialog of Save as, which the page cannot open.
+rfd = "0.16"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 # For the download that waits for the next start, and for the settings of the updater, which the Tauri macro writes as JSON.

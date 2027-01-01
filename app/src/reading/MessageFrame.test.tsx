@@ -50,6 +50,10 @@ describe('what a frame may report', () => {
     expect(readReport({ link: LINK }, [LINK])).toEqual({ link: LINK });
     expect(readReport({ link: null }, [LINK])).toEqual({ link: null });
     expect(readReport({ key: 'find' }, [])).toEqual({ key: 'find' });
+    expect(readReport({ key: 'in' }, [])).toEqual({ key: 'in' });
+    expect(readReport({ found: 3 }, [])).toEqual({ found: 3 });
+    expect(readReport({ at: 10.5 }, [])).toEqual({ at: 10.5 });
+    for (const bad of [{ found: -1 }, { found: 1.5 }, { found: 1001 }, { found: '2' }, { at: -1 }, { at: 1e9 }, { at: NaN }]) expect(readReport(bad, [])).toBe(null);
     for (const bad of [null, 'x', 5, {}, { height: -1 }, { height: NaN }, { height: Infinity }, { height: '5' }, { link: 'https://example.com/other' }, { link: 5 }, { key: 'Enter' }])
       expect(readReport(bad, [LINK])).toBe(null);
   });
@@ -97,6 +101,36 @@ describe('a message in its frame', () => {
     await userEvent.keyboard('a{Escape}{Control>}f{/Control}');
     await waitFor(() => expect(keys).toEqual(['Escape', 'Ctrl+f']));
     window.removeEventListener('keydown', listen);
+  });
+
+  it('passes on the keys of zoom', async () => {
+    await draw(made('<button>Text</button>'));
+    await waitFor(() => expect(frame()?.offsetHeight).toBeGreaterThan(10));
+    const keys: string[] = [];
+    const listen = (event: KeyboardEvent) => event.ctrlKey && keys.push(event.key);
+    window.addEventListener('keydown', listen);
+    await userEvent.click(page.frameLocator(page.elementLocator(frame()!)).getByText('Text'));
+    await userEvent.keyboard('{Control>}={/Control}{Control>}-{/Control}{Control>}0{/Control}');
+    await waitFor(() => expect(keys.filter((key) => key !== 'Control')).toEqual(['+', '-', '0']));
+    window.removeEventListener('keydown', listen);
+  });
+
+  it('makes the message larger, and the frame with it', async () => {
+    await render(<MessageFrame frames={made('<div style="height:100px"></div>')} raw="x" title="Message" askPictures={false} zoom={200} />);
+    await tall(200);
+  });
+
+  /** One place in sight, one in folded text, across two elements, and one that a style hides. */
+  const PLANS = '<div style="height:100px">Plan one</div><div style="display:none">plan</div><details><summary style="all:unset;display:block;height:20px;font-size:10px">more</summary><div style="height:300px">the old <b>pl</b>an</div></details>';
+
+  it.each([
+    [0, 120],
+    [1, 420],
+  ])('finds words in the message, and unfolds the quoted text for place %i', async (show, height) => {
+    const onFound = vi.fn();
+    await render(<MessageFrame frames={made(PLANS)} raw="x" title="Message" askPictures={false} find={{ words: 'plan', show, go: show, onFound }} />);
+    await waitFor(() => expect(onFound).toHaveBeenLastCalledWith(2));
+    await tall(height);
   });
 
   it('shows the whole site of a long address', async () => {
@@ -392,6 +426,15 @@ describe('a conversation with a message in a frame', () => {
     expect(document.querySelector('[role="menu"]')).not.toBe(null);
     await userEvent.click(page.frameLocator(page.elementLocator(frame()!)).getByText('Text'), { position: { x: 200, y: 200 } });
     await waitFor(() => expect(document.querySelector('[role="menu"]')).toBe(null));
+  });
+
+  it('scrolls to what is found far down in a message', async () => {
+    await render(<div style={{ height: 500, display: 'grid' }}><ReadingPane account={account} conversation={{ ...conversation, messages: [message('1')] }} unreadIds={[]} frames={made('<div style="height:900px"></div><div style="height:20px">needle</div>')} askPictures={false} /></div>);
+    await tall(920);
+    await page.getByRole('button', { name: 'Find in this conversation' }).click();
+    await page.getByRole('textbox', { name: 'Find in this conversation' }).fill('needle');
+    await waitFor(() => expect(document.querySelector('.find-count')!.textContent).toBe('1 of 1'));
+    await waitFor(() => expect(scroller().scrollTop).toBeGreaterThan(500));
   });
 
   it('shows it, below an older message', async () => {

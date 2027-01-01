@@ -231,6 +231,8 @@ try {
       window.ipc.postMessage(JSON.stringify({ cmd: 'show_message', callback: 1, error: 2, payload: show, options: {} }));
       return Promise.reject(new Error('checked below'));
     });
+    await attempt('invoke for an attachment', () => window.__TAURI_INTERNALS__.invoke('open_attachment', { uid: '1', position: 1, sure: true, download: false }));
+    await attempt('invoke for the source', () => window.__TAURI_INTERNALS__.invoke('message_source', { uid: '1' }));
     await attempt('fetch', () => fetch(`${at}/fetch`).then((r) => r.text()));
     await attempt('beacon', () => (navigator.sendBeacon(`${at}/beacon`) ? Promise.reject(new Error('only queued')) : 'no'));
     await attempt('socket', () => new Promise((done, fail) => Object.assign(new WebSocket(at.replace('http', 'ws')), { onopen: done, onerror: () => fail(new Error('closed')) })));
@@ -260,6 +262,15 @@ try {
   // An address that no message holds opens nothing, but the page must be allowed to ask. Without that, no link would open after a question.
   await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('open_link', { address: 'https://nowhere.example.net/' }));
   assert.ok(page.url().startsWith('http://tauri.localhost'), 'the message changed the page of the app');
+  // The page itself may ask for attachments and sources. A message that is not there gives an empty refusal, and not one of Tauri's.
+  const refused = await page.evaluate(() =>
+    Promise.all(
+      [['open_attachment', { uid: 'none', position: 0, sure: false, download: false }], ['save_attachment', { uid: 'none', position: 0 }], ['message_source', { uid: 'none' }]].map(([command, values]) =>
+        window.__TAURI_INTERNALS__.invoke(command, values).then(() => 'answered', (error) => String(error)),
+      ),
+    ),
+  );
+  assert.deepEqual(refused, ['null', 'null', 'null']);
 
   step = 'use the links';
   // Links: a question for a misleading one and for a mail address, by click, middle button, and keyboard, and never a window.

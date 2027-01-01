@@ -250,6 +250,10 @@ pub struct MailSlice {
 struct File {
     name: String,
     size: usize,
+    /// Where it is in the message.
+    position: usize,
+    /// Whether it is still on this computer.
+    kept: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -401,6 +405,8 @@ fn conversation(storage: &Storage, id: &str, folder: FolderRef) -> Result<Option
                 .map(|file| File {
                     name: file.name,
                     size: file.size,
+                    position: file.position,
+                    kept: file.kept,
                 })
                 .collect(),
         });

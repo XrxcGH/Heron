@@ -4,11 +4,28 @@ import type { AccountMark } from '../mail/marks';
 import type { MailConversation, StoredMessage } from '../mail/source';
 import type { Message } from '../mail/types';
 import { Icon } from '../shell/Icon';
+import { Menu } from '../shell/Menu';
+import { Attachment, Chip } from './Attachment';
+import type { Files, Source } from './files';
+import { bringIntoView, mark, matches } from './find';
+import { FindBar } from './FindBar';
 import type { Frames } from './frames';
-import { MessageFrame } from './MessageFrame';
+import { MessageFrame, type Find } from './MessageFrame';
+import { SourceDialog } from './SourceDialog';
 import './reading.css';
 
 const ACTIONS = ['Reply', 'Reply all', 'Forward', 'Archive'];
+
+/** The sizes of a message, in percent. */
+const ZOOMS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
+const ZOOM_KEYS: Record<string, 1 | -1 | 0> = { '+': 1, '=': 1, '-': -1, _: -1, '0': 0 };
+/** Larger or smaller by one step, or back to the ordinary size with 0. */
+const zoomed = (zoom: number, by: 1 | -1 | 0) => (by === 0 ? 100 : (ZOOMS[ZOOMS.indexOf(zoom) + by] ?? zoom));
+/**
+ * The size is kept for every message until Heron closes, which is what people expect of Ctrl and plus. It is not saved, because
+ * Text size in Settings is the choice that lasts.
+ */
+let remembered = 100;
 
 type Props = {
   account: AccountMark;
@@ -18,6 +35,8 @@ type Props = {
   /** Shows messages that have their own look. Without it, only their text shows. */
   frames: Frames | null;
   askPictures: boolean;
+  /** Gives the original of stored mail and its attachments. Sample mail has neither. */
+  files?: Files | null;
 };
 
 /** The start of a message, for when it is closed. */
@@ -30,7 +49,7 @@ function fileSize(bytes: number): string {
 }
 
 /** One conversation, newest at the bottom. Give it a `key` of the conversation id. */
-export function ReadingPane({ account, conversation, unreadIds, frames, askPictures }: Props) {
+export function ReadingPane({ account, conversation, unreadIds, frames, askPictures, files = null }: Props) {
   const { subject, messages } = conversation;
   const [open, setOpen] = useState(() => new Set([messages.at(-1)!.id, ...unreadIds]));
   const newest = useRef<HTMLElement>(null);
@@ -67,6 +86,100 @@ export function ReadingPane({ account, conversation, unreadIds, frames, askPictu
     return () => window.removeEventListener('blur', leave);
   }, []);
 
+  const root = useRef<HTMLDivElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  const [zoom, setZoom] = useState(remembered);
+  useEffect(() => {
+    remembered = zoom;
+  }, [zoom]);
+
+  // Find
+
+  /** What is looked for, and how many steps the person took from the first place. */
+  const [find, setFind] = useState<{ words: string; go: number } | null>(null);
+  const [asked, setAsked] = useState(0);
+  const [counts, setCounts] = useState<Record<string, number>>({});
+  /** What gets the focus back. */
+  const opener = useRef<Element | null>(null);
+  const openFind = () => {
+    if (!document.activeElement?.closest('.find-bar')) opener.current = document.activeElement;
+    // Nothing scrolls by itself while the person looks for something.
+    started.current = true;
+    setFind((old) => old ?? { words: '', go: 0 });
+    setAsked((count) => count + 1);
+  };
+  function closeFind() {
+    setFind(null);
+    setCounts({});
+    const back = opener.current;
+    (back instanceof HTMLElement && back.isConnected && back !== document.body ? back : scroller.current!).focus({ preventScroll: true });
+  }
+  const searched = messages.filter((message) => open.has(message.id));
+  const total = searched.reduce((sum, message) => sum + (counts[message.id] ?? 0), 0);
+  /** Whether every open message has answered. */
+  const counted = searched.every((message) => message.id in counts);
+  const current = total && find ? ((find.go % total) + total) % total : 0;
+  let before = 0;
+  const finds = new Map<string, Find | undefined>(
+    searched.map((message) => {
+      const count = counts[message.id] ?? 0;
+      const show = total && current >= before && current < before + count ? current - before : null;
+      before += count;
+      const onFound = (found: number) => setCounts((old) => (old[message.id] === found ? old : { ...old, [message.id]: found }));
+      return [message.id, find ? { words: find.words, go: find.go, show, onFound } : undefined];
+    }),
+  );
+
+  // Ctrl+F in this pane, its header too, looks in the conversation. Everywhere else, it goes to the search box as before.
+  useEffect(() => {
+    const pane = root.current!.closest<HTMLElement>('.pane-reading') ?? root.current!;
+    const onFind = (event: KeyboardEvent) => {
+      if (!event.ctrlKey || event.altKey || event.key.toLowerCase() !== 'f') return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!(event.target as Element).closest('dialog')) openFind();
+    };
+    // Zoom works with the focus in the pane, and with the pointer over the messages.
+    const onZoom = (event: KeyboardEvent) => {
+      const by = ZOOM_KEYS[event.key];
+      if (!event.ctrlKey || event.altKey || by === undefined || document.querySelector('dialog[open]')) return;
+      if (!pane.contains(event.target as Node) && !scroller.current!.matches(':hover')) return;
+      event.preventDefault();
+      setZoom((old) => zoomed(old, by));
+    };
+    let turned = 0;
+    const onWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey) return;
+      event.preventDefault();
+      // A wheel turns about 100 for each notch, and a touchpad only a few at a time.
+      turned += event.deltaY;
+      if (Math.abs(turned) < 50) return;
+      const by = turned < 0 ? 1 : -1;
+      turned = 0;
+      setZoom((old) => zoomed(old, by));
+    };
+    const messagesBox = scroller.current!;
+    pane.addEventListener('keydown', onFind);
+    window.addEventListener('keydown', onZoom);
+    messagesBox.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      pane.removeEventListener('keydown', onFind);
+      window.removeEventListener('keydown', onZoom);
+      messagesBox.removeEventListener('wheel', onWheel);
+    };
+  }, []);
+
+  /** Whose source shows. */
+  const [source, setSource] = useState<{ load(): Promise<Source> } | null>(null);
+  /** Nothing for a sample message that is only a few paragraphs, which has no original to show. */
+  function sourceOf(message: Message | StoredMessage): (() => Promise<Source>) | null {
+    if ('body' in message) {
+      const { raw } = message;
+      return raw ? () => Promise.resolve({ text: raw, cut: false, missing: false }) : null;
+    }
+    return files && (() => files.source(message.id));
+  }
+
   function toggle(id: string) {
     const next = new Set(open);
     if (!next.delete(id)) next.add(id);
@@ -74,7 +187,19 @@ export function ReadingPane({ account, conversation, unreadIds, frames, askPictu
   }
 
   return (
-    <div className="reading">
+    <div
+      className="reading"
+      ref={root}
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape') return;
+        // A dialog here closes by itself, and the app behind it stays as it is.
+        if ((event.target as Element).closest('dialog')) return event.stopPropagation();
+        if (!find || event.defaultPrevented) return;
+        event.preventDefault();
+        event.stopPropagation();
+        closeFind();
+      }}
+    >
       <div className="reading-title">
         <Subject subject={subject || 'No subject'} />
         <p className="reading-account">
@@ -84,29 +209,68 @@ export function ReadingPane({ account, conversation, unreadIds, frames, askPictu
           <span className="reading-account-name cut" title={account.name}>{account.name}</span>
         </p>
       </div>
-      <div className="reading-scroll" tabIndex={0} role="region" aria-label="Conversation" data-ui-ok="scroll-in-scroll: in a very short pane, the subject and buttons scroll away too" onScroll={onScroll} onWheel={start} onKeyDown={start} onPointerDown={start}>
+      {find && (
+        <FindBar
+          words={find.words}
+          asked={asked}
+          count={!find.words.trim() || !counted ? '' : total ? `${current + 1} of ${total}` : 'No matches'}
+          onWords={(words) => {
+            setCounts({});
+            setFind({ words, go: 0 });
+          }}
+          onStep={(by) => setFind({ words: find.words, go: current + by })}
+          onClose={closeFind}
+        />
+      )}
+      <div ref={scroller} className="reading-scroll" tabIndex={0} role="region" aria-label="Conversation" data-ui-ok="scroll-in-scroll: in a very short pane, the subject and buttons scroll away too" onScroll={onScroll} onWheel={start} onKeyDown={start} onPointerDown={start}>
         {messages.map((message, index) => (
           <article key={message.id} ref={index === messages.length - 1 ? newest : null} className="message">
-            <h4>
-              <button type="button" className="message-head" aria-expanded={open.has(message.id)} onClick={() => toggle(message.id)}>
-                <span className="message-from cut" dir="auto" title={message.from.name || message.from.address}>{message.from.name || message.from.address}</span>
-                {!open.has(message.id) && <span className="message-peek cut" dir="auto" title={peek(message)}>{peek(message)}</span>}
-                <time className="message-date" dateTime={new Date(message.date).toISOString()}>
-                  {fullDate(message.date)}
-                </time>
-              </button>
-            </h4>
-            {open.has(message.id) && <Body message={message} frames={frames} askPictures={askPictures} onSize={goToNewest} />}
+            <div className="message-top">
+              <h4>
+                <button type="button" className="message-head" aria-expanded={open.has(message.id)} onClick={() => toggle(message.id)}>
+                  <span className="message-from cut" dir="auto" title={message.from.name || message.from.address}>{message.from.name || message.from.address}</span>
+                  {!open.has(message.id) && <span className="message-peek cut" dir="auto" title={peek(message)}>{peek(message)}</span>}
+                  <time className="message-date" dateTime={new Date(message.date).toISOString()}>
+                    {fullDate(message.date)}
+                  </time>
+                </button>
+              </h4>
+              {sourceOf(message) && (
+                <Menu label={`More for the message from ${message.from.name || message.from.address}`} className="btn ghost icon-only" items={[{ label: 'View source and headers', onSelect: () => setSource({ load: sourceOf(message)! }) }]} align="end">
+                  <Icon name="more" />
+                </Menu>
+              )}
+            </div>
+            {open.has(message.id) && <Body message={message} frames={frames} files={files} askPictures={askPictures} onSize={goToNewest} zoom={zoom} find={finds.get(message.id)} />}
           </article>
         ))}
       </div>
-      <div className="reading-actions" role="group" aria-label="Message actions">
-        {ACTIONS.map((action) => (
-          <button key={action} type="button" className="btn" aria-disabled="true" title="Arrives in Stage 3">
-            {action}
+      <div className="reading-actions">
+        <div className="reading-group" role="group" aria-label="Message actions">
+          {ACTIONS.map((action) => (
+            <button key={action} type="button" className="btn" aria-disabled="true" title="Arrives in Stage 3">
+              {action}
+            </button>
+          ))}
+        </div>
+        <div className="reading-group reading-tools" role="group" aria-label="Reading tools">
+          <button type="button" className="btn ghost icon-only" aria-label="Find in this conversation" title="Find in this conversation" onClick={openFind}>
+            <Icon name="search" />
           </button>
-        ))}
+          <Menu
+            label={`Zoom, ${zoom}%`}
+            align="end"
+            items={[
+              { label: 'Zoom in', hint: 'Ctrl+Plus', onSelect: () => setZoom(zoomed(zoom, 1)), ...(zoom === ZOOMS.at(-1) ? { unavailable: 'Largest size' } : {}) },
+              { label: 'Zoom out', hint: 'Ctrl+Minus', onSelect: () => setZoom(zoomed(zoom, -1)), ...(zoom === ZOOMS[0] ? { unavailable: 'Smallest size' } : {}) },
+              { label: 'Reset zoom', hint: 'Ctrl+0', onSelect: () => setZoom(100) },
+            ]}
+          >
+            {zoom}%
+          </Menu>
+        </div>
       </div>
+      {source && <SourceDialog load={source.load} onClose={() => setSource(null)} />}
     </div>
   );
 }
@@ -145,47 +309,61 @@ function Subject({ subject }: { subject: string }) {
   );
 }
 
-type BodyProps = Pick<Props, 'frames' | 'askPictures'> & { message: Message | StoredMessage; onSize(): void };
+type BodyProps = Pick<Props, 'frames' | 'askPictures'> & { files: Files | null; message: Message | StoredMessage; onSize(): void; zoom: number; find: Find | undefined };
 
-function Body({ message, frames, askPictures, onSize }: BodyProps) {
+function Body({ message, frames, files: originals, askPictures, onSize, zoom, find }: BodyProps) {
   const [quoted, setQuoted] = useState(false);
   const title = `Message from ${message.from.name || message.from.address}`;
   const sample = 'body' in message ? message : null;
-  const files = 'body' in message ? (message.attachment ? [message.attachment] : []) : message.attachments.map(({ name, size }) => ({ name, size: fileSize(size) }));
+  const damaged = !sample && (message as StoredMessage).damaged;
+  const framed = !damaged && !!frames && (!sample || !!sample.raw);
+  const size = zoom === 100 ? undefined : { zoom: zoom / 100 };
+
+  // Find in the text that the page draws itself. A frame does it alone.
+  const body = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (framed || !find) return;
+    const all = matches(body.current!, find.words);
+    find.onFound(all.length);
+    const place = find.show === null ? undefined : all[find.show];
+    const stop = [mark('heron-find', all), mark('heron-current', place ? [place] : [])];
+    const element = place?.startContainer.parentElement;
+    if (element?.closest('blockquote[hidden]')) setQuoted(true);
+    else if (element) bringIntoView(element, place!.getBoundingClientRect().top - element.getBoundingClientRect().top);
+    return () => stop.forEach((end) => end());
+  }, [framed, find?.words, find?.show, find?.go, quoted]);
+
   return (
-    <div className="message-body">
+    <div className="message-body" ref={body}>
       <p className="message-to">
         {message.from.address} to {message.to.map((person) => person.name || person.address).join(', ')}
       </p>
-      {!sample && (message as StoredMessage).damaged ? (
+      {damaged ? (
         <p>This message is damaged on this computer. Heron is getting it from the server again. Open it again in a few minutes.</p>
-      ) : frames && (!sample || sample.raw) ? (
-        <MessageFrame frames={frames} {...(sample ? { raw: sample.raw } : { id: message.id })} title={title} askPictures={askPictures} onSize={onSize} />
+      ) : framed ? (
+        <MessageFrame frames={frames!} {...(sample ? { raw: sample.raw } : { id: message.id })} title={title} askPictures={askPictures} onSize={onSize} zoom={zoom} find={find} />
       ) : (
         (sample?.body ?? [peek(message)]).map((paragraph) => (
-          <p key={paragraph} dir="auto">
+          <p key={paragraph} dir="auto" style={size} data-find>
             {paragraph}
           </p>
         ))
       )}
-      {files.map((file, index) => (
-        <p key={index} className="attachment">
-          <Icon name="clip" />
-          <span className="attachment-name" dir="auto">
-            {file.name}
-          </span>
-          <span>{file.size}</span>
-        </p>
-      ))}
+      {'body' in message
+        ? message.attachment && <Chip {...message.attachment} />
+        : message.attachments.map((file, index) =>
+            originals ? <Attachment key={index} files={originals} id={message.id} file={file} size={fileSize(file.size)} /> : <Chip key={index} name={file.name} size={fileSize(file.size)} />,
+          )}
       {sample?.quoted && (
         <>
           <button type="button" className="btn ghost" aria-expanded={quoted} onClick={() => setQuoted(!quoted)}>
             {quoted ? 'Hide quoted text' : 'Show quoted text'}
           </button>
-          {quoted && (
-            <blockquote>
+          {/* While something is looked for, it is there to be found. */}
+          {(quoted || !!find?.words) && (
+            <blockquote hidden={!quoted}>
               {sample.quoted.map((paragraph) => (
-                <p key={paragraph} dir="auto">
+                <p key={paragraph} dir="auto" style={size} data-find={framed ? undefined : true}>
                   {paragraph}
                 </p>
               ))}

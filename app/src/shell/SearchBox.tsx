@@ -5,7 +5,7 @@ import { keepInside } from './keepInside';
 
 const SHOWN = 10;
 
-/** Finds commands, settings, and folders. Ctrl+F focuses it from anywhere. `onLeave` takes focus when nothing had it before. */
+/** Finds commands, settings, and folders. Ctrl+F focuses it from anywhere but the reading pane. `onLeave` takes focus when nothing had it before. */
 export function SearchBox({ commands, onLeave }: { commands: Command[]; onLeave(): void }) {
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);

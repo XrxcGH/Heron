@@ -43,6 +43,23 @@ blockquote[type='cite'] {
   padding-left: var(--space-3);
   border-left: 3px solid var(--border-strong);
 }
+/* What is looked for, and the place in use. */
+::highlight(heron-find) {
+  background-color: color-mix(in srgb, var(--accent) 25%, transparent);
+}
+::highlight(heron-current) {
+  background-color: var(--accent);
+  color: var(--panel);
+}
+@media (forced-colors: active) {
+  ::highlight(heron-find) {
+    text-decoration: underline;
+  }
+  ::highlight(heron-current) {
+    background-color: Highlight;
+    color: HighlightText;
+  }
+}
 .heron-text {
   white-space: pre-wrap;
 }
