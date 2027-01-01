@@ -804,6 +804,12 @@ export function App() {
     at?.focus();
   }
 
+  // A screen reader hears that mail is being fetched once, and not at each round. After the first one, the words only show.
+  const fetching = isReal && mailAccounts.some((a) => a.state.is === 'syncing' || a.lastSync === null);
+  const rounds = useRef({ on: false, heard: false });
+  rounds.current.heard ||= rounds.current.on && !fetching;
+  rounds.current.on = fetching;
+
   /** What the status bar says about real mail. Progress and times are not read aloud, so they stand beside the words that are. */
   function mailStatus() {
     const broken = mailAccounts.filter((a) => a.state.is === 'problem');
@@ -830,10 +836,12 @@ export function App() {
           : null;
     // An update takes the place of good news only.
     if (updates?.shows && !action) return null;
+    const heard = words === 'Getting mail' && rounds.current.heard;
     return (
       <>
         <span>
-          <span role="status">{words}</span>
+          <span role="status">{heard ? null : words}</span>
+          {heard && words}
           {/* The oldest, so that it holds for every account, also without a network. */}
           {words === null && `Mail was last checked ${checkedAt(Math.min(...mailAccounts.map((a) => a.lastSync!)), now)}.`}
           {!action && total > 0 && `, ${done.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} ${total === 1 ? 'message' : 'messages'}`}
@@ -952,7 +960,7 @@ export function App() {
           onCancel={() => setClosing(false)}
         />
       )}
-      {help && <HelpDialog topic={help} sample={unreadable ? null : !isReal} updates={!!updates?.works} onClose={() => setHelp(null)} />}
+      {help && <HelpDialog topic={help} sample={unreadable ? null : pending ? 'opening' : !isReal} updates={!!updates?.works} onClose={() => setHelp(null)} />}
     </div>
   );
 }

@@ -190,6 +190,56 @@ it('goes on to the neighbor of a selected row that went, and opens nothing by it
   await vi.waitFor(() => expect(row('Subject 2').getAttribute('aria-selected')).toBe('true'));
 });
 
+it.each([
+  ['{ArrowDown}', 13, 13],
+  ['{ArrowUp}', 11, 11],
+  // A screen further than the first one, which is where it would go from the top.
+  ['{PageDown}', 21, 39],
+])('keeps the place of a conversation that went while it showed in place of the list, for %s', async (key, least, most) => {
+  source.data.rows = many(40);
+  await start();
+  await button('Gmail-style view').click();
+  row('Subject 12').click();
+  await vi.waitFor(() => expect(document.querySelector('.reading-subject')?.textContent).toBe('Subject 12'));
+  expect(list()).toBeNull();
+  source.data.rows = source.data.rows.filter((one) => one.id !== 'm12');
+  source.tell({ conversations: ['m12'] });
+  await vi.waitFor(() => expect(reading()).toContain('This conversation is no longer here.'));
+  await page.getByRole('button', { name: /^Back/ }).click();
+  await vi.waitFor(() => expect(document.activeElement).toBe(list()));
+  await userEvent.keyboard(key);
+  await vi.waitFor(() => {
+    const number = Number(document.querySelector('.message-list [aria-selected="true"] .row-subject')?.textContent?.split(' ')[1]);
+    expect(number).toBeGreaterThanOrEqual(least);
+    expect(number).toBeLessThanOrEqual(most);
+  });
+});
+
+it('tells a screen reader that mail is being fetched once, and not at each round', async () => {
+  const round = (state: 'ready' | 'syncing') => {
+    source.data.accounts = [mailAccount({ state: state === 'ready' ? { is: 'ready' } : { is: 'syncing', done: 0, total: 5 } })];
+    source.tell({ lists: false });
+  };
+  await start();
+  round('syncing');
+  await vi.waitFor(() => expect(announced()).toBe('Getting mail'));
+  round('ready');
+  await vi.waitFor(() => expect(status()).toMatch(CHECKED));
+  round('syncing');
+  await vi.waitFor(() => expect(status()).toContain('Getting mail, 0 of 5 messages'));
+  expect(announced()).toBe('');
+});
+
+it('does not say in About that it shows sample mail while it opens its mail', async () => {
+  source.accounts.mockImplementation(() => new Promise(() => {}));
+  await render(<App />);
+  await button('Help').click();
+  await page.getByRole('menu').getByText('About Heron', { exact: true }).click();
+  await settle();
+  expect(document.querySelector('dialog[open]')!.textContent).toContain('Heron is opening your mail.');
+  expect(document.querySelector('dialog[open]')!.textContent).not.toContain('Sample mail');
+});
+
 it('offers no setting that does nothing with real mail', async () => {
   await start();
   await button('Settings').click();
