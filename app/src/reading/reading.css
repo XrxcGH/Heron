@@ -275,7 +275,7 @@ blockquote {
   margin-left: auto;
 }
 /* Level with the percentage beside it. */
-.reading-tools .icon {
+.reading-tools .btn .icon {
   translate: 0 var(--mark-drop);
 }
 .find-bar {

@@ -87,7 +87,7 @@ it('makes the message larger and smaller with keys and the wheel, and keeps the 
   scroller().dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: -100, bubbles: true, cancelable: true }));
   await shows(100);
   await button('Zoom, 100%').click();
-  await page.getByRole('menuitem', { name: 'Zoom in' }).click();
+  await page.getByRole('menuitem', { name: /^Zoom in/ }).click();
   await shows(110);
   await draw({ ...plans, id: 'other' });
   await shows(110);

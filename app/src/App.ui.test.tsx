@@ -114,7 +114,7 @@ it('says in About what Heron connects to, and which version this is', async () =
   await menu('Help', 'About Heron');
   const words = document.querySelector('dialog')!.textContent;
   expect(words).toContain('Sample mail. Heron is not connected to any account.');
-  expect(words).toContain('GitHub');
+  expect(words).not.toContain('GitHub');
   expect(words).toContain(`Version ${version}`);
   expect(words).not.toContain('connects to nothing');
 });
