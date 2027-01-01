@@ -108,6 +108,8 @@ pub struct Message {
     pub preview: String,
     /// Its text cannot be read until the server sends it again. Then it also names no recipients.
     pub damaged: bool,
+    /// It has more parts than Heron reads, so some of it does not show.
+    pub cut_off: bool,
     pub attachments: Vec<AttachmentInfo>,
 }
 
@@ -144,6 +146,7 @@ struct Member {
     attachment: bool,
     spam: bool,
     damaged: bool,
+    cut_off: bool,
 }
 
 /// The name of a folder in the table `listing`. See `boxed` in rows.sql.
@@ -442,6 +445,7 @@ impl Store {
                 starred: member.starred,
                 preview: member.preview,
                 damaged: member.damaged,
+                cut_off: member.cut_off,
                 attachments,
             });
         }
@@ -494,7 +498,7 @@ impl Store {
                  AND (content_id IS NULL OR type NOT LIKE 'image/%')),
                EXISTS (SELECT 1 FROM place JOIN folder ON folder.id = folder_id
                  WHERE message_id = message.id AND role = 'spam'),
-               EXISTS (SELECT 1 FROM damaged WHERE damaged.message_id = message.id)
+               EXISTS (SELECT 1 FROM damaged WHERE damaged.message_id = message.id), cut_off
              FROM message WHERE conversation_id = ?1
                AND EXISTS (SELECT 1 FROM place JOIN folder ON folder.id = folder_id WHERE message_id = message.id
                  AND (coalesce(role, '') NOT IN ('spam', 'trash') OR role = ?2))
@@ -520,6 +524,7 @@ impl Store {
                     attachment: row.get(9)?,
                     spam: row.get(10)?,
                     damaged: row.get(11)?,
+                    cut_off: row.get(12)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -914,6 +919,27 @@ mod tests {
         assert!(store.conversation(&row.id, &Folder::Inbox).unwrap().is_none());
         assert!(matches!(store.message_id(&message), Err(MailError::Unknown)));
         assert_eq!(store.unread_counts().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_conversation_says_which_message_is_cut_off() {
+        let (_dir, mut store) = store();
+        let many = "--b\r\n\r\nx\r\n".repeat(600);
+        let many =
+            format!("Message-ID: <a@example.com>\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n{many}--b--");
+        add(&mut store, 1, 0, &many, 10, true);
+        add(
+            &mut store,
+            1,
+            0,
+            &raw("b", "In-Reply-To: <a@example.com>\r\n"),
+            20,
+            true,
+        );
+        let id = rows(&store, None, Folder::Inbox)[0].id.clone();
+        let found = store.conversation(&id, &Folder::Inbox).unwrap().unwrap();
+        let cut_off: Vec<bool> = found.messages.iter().map(|one| one.cut_off).collect();
+        assert_eq!(cut_off, [true, false]);
     }
 
     #[test]

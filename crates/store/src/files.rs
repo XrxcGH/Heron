@@ -612,8 +612,8 @@ fn insert(work: &Transaction, message: &Parsed, arrived: Arrived) -> Result<i64,
         [conversation],
     )?;
     work.execute(
-        "INSERT INTO message (account_id, conversation_id, gmail_id, message_id, received, sent, sender_name, sender_address, subject, preview, size, headers)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, x'')",
+        "INSERT INTO message (account_id, conversation_id, gmail_id, message_id, received, sent, sender_name, sender_address, subject, preview, size, cut_off, headers)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, x'')",
         params![
             arrived.account,
             conversation,
@@ -626,6 +626,7 @@ fn insert(work: &Transaction, message: &Parsed, arrived: Arrived) -> Result<i64,
             message.subject,
             message.preview,
             size(&message.stored) as i64,
+            message.cut_off,
         ],
     )?;
     let id = work.last_insert_rowid();
@@ -656,8 +657,8 @@ fn insert_text(work: &Transaction, id: i64, message: &Parsed, files: &Files) -> 
         old = file_names(work, id)?;
         work.execute(DELETE_ATTACHMENTS, [id])?;
         work.execute(
-            "UPDATE message SET size = ?2, changed = unixepoch() WHERE id = ?1",
-            [id, size(&message.stored) as i64],
+            "UPDATE message SET size = ?2, cut_off = ?3, changed = unixepoch() WHERE id = ?1",
+            params![id, size(&message.stored) as i64, message.cut_off],
         )?;
         work.execute("DELETE FROM damaged WHERE message_id = ?1", [id])?;
     }

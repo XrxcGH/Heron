@@ -248,6 +248,19 @@ it('shows a damaged message, and the name and size of an attachment', async () =
   expect(reading()).toContain('This message is damaged on this computer. Heron is getting it from the server again.');
 });
 
+it('says when a message has too many parts to show them all', async () => {
+  const said = 'This message has more than 500 parts.';
+  source.conversation.mockImplementation(async () => mailConversation(mailRow(0), [storedMessage({ read: false, cutOff: true })]));
+  await start();
+  row('Subject 0').click();
+  await vi.waitFor(() => expect(reading()).toContain(said));
+  // The text of a damaged one does not show at all.
+  source.conversation.mockImplementation(async () => mailConversation(mailRow(1), [storedMessage({ read: false, cutOff: true, damaged: true })]));
+  row('Subject 1').click();
+  await vi.waitFor(() => expect(reading()).toContain('This message is damaged'));
+  expect(reading()).not.toContain(said);
+});
+
 it('lists the other folders of an account, in a part that can be closed', async () => {
   const long = 'x'.repeat(200);
   const others = [{ id: 'long', name: long }, ...Array.from({ length: 300 }, (_, number) => ({ id: `f${number}`, name: `Folder ${number}` }))];

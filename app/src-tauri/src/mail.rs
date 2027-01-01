@@ -278,6 +278,7 @@ struct File {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct StoredMessage {
     id: String,
     from: Person,
@@ -286,6 +287,7 @@ struct StoredMessage {
     read: bool,
     preview: String,
     damaged: bool,
+    cut_off: bool,
     attachments: Vec<File>,
 }
 
@@ -426,6 +428,7 @@ fn conversation(storage: &Storage, id: &str, folder: FolderRef) -> Result<Option
             read: message.read,
             preview: message.preview,
             damaged: message.damaged,
+            cut_off: message.cut_off,
             attachments: message
                 .attachments
                 .into_iter()
@@ -576,7 +579,7 @@ mod tests {
             json!([{ "name": "Sam", "address": "sam@example.com" }, { "name": "Kim", "address": "kim@example.org" }]);
         let expected = json!({ "id": id, "accountId": uid, "subject": "Note", "spam": false, "messages": [{
             "id": message, "from": ana, "to": to, "date": 1000, "read": false, "preview": "Hello there",
-            "damaged": false, "attachments": [] }] });
+            "damaged": false, "cutOff": false, "attachments": [] }] });
         assert_eq!(found, expected);
 
         // Mail in the trash shows only there.

@@ -77,8 +77,8 @@ function standIn(document_) {
         if (mail.conversation === 'fails') throw new Error('made up');
         if (mail.conversation === 'gone') return null;
         const { accountId, subject, people } = row(Number(values.id.slice(1)));
-        const message = (id, more) => ({ id, from: people[0], to: [{ name: 'Ana', address: 'ana@example.com' }], date: Date.UTC(2026, 0, 5, 12), read: false, preview: 'Here is the plan.', damaged: false, attachments: [], ...more });
-        return { id: values.id, accountId, subject, spam: false, messages: [message('1', { damaged: true }), message('2', { attachments: [{ name: `${'plan'.repeat(30)}.pdf`, size: 123_456, position: 1, kept: true }, { name: 'photos.zip', size: 2_000_000, position: 2, kept: false }] })] };
+        const message = (id, more) => ({ id, from: people[0], to: [{ name: 'Ana', address: 'ana@example.com' }], date: Date.UTC(2026, 0, 5, 12), read: false, preview: 'Here is the plan.', damaged: false, cutOff: false, attachments: [], ...more });
+        return { id: values.id, accountId, subject, spam: false, messages: [message('1', { damaged: true }), message('2', { cutOff: true, attachments: [{ name: `${'plan'.repeat(30)}.pdf`, size: 123_456, position: 1, kept: true }, { name: 'photos.zip', size: 2_000_000, position: 2, kept: false }] })] };
       }
       if (command === 'message_source') return { text: `Subject: Plans\r\nX-Long: ${'plan'.repeat(200)}\r\n\r\n${'Here is the plan.\r\n'.repeat(100)}`, cut: true, missing: true };
       if (command === 'open_attachment') return { is: 'ask', name: `${'plan'.repeat(30)}.html`, kind: 'a web page or drawing that can run scripts' };

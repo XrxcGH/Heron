@@ -45,6 +45,8 @@ export type StoredMessage = Omit<Message, 'body' | 'raw' | 'quoted' | 'attachmen
   preview: string;
   /** It is damaged on this computer, and will be fetched again. */
   damaged: boolean;
+  /** It has more parts than Heron reads, so some of it does not show. */
+  cutOff: boolean;
   /** `position` is where it is in the message, and `kept` whether it is still on this computer. */
   attachments: { name: string; size: number; position: number; kept: boolean }[];
 };

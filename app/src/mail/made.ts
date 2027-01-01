@@ -35,6 +35,7 @@ export const storedMessage = (part: Partial<StoredMessage> = {}): StoredMessage 
   read: true,
   preview: 'Hello',
   damaged: false,
+  cutOff: false,
   attachments: [],
   ...part,
 });

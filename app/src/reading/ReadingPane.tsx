@@ -347,6 +347,7 @@ function Body({ message, frames, files: originals, askPictures, onSize, zoom, fi
       <p className="message-to">
         {message.from.address} to {message.to.map((person) => person.name || person.address).join(', ')}
       </p>
+      {!sample && !damaged && (message as StoredMessage).cutOff && <p>This message has more than 500 parts. Heron shows only the first 500.</p>}
       {damaged ? (
         <p>This message is damaged on this computer. Heron is getting it from the server again. Open it again in a few minutes.</p>
       ) : framed ? (

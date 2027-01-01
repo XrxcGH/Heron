@@ -15,6 +15,9 @@ CREATE TABLE head (
 INSERT INTO head SELECT id, 0, headers FROM message;
 UPDATE message SET headers = x'';
 
+-- It has more parts than Heron reads, so some of it does not show.
+ALTER TABLE message ADD COLUMN cut_off INTEGER NOT NULL DEFAULT 0 CHECK (cut_off IN (0, 1));
+
 -- Without a reference to `message`, because deleting a message would then read its damaged parts. The trigger below
 -- deletes the rest.
 CREATE TABLE new_part (
