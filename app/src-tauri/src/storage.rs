@@ -434,10 +434,14 @@ pub(crate) mod tests {
                     flagged: false,
                     answered: false,
                 };
+                let gmail = store
+                    .accounts()?
+                    .iter()
+                    .any(|one| one.id == account && one.kind == "gmail");
                 let arrived = Arrived {
                     account,
                     received: number.into(),
-                    gmail: None,
+                    gmail: gmail.then_some((number.into(), number.into())),
                     uid_validity: Some(7),
                     place,
                 };
