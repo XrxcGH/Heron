@@ -1,6 +1,6 @@
 import { useVirtualizer, defaultRangeExtractor } from '@tanstack/react-virtual';
 import { memo, useEffect, useId, useLayoutEffect, useRef, type KeyboardEvent } from 'react';
-import type { AccountMark, AccountMarks } from '../mail/marks';
+import type { AccountMarks } from '../mail/marks';
 import type { Row as Conversation } from '../mail/source';
 import type { Density, Settings } from '../settings/settings';
 import { Icon, type IconName } from '../shell/Icon';
@@ -159,7 +159,7 @@ export function MessageList(props: Props) {
               selected={item.index === selected}
               outgoing={outgoing}
               justRead={conversation.id === justRead}
-              account={accounts?.[conversation.accountId] ?? null}
+              accounts={accounts}
               show={show}
               onSelect={onSelect}
               onOpen={onOpen}
@@ -182,7 +182,7 @@ type RowProps = {
   selected: boolean;
   outgoing: boolean;
   justRead: boolean;
-  account: AccountMark | null;
+  accounts: AccountMarks | null;
   show: Settings['list'];
   onSelect(id: string): void;
   onOpen(id: string): void;
@@ -200,10 +200,13 @@ function Waiting({ position, total, top, height }: Pick<RowProps, 'position' | '
 }
 
 const Row = memo(function Row(props: RowProps) {
-  const { id, conversation, position, total, top, height, now, selected, outgoing, justRead, account, show, onSelect, onOpen } = props;
+  const { id, conversation, position, total, top, height, now, selected, outgoing, justRead, accounts, show, onSelect, onOpen } = props;
   const { subject, starred, unread, count, people } = conversation;
   const names = people.map((person) => person.name || person.address).join(', ');
   const who = outgoing ? `To ${names}` : names;
+  const account = accounts?.[conversation.accountId];
+  /** The row's own account first, then the others that have a copy. */
+  const marks = account ? [account, ...(conversation.also ?? []).flatMap((other) => accounts![other] ?? [])] : [];
   return (
     <div
       id={id}
@@ -236,12 +239,13 @@ const Row = memo(function Row(props: RowProps) {
             </span>
           )}
           {conversation.attachment && <Mark icon="clip" words="Has attachment, " />}
-          {account && show.edges && (
-            <span className="tile" style={account.style} aria-hidden="true">
-              {account.letter}
-            </span>
-          )}
-          {account && <span className={show.accountName ? 'row-account cut' : 'sr-only'}>{account.name} </span>}
+          {show.edges &&
+            marks.map((mark, index) => (
+              <span key={index} className="tile" style={mark.style} aria-hidden="true">
+                {mark.letter}
+              </span>
+            ))}
+          {account && <span className={show.accountName ? 'row-account cut' : 'sr-only'}>{marks.map((mark) => mark.name).join(', ')} </span>}
         </span>
         <span className="row-date">{shortDate(conversation.date, now)}</span>
       </span>

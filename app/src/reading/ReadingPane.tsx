@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type UIEvent } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type UIEvent } from 'react';
 import { fullDate } from '../list/dates';
 import type { AccountMark } from '../mail/marks';
 import type { MailConversation, StoredMessage } from '../mail/source';
@@ -29,6 +29,8 @@ let remembered = 100;
 
 type Props = {
   account: AccountMark;
+  /** The other accounts that have a copy of the message. */
+  also?: AccountMark[];
   conversation: MailConversation;
   /** The messages to open, decided when the conversation was opened. */
   unreadIds: string[];
@@ -49,7 +51,7 @@ function fileSize(bytes: number): string {
 }
 
 /** One conversation, newest at the bottom. Give it a `key` of the conversation id. */
-export function ReadingPane({ account, conversation, unreadIds, frames, askPictures, files = null }: Props) {
+export function ReadingPane({ account, also = [], conversation, unreadIds, frames, askPictures, files = null }: Props) {
   const { subject, messages } = conversation;
   const [open, setOpen] = useState(() => new Set([messages.at(-1)!.id, ...unreadIds]));
   const newest = useRef<HTMLElement>(null);
@@ -203,10 +205,14 @@ export function ReadingPane({ account, conversation, unreadIds, frames, askPictu
       <div className="reading-title">
         <Subject subject={subject || 'No subject'} />
         <p className="reading-account">
-          <span className="tile" style={account.style} aria-hidden="true">
-            {account.letter}
-          </span>
-          <span className="reading-account-name cut" title={account.name}>{account.name}</span>
+          {[account, ...also].map((mark, index) => (
+            <Fragment key={index}>
+              <span className="tile" style={mark.style} aria-hidden="true">
+                {mark.letter}
+              </span>
+              <span className="reading-account-name cut" title={mark.name}>{mark.name}</span>
+            </Fragment>
+          ))}
         </p>
       </div>
       {find && (

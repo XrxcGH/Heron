@@ -22,7 +22,16 @@ FROM message JOIN place ON place.message_id = message.id
 WHERE NOT EXISTS (SELECT 1 FROM message_label JOIN label ON label.id = message_label.label_id
   WHERE message_label.message_id = message.id AND label.name IN ('\Inbox', '\Sent', '\Draft'));
 
--- One row for each conversation in each box, with its newest message there.
+-- What a message has in common with its copies in other accounts. A message without all three, or with a second one
+-- like it in its own account, has no clear copy and no row here.
+CREATE VIEW copy_key (message_id, copy) AS
+SELECT id, json_array(sent, sender_address, message_id) FROM message AS one
+WHERE message_id != '' AND sender_address != '' AND sent IS NOT NULL AND NOT EXISTS (SELECT 1 FROM message
+  WHERE account_id = one.account_id AND message_id = one.message_id AND sender_address = one.sender_address
+    AND sent = one.sent AND id != one.id);
+
+-- One row for each conversation in each box, with its newest message there. In the combined views, rows of two accounts
+-- with the same `copy` are one row.
 CREATE TABLE listing (
   account_id INTEGER NOT NULL,
   box TEXT NOT NULL,
@@ -30,19 +39,23 @@ CREATE TABLE listing (
   newest INTEGER NOT NULL,
   message_id INTEGER NOT NULL,
   unread INTEGER NOT NULL,
+  copy TEXT,
   PRIMARY KEY (conversation_id, box)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX listing_newest ON listing (account_id, box, newest DESC, conversation_id DESC, message_id, unread);
-CREATE INDEX listing_unread ON listing (account_id, box) WHERE unread;
+CREATE INDEX listing_newest ON listing (account_id, box, newest DESC, conversation_id DESC, message_id, unread, copy);
+CREATE INDEX listing_unread ON listing (account_id, box, copy) WHERE unread;
+CREATE INDEX listing_copy ON listing (account_id, box, copy, unread) WHERE copy IS NOT NULL;
 
 -- Inserting a conversation here lists it again. Triggers cannot call each other in another way.
 CREATE VIEW relist (conversation_id) AS SELECT 0 WHERE 0;
 CREATE TRIGGER relist INSTEAD OF INSERT ON relist BEGIN
   DELETE FROM listing WHERE conversation_id = new.conversation_id;
   -- With one `max`, SQLite takes `message_id` from the row that has it.
-  INSERT INTO listing (account_id, box, conversation_id, newest, message_id, unread)
-  SELECT account_id, box, conversation_id, max(received), message_id, sum(unread) > 0
-  FROM boxed WHERE conversation_id = new.conversation_id GROUP BY box;
+  INSERT INTO listing (account_id, box, conversation_id, newest, message_id, unread, copy)
+  SELECT account_id, box, conversation_id, newest, message_id, unread,
+    (SELECT copy FROM copy_key WHERE copy_key.message_id = found.message_id)
+  FROM (SELECT account_id, box, conversation_id, max(received) AS newest, message_id, sum(unread) > 0 AS unread
+    FROM boxed WHERE conversation_id = new.conversation_id GROUP BY box) AS found;
 END;
 
 CREATE TRIGGER place_listed AFTER INSERT ON place BEGIN
@@ -61,9 +74,16 @@ END;
 CREATE TRIGGER label_unlisted AFTER DELETE ON message_label BEGIN
   INSERT INTO relist SELECT conversation_id FROM message WHERE id = old.message_id;
 END;
+-- A second message like another in one account takes away its clear copies, and gives them back when it goes.
+CREATE TRIGGER message_doubled AFTER INSERT ON message BEGIN
+  INSERT INTO relist SELECT conversation_id FROM message WHERE account_id = new.account_id
+    AND message_id = new.message_id AND sender_address = new.sender_address AND sent = new.sent AND id != new.id;
+END;
 -- A deleted message takes its places along, but they can no longer say which conversation it was in.
 CREATE TRIGGER message_unlisted AFTER DELETE ON message BEGIN
   INSERT INTO relist VALUES (old.conversation_id);
+  INSERT INTO relist SELECT conversation_id FROM message WHERE account_id = old.account_id
+    AND message_id = old.message_id AND sender_address = old.sender_address AND sent = old.sent;
 END;
 CREATE TRIGGER message_relisted AFTER UPDATE OF conversation_id, received ON message BEGIN
   INSERT INTO relist VALUES (old.conversation_id);

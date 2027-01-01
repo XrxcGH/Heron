@@ -675,7 +675,9 @@ export function App() {
     const { value } = conversation;
     if (value) {
       const unreadIds = opened?.id === selected.id ? opened.unreadIds : [];
-      return <ReadingPane key={value.id} account={marks[value.accountId] ?? NO_MARK} conversation={value} unreadIds={unreadIds} frames={frames} askPictures={settings.pictures === 'ask' || value.spam === true} files={source.files} />;
+      // The row of a combined view says which other accounts have the message.
+      const also = (selected.also ?? []).flatMap((id) => marks[id] ?? []);
+      return <ReadingPane key={value.id} account={marks[value.accountId] ?? NO_MARK} also={also} conversation={value} unreadIds={unreadIds} frames={frames} askPictures={settings.pictures === 'ask' || value.spam === true} files={source.files} />;
     }
     // Where the messages will be, so that focus has a place to wait.
     return (

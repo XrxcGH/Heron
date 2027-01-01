@@ -15,9 +15,9 @@ let mail: Conversation[];
 let setDensity: (density: Density) => void;
 let setShown: (conversations: Conversation[]) => void;
 
-type HarnessProps = { first?: string | null; width?: number; textSize?: number; accounts?: AccountMarks; edges?: boolean };
+type HarnessProps = { first?: string | null; width?: number; textSize?: number; accounts?: AccountMarks; edges?: boolean; also?: string[] };
 
-function Harness({ first = null, width = 400, textSize = 100, accounts = {}, edges = true }: HarnessProps) {
+function Harness({ first = null, width = 400, textSize = 100, accounts = {}, edges = true, also }: HarnessProps) {
   const [selected, setSelected] = useState(first);
   const [density, changeDensity] = useState<Density>('comfortable');
   const [shown, changeShown] = useState(mail);
@@ -26,7 +26,7 @@ function Harness({ first = null, width = 400, textSize = 100, accounts = {}, edg
   const rows = useRows(
     (from, count, keep) => ({
       total: shown.length,
-      rows: shown.slice(from, from + count).map((conversation) => rowOf(conversation, false)),
+      rows: shown.slice(from, from + count).map((conversation) => ({ ...rowOf(conversation, false), also })),
       at: keep.map((id) => {
         const index = shown.findIndex((conversation) => conversation.id === id);
         return index < 0 ? null : index;
@@ -247,6 +247,14 @@ describe('what a row shows', () => {
     await render(<Harness accounts={home} edges={false} />);
     expect(rows()[0]!.querySelector('.tile')).toBeNull();
     expect(rows()[0]!.textContent).toContain('Home');
+  });
+
+  it('marks a row with every account that has its message', async () => {
+    one('Hello', 'Ana');
+    const both = { ...home, work: { name: 'Work', letter: 'W', className: 'pattern-2', style: {} } };
+    await render(<Harness accounts={both} also={['work']} />);
+    expect([...rows()[0]!.querySelectorAll('.tile')].map((tile) => tile.textContent)).toEqual(['H', 'W']);
+    expect(rows()[0]!.textContent).toContain('Home, Work');
   });
 
   it('cuts right to left text at its end', async () => {
