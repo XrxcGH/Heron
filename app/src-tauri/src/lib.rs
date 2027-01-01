@@ -103,6 +103,8 @@ pub fn run() {
             let main = WebviewWindowBuilder::from_config(app, &window)?
                 .visible(!hidden)
                 .additional_browser_args(if tauri::is_dev() { BROWSER_DEV } else { BROWSER })
+                // Keys of a browser, such as Ctrl+P, do nothing here. The page still gets them, so F5 can check for mail.
+                .browser_accelerator_keys(tauri::is_dev())
                 // The window shows Heron's own page and nothing else.
                 .on_navigation(|url| {
                     let host = url.host_str().unwrap_or_default();

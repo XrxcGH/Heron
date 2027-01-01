@@ -4,6 +4,7 @@
 use crate::storage::Storage;
 use heron_core::Stored;
 use heron_net::{
+    imap::utf7,
     setup::{CheckError, Side},
     signin::SignInError,
 };
@@ -343,7 +344,12 @@ fn accounts(storage: &Storage, syncing: &Syncing) -> Result<Vec<MailAccount>, ()
     let found = storage.with(|store, _| {
         let mut found = vec![];
         for account in store.accounts()?.into_iter().filter(|account| !account.removing) {
-            let others = store.other_folders(&account.uid)?;
+            let mut others = store.other_folders(&account.uid)?;
+            // The labels of Gmail are stored as people read them, and a path as its server writes it.
+            if account.kind != "gmail" {
+                others.iter_mut().for_each(|one| one.name = utf7(&one.name));
+                others.sort_by_cached_key(|one| one.name.to_lowercase());
+            }
             found.push((account, others));
         }
         Ok(found)
@@ -601,6 +607,28 @@ mod tests {
         assert_eq!(inbox["total"], 1);
         assert_eq!(inbox["rows"][0]["accountId"], uid.as_str());
         assert_eq!(inbox["rows"][0]["also"], json!([also]));
+    }
+
+    #[test]
+    fn folders_are_named_as_people_read_them() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), Keys::default());
+        let mail = storage(dir.path(), &keys);
+        assert_eq!(mail.open(), Opened::Ready);
+        let paths = [
+            ("INBOX", Some("inbox")),
+            ("Zoo", None),
+            ("Gr&APYA3w-e", None),
+            ("A &- B", None),
+        ];
+        account(&mail, "sam@example.com", &paths);
+        let listed = to_value(accounts(&mail, &Syncing::default()).unwrap()).unwrap();
+        let names: Vec<_> = listed[0]["others"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|one| &one["name"])
+            .collect();
+        assert_eq!(names, ["A & B", "Gr\u{f6}\u{df}e", "Zoo"]);
     }
 
     #[test]

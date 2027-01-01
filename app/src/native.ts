@@ -42,6 +42,8 @@ export const updates: Updates | null = inApp
 export type Stored =
   | { is: 'ready' }
   | { is: 'unreadable' | 'keyMissing' | 'keyDamaged' | 'inUse' | 'newer' }
+  /** Windows did not let Heron use its key, or the disk did not let it read the database. */
+  | { is: 'keyRefused' | 'diskUnreadable' }
   /** `copies` are in those folders, and Heron can still read them. With `older`, Heron went back to a copy from before an upgrade. */
   | { is: 'aside'; folders: string[]; copies: string[]; older: boolean }
   | { is: 'failed'; reason: string };

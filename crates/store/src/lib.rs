@@ -77,6 +77,22 @@ pub enum OpenError {
     Database(#[from] rusqlite::Error),
 }
 
+impl OpenError {
+    /// Whether the disk failed to give what it holds, which can be a sign that it is failing.
+    pub fn is_of_the_disk(&self) -> bool {
+        use rusqlite::ffi::{SQLITE_IOERR_CORRUPTFS, SQLITE_IOERR_READ};
+        // Windows calls these ERROR_CRC and ERROR_IO_DEVICE.
+        const UNREADABLE: [i32; 2] = [23, 1117];
+        match self {
+            OpenError::Database(error) | OpenError::Upgrade(error) => error
+                .sqlite_error()
+                .is_some_and(|error| [SQLITE_IOERR_READ, SQLITE_IOERR_CORRUPTFS].contains(&error.extended_code.into())),
+            OpenError::File(error) => error.raw_os_error().is_some_and(|code| UNREADABLE.contains(&code)),
+            _ => false,
+        }
+    }
+}
+
 pub struct Store {
     db: Connection,
     /// The database.
@@ -1441,6 +1457,24 @@ mod tests {
         let aside = Store::set_aside(dir.path()).unwrap();
         release.join().unwrap();
         assert_eq!(aside, dir.path().join(format!("{ASIDE} 1")));
+    }
+
+    #[test]
+    fn a_disk_that_cannot_be_read_is_told_apart() {
+        let sqlite = |code| OpenError::Database(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None));
+        let file = |code| OpenError::File(io::Error::from_raw_os_error(code));
+        for (error, expected) in [
+            (sqlite(266), true),
+            (sqlite(8458), true),
+            (sqlite(778), false),
+            (sqlite(13), false),
+            (file(23), true),
+            (file(1117), true),
+            (file(112), false),
+            (OpenError::InUse, false),
+        ] {
+            assert_eq!(error.is_of_the_disk(), expected, "{error:?}");
+        }
     }
 
     #[test]

@@ -544,3 +544,18 @@ dialog li {
     padding: 0 var(--space-1);
   }
 }
+
+/* What shows when Heron cannot draw its window. */
+.crash {
+  display: grid;
+  place-content: safe center;
+  height: 100%;
+  overflow: auto;
+  padding: var(--space-4);
+}
+.crash > div {
+  max-width: 30em;
+}
+.crash h1 {
+  font-size: var(--t-h2);
+}

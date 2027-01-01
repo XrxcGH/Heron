@@ -14,7 +14,7 @@ mod read;
 #[cfg(test)]
 mod tests;
 
-pub use folders::{Folder, Role};
+pub use folders::{utf7, Folder, Role};
 
 use crate::{
     setup::{

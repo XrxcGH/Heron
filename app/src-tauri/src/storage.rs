@@ -29,6 +29,10 @@ pub enum Stored {
     Unreadable,
     KeyMissing,
     KeyDamaged,
+    /// Windows did not let Heron use its key.
+    KeyRefused,
+    /// The disk did not let Heron read the database.
+    DiskUnreadable,
     InUse,
     Newer,
     Failed {
@@ -122,7 +126,7 @@ impl Storage {
     pub fn open(&self) -> Stored {
         match &self.keys {
             Ok(keys) => self.noticing(|store| self.opened(store, keys.as_ref())),
-            Err(reason) => Stored::Failed { reason: reason.clone() },
+            Err(_) => Stored::KeyRefused,
         }
     }
 
@@ -131,7 +135,7 @@ impl Storage {
     fn start_again(&self, shown: Shown) -> Stored {
         let keys = match &self.keys {
             Ok(keys) => keys.as_ref(),
-            Err(reason) => return Stored::Failed { reason: reason.clone() },
+            Err(_) => return Stored::KeyRefused,
         };
         self.noticing(|store| {
             let made_room = match (self.opened(store, keys), shown) {
@@ -285,6 +289,8 @@ fn problem(error: OpenError) -> Stored {
         OpenError::Database(ref cause) | OpenError::Upgrade(ref cause) if is_damage(cause) => Stored::Unreadable,
         OpenError::KeyMissing => Stored::KeyMissing,
         OpenError::Key(KeyError::Damaged) => Stored::KeyDamaged,
+        OpenError::Key(KeyError::Unavailable) => Stored::KeyRefused,
+        error if error.is_of_the_disk() => Stored::DiskUnreadable,
         OpenError::InUse => Stored::InUse,
         OpenError::Newer => Stored::Newer,
         other => Stored::Failed {
@@ -570,6 +576,17 @@ pub(crate) mod tests {
                 false => vec![path],
             })
             .collect()
+    }
+
+    #[test]
+    fn windows_that_refuses_the_key_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let mail = Storage::new(dir.path().into(), Err("made up".into()));
+        assert_eq!(mail.open(), Stored::KeyRefused);
+        assert_eq!(mail.start_again(Shown::KeyMissing), Stored::KeyRefused);
+        assert_eq!(problem(KeyError::Unavailable.into()), Stored::KeyRefused);
+        let broken = std::io::Error::from_raw_os_error(23);
+        assert_eq!(problem(broken.into()), Stored::DiskUnreadable);
     }
 
     #[test]

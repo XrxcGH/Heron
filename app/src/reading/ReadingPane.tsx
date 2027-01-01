@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type UIEvent } from 'react';
-import { fullDate } from '../list/dates';
+import { fullDate, isoDate } from '../list/dates';
 import type { AccountMark } from '../mail/marks';
 import type { MailConversation, StoredMessage } from '../mail/source';
 import type { Message } from '../mail/types';
@@ -236,7 +236,7 @@ export function ReadingPane({ account, also = [], conversation, unreadIds, frame
                 <button type="button" className="message-head" aria-expanded={open.has(message.id)} onClick={() => toggle(message.id)}>
                   <span className="message-from cut" dir="auto" title={message.from.name || message.from.address}>{message.from.name || message.from.address}</span>
                   {!open.has(message.id) && <span className="message-peek cut" dir="auto" title={peek(message)}>{peek(message)}</span>}
-                  <time className="message-date" dateTime={new Date(message.date).toISOString()}>
+                  <time className="message-date" dateTime={isoDate(message.date)}>
                     {fullDate(message.date)}
                   </time>
                 </button>

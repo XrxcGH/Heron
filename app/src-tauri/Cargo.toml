@@ -38,6 +38,8 @@ zeroize = { version = "1", features = ["serde"] }
 # To hear when a process of WebView2 ends. The same version that Tauri uses.
 [target.'cfg(windows)'.dependencies]
 webview2-com = "=0.39.1"
+# For the trait that reaches the newer parts of WebView2. The same version that webview2-com uses.
+windows-core = "0.62"
 
 [dev-dependencies]
 base64 = "0.22"

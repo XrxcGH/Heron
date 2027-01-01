@@ -124,7 +124,7 @@ fn own_name(folder: &Folder) -> &str {
 }
 
 /// Decodes the modified UTF-7 of IMAP (RFC 3501, section 5.1.3). What is not in that form stays as it is.
-pub(super) fn utf7(text: &str) -> String {
+pub fn utf7(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some((before, after)) = rest.split_once('&') {

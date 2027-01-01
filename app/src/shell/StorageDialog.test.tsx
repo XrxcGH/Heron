@@ -76,6 +76,8 @@ it.each<[Stored, string, string[]]>([
   [{ is: 'unreadable' }, 'Heron cannot read its stored mail', AGAIN],
   [{ is: 'keyMissing' }, 'The key to your stored mail is missing', AGAIN],
   [{ is: 'keyDamaged' }, 'The key to your stored mail is damaged', STOP],
+  [{ is: 'keyRefused' }, 'Windows did not let Heron use its key', STOP],
+  [{ is: 'diskUnreadable' }, 'Heron could not read the disk', STOP],
   [aside, 'Your old mail was set aside', ['Continue', 'Open folder']],
   [{ ...aside, copies: [COPY] }, 'Your old mail was set aside', ['Continue', 'Open folder']],
   [{ ...aside, older: true }, 'Heron opened an older copy of your mail', ['Continue', 'Open folder']],
@@ -190,6 +192,15 @@ it('keeps the buttons in place while it works', async () => {
   expect(top()).toBe(before);
 });
 
+it.each<[Stored, string]>([
+  [{ is: 'keyRefused' }, 'Choose Try again. If that does not help, restart the computer.'],
+  [{ is: 'diskUnreadable' }, 'This can be a sign that the disk is failing.'],
+])('gives advice of its own for $is, and none about room on the disk', async (stored, advice) => {
+  await start(stored);
+  expect(open()!.textContent).toContain(advice);
+  expect(open()!.textContent).not.toContain('has room');
+});
+
 it('says what to do after a failure', async () => {
   await start({ is: 'failed', reason: 'Access is denied.' });
   expect(open()!.textContent).toContain('Make sure that the disk has room and that no other program is using the stored mail, such as a backup program. Then choose Try again, or restart the computer first.');
@@ -210,7 +221,7 @@ it('starts again only by its button, and then says where the old mail is', async
   await press('Set aside and start again');
   expect(native.storage.startAgain).toHaveBeenCalledExactlyOnceWith('unreadable');
   expect(open()!.textContent).toContain(FOLDER);
-  expect(open()!.textContent).toContain('Its attachments stay in the folder "attachments" beside it.');
+  expect(open()!.textContent).toContain('Any attachments stay in the folder "attachments" beside it.');
   expect(focused()).toBe('Continue');
   await press('Open folder');
   expect(native.storage.showAside).toHaveBeenCalledOnce();
@@ -223,7 +234,7 @@ it('starts again only by its button, and then says where the old mail is', async
 it('names a copy that Heron can still read, and says what is missing from an older one', async () => {
   await start({ ...aside, copies: [COPY] });
   // Beside the folder, and not beside the copy.
-  expect(open()!.textContent).toMatch(/Damaged mail 1Its attachments stay in the folder "attachments" beside it\..*before-upgrade/);
+  expect(open()!.textContent).toMatch(/Damaged mail 1Any attachments stay in the folder "attachments" beside it\..*before-upgrade/);
   expect(open()!.textContent).toContain('so keep it');
   await press('Continue');
   await unmount();

@@ -676,7 +676,7 @@ mod tests {
         fake.storage
             .with(|store, keys| {
                 let secret = Secret::new(PASSWORD.into());
-                store.change_account(uid, "Work", "imap", &details, keys, &secret)
+                store.change_account(uid, "Work", "imap", &details, false, keys, &secret)
             })
             .unwrap();
         tasks.start(&fake);

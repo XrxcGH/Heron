@@ -11,8 +11,13 @@ export function readTimeZone(): void {
   formats = makeFormats();
 }
 
+/** The formats and `toISOString` throw for a date they cannot read, and that would take the whole window with it. */
+const known = (date: number) => typeof date === 'number' && !Number.isNaN(new Date(date).getTime());
+const NO_DATE = 'No date';
+
 /** The time today, the day this year, and the year before that. */
 export function shortDate(date: number, now: number): string {
+  if (!known(date)) return NO_DATE;
   const then = new Date(date);
   const today = new Date(now);
   if (then.toDateString() === today.toDateString()) return formats.time.format(then);
@@ -20,5 +25,10 @@ export function shortDate(date: number, now: number): string {
 }
 
 export function fullDate(date: number): string {
-  return formats.full.format(date);
+  return known(date) ? formats.full.format(date) : NO_DATE;
+}
+
+/** For `<time dateTime>`. */
+export function isoDate(date: number): string | undefined {
+  return known(date) ? new Date(date).toISOString() : undefined;
 }
