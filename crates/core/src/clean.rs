@@ -338,6 +338,8 @@ struct Ways {
     from_right: bool,
     /// A style element can show text apart from the text around it.
     apart: bool,
+    /// A style can show things in another order than they are read.
+    moves: bool,
 }
 
 impl Ways {
@@ -355,6 +357,7 @@ impl Ways {
             auto |= *dir == Some("auto");
             for text in [safe, css, body] {
                 let text = text.to_ascii_lowercase();
+                ways.moves |= moves(&text);
                 ways.letters |= text.contains("text-transform") || text.contains("-caps");
                 ways.small |= text.contains("lowercase");
                 auto |= text.contains("dir=\"auto") || text.contains("plaintext");
@@ -369,6 +372,45 @@ impl Ways {
         ways.from_right |= auto && letters;
         ways
     }
+}
+
+/// Whether a style in this text, which is in small letters, can move things: `float`, `order`, `row-reverse`, a grid, and more.
+fn moves(text: &str) -> bool {
+    let text = text.replace(GAP, "");
+    text.split(['{', '}', ';', '"']).any(|declaration| {
+        let Some((name, value)) = declaration.split_once(':') else {
+            return false;
+        };
+        let name = name
+            .trim()
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .next();
+        let name = name.unwrap_or("");
+        let name = ["-webkit-", "-moz-", "-ms-", "-epub-"]
+            .iter()
+            .find_map(|maker| name.strip_prefix(maker))
+            .unwrap_or(name);
+        let negative = value.contains('-');
+        value.contains("reverse")
+            || [
+                "float",
+                "order",
+                "flex-order",
+                "box-ordinal-group",
+                "transform",
+                "translate",
+                "rotate",
+                "scale",
+                "caption-side",
+            ]
+            .contains(&name)
+            || name.starts_with("grid")
+            || name.starts_with("offset")
+            || (negative && (name.starts_with("margin") || name.ends_with("spacing") || name == "text-indent"))
+            // Only with it do `left` and `top` move anything.
+            || (name == "position" && value.contains("relative"))
+            || (name == "display" && value.contains("table-"))
+    })
 }
 
 /// Marks that change the direction of the text around them.
@@ -1008,6 +1050,12 @@ fn text_of(tokens: &[Token]) -> String {
             }
             Token::TagToken(tag) if code && &*tag.name == "br" => html.push('\n'),
             Token::TagToken(tag) if code && INLINE.contains(&&*tag.name) => {}
+            // Each box in it starts a line. A browser drops a new line directly after `pre`.
+            Token::TagToken(_) if code => {
+                if !html.ends_with('\n') && !html.ends_with("<pre>") {
+                    html.push('\n');
+                }
+            }
             Token::TagToken(_) if !html.ends_with(' ') => html.push(' '),
             Token::CharacterTokens(text) if !hidden => {
                 for c in text.chars().take(MOST_TEXT - length) {
@@ -1101,7 +1149,7 @@ fn finish(safe: &str, ways: Ways, tried: &mut Tried) -> (String, Vec<Link>) {
                 };
                 continue;
             }
-            text.pass(tag, ways.styled);
+            text.pass(tag, ways.styled || ways.moves);
             if &*tag.name == "bdi" {
                 continue;
             }
@@ -1565,6 +1613,8 @@ struct Said {
     cell: usize,
     /// Whether a table has started.
     in_table: bool,
+    /// Whether something in it can show in another place than it is written, without any style.
+    moved: bool,
 }
 
 /// Text without a tag in it that a style can hide or put beside another.
@@ -1670,8 +1720,12 @@ impl Said {
             self.hidden -= ended;
             ended > 0
         } else {
+            // A browser shows these first or last, wherever they are written.
+            let moved = ["summary", "caption", "thead", "tfoot"].contains(&name);
+            self.moved |= moved;
             // The small text above a word is not part of it, and it can be empty.
             let edge = styled
+                || moved
                 || ["font", "rt", "ruby"].contains(&name)
                 || attribute(tag, "style").is_some()
                 || attribute(tag, "hidden").is_some();
@@ -2057,6 +2111,10 @@ fn other_site(to: &Target, said: &Said, ways: Ways, tried: &mut Tried) -> Option
                 dots.then(|| join_pieces(&turned.iter().collect::<Vec<_>>(), to, tried))?
             })
         })
+        .or_else(|| {
+            let moves = ways.moves || ways.from_right || said.floats || said.moved;
+            moves.then(|| moved_name(&pieces, to, tried))?
+        })
         .or_else(|| said.labels.iter().find_map(|label| named_in(&plain(label))))
         .or_else(|| {
             // Nobody sees the narrowest space, also after a dot. This reading is one more, so that `bank.com. Log in`
@@ -2078,6 +2136,8 @@ struct Tried {
     steps: usize,
     /// How much text was read in other orders.
     ordered: usize,
+    /// How many ends were tried with pieces that a style can move.
+    moved: usize,
 }
 
 /// The other site that the pieces name, if a style hides some of them.
@@ -2144,6 +2204,64 @@ fn join_pieces(pieces: &[&Bit], to: &Target, tried: &mut Tried) -> Option<String
                 .and_then(|word| to.other(&word, reading))
             {
                 return Some(site);
+            }
+        }
+    }
+    None
+}
+
+/// The other site that the pieces could name in another order, which a style can give them. Which order shows is not known, so
+/// it is enough that a piece holds an end of a site, or a dot that another piece could complete.
+/// Known limit: only the pieces of one link are looked at, not a link and what stands beside it.
+fn moved_name(pieces: &[&Bit], to: &Target, tried: &mut Tried) -> Option<String> {
+    let named = |bit: &&&Bit| bit.text.contains(|c: char| c.is_alphanumeric() || c == '.');
+    pieces.iter().filter(named).nth(1)?;
+    let letters = |word: &str| {
+        let start = word.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+        start.to_lowercase()
+    };
+    let firsts: BTreeSet<&str> = pieces
+        .iter()
+        .map(|piece| &*piece.first)
+        .filter(|first| !first.is_empty())
+        .collect();
+    // An end can be spelled in several short pieces, as `n` and `et`.
+    let short = pieces.iter().any(|piece| {
+        let word = piece.text.trim();
+        (1..=3).contains(&word.chars().count()) && word.chars().all(|c| c.is_alphanumeric() && !c.is_uppercase())
+    });
+    for piece in pieces {
+        for (word, last) in [(&piece.first, false), (&piece.last, true)] {
+            let Some((_, end)) = word.rsplit_once('.') else {
+                continue;
+            };
+            // The address of the link itself can be in a piece.
+            let reading = Reading::default();
+            if !sites_in(word, reading).is_empty() && to.other(word, reading).is_none() {
+                continue;
+            }
+            let start = letters(end);
+            let shown = || Some(word.chars().take(100).collect());
+            if often_an_end(&start) || (end.contains('/') && is_an_end(&start)) {
+                return shown();
+            }
+            // Only a dot at the end of a piece can go on in another one.
+            if !last || start.len() != end.len() {
+                continue;
+            }
+            if short {
+                return shown();
+            }
+            for next in &firsts {
+                tried.moved += 1;
+                if tried.moved > MOST_STEPS {
+                    return shown();
+                }
+                let sentence = !to.small && new_sentence(word, next);
+                let next = letters(next);
+                if !sentence && !next.is_empty() && is_an_end(&format!("{start}{next}")) {
+                    return shown();
+                }
             }
         }
     }
@@ -4246,6 +4364,55 @@ mod tests {
     }
 
     #[test]
+    fn pieces_that_a_style_can_move_do_not_hide_a_name() {
+        let link = |text: &str| link_to("example.com", text);
+        let two = |style: &str| link(&format!("<span style='{style}'>.net</span><span>bank</span>"));
+        for html in [
+            "<a href=https://example.com/ style='display:flex;flex-direction:row-reverse'><b>.net</b>\n<b>bank</b></a>"
+                .to_string(),
+            two("float:right"),
+            two("order:2"),
+            two("-webkit-box-ordinal-group:2"),
+            two("grid-column:2"),
+            two("position:relative;left:3em"),
+            two("margin-left:-4em"),
+            two("fl\\6f at/**/:right"),
+            format!(
+                "<style>.a{{float:right}}</style>{}",
+                link("<span class=a>.net</span><span class=a>bank</span>")
+            ),
+            link("<details><span>.net</span><summary style=float:left>bank</summary></details>"),
+            link("<details>.net<summary>bank</summary></details>"),
+            link("<table><tfoot><tr><td>.net</td></tr></tfoot><tbody><tr><td>bank</td></tr></tbody></table>"),
+            link("<div style=float:right>net</div><div style=float:right>bank.</div>"),
+            link("<div style=float:right>et</div><div style=float:right>n</div><div style=float:right>bank.</div>"),
+            link("<div style=float:right>om</div><div style=float:right>bank.c</div>"),
+            link("<div style=float:right>.</div><div style=float:right>net</div><div style=float:right>bank</div>"),
+            format!(
+                "<div dir=rtl>{}</div>",
+                link("<span style=display:inline-block>.net</span><span>bank</span>")
+            ),
+        ] {
+            assert!(asks(&html), "{html}");
+        }
+        let newsletter = |text: &str| {
+            let style = "<style>td{float:left}a{position:relative}</style>";
+            format!("{style}<div style=margin-top:-2px>{}</div>", link(text))
+        };
+        for html in [
+            newsletter("<span>Shop</span> <span>now</span>"),
+            newsletter("<div>Fresh bread.</div><div>Order today</div><div>$9.99</div>"),
+            newsletter("<img src=a.png alt=Logo><div>Up to half off.</div><div>Shop</div>"),
+            newsletter("<b>Visit</b> <b>www.example.com</b>"),
+            newsletter("<div>Read more</div><div>v2.0</div>"),
+            // Without a style that moves, the order is the one that is read.
+            link("<div>Fresh bread</div><div>.net</div>"),
+        ] {
+            assert!(!asks(&html), "{html}");
+        }
+    }
+
+    #[test]
     fn a_style_counts_for_every_text() {
         let texts = |css: &str| {
             let link = "<a href=https://example.com/>bank.example.n<i> y </i>et soon.It</a>";
@@ -5086,6 +5253,11 @@ mod tests {
         let html = format!("<pre>a\n<span>b</span><br>{}</pre><p>after</p>", "<div>".repeat(600));
         let shown = cleaned(&html).html;
         assert!(shown.starts_with("<pre>a\nb\n") && shown.contains("</pre>"), "{shown}");
+        let html = format!(
+            "<pre><div>a</div><div><br></div><div>b</div></pre>{}",
+            "<div>".repeat(600)
+        );
+        assert!(cleaned(&html).html.starts_with("<pre>a\n\nb\n</pre>"));
         let many = "<pre></pre>".repeat(3000) + &"<div>".repeat(600);
         assert_eq!(cleaned(&many).html.matches("<pre>").count(), MOST_BLOCKS);
     }
