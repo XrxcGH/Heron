@@ -1,6 +1,6 @@
-use crate::*;
+use crate::{engine, *};
 use heron_net::imap::{
-    made_up::{MadeUp, Mail, State as Made, ALL_MAIL, NAME, PASSWORD, TOKEN},
+    made_up::{Fails, How, MadeUp, Mail, State as Made, ALL_MAIL, NAME, PASSWORD, TOKEN},
     MOST_MESSAGE,
 };
 use heron_net::setup::CheckError;
@@ -483,7 +483,8 @@ async fn a_long_download_pauses_and_removes_nothing_until_it_is_done() {
     let new = rig.server.arrive(ALL_MAIL);
     let once = || async {
         let mut imap = crate::engine::connect(&rig.host, &rig.connector, &rig.account).await?;
-        crate::engine::sync(&rig.host, &mut imap, &rig.account, Duration::ZERO).await
+        let memory = &mut Default::default();
+        crate::engine::sync(&rig.host, &mut imap, &rig.account, Duration::ZERO, memory).await
     };
     // All Mail comes before Trash.
     assert!(once().await.unwrap().more);
@@ -577,15 +578,17 @@ async fn a_message_that_ends_the_connection_holds_nothing_else_up() {
         rig.server.delete(path, 4);
         rig.sync().await.unwrap();
         assert!(rig.host.message(4).is_some());
-        // The third time. It is asked for once more, and from then on holds nothing up.
-        rig.host.store.borrow_mut().add_refused(folder, 7, 60, 0).unwrap();
+        // The third time. It is asked for once more, and a connection that ends is still not the server's word, so nothing
+        // is removed. A time below zero is how such a try is stored.
+        rig.host.store.borrow_mut().add_refused(folder, 7, 60, -1).unwrap();
         assert!(rig.sync().await.is_err());
         rig.sync().await.unwrap();
-        assert!(rig.host.message(4).is_none());
+        assert!(rig.host.message(4).is_some());
 
         rig.server.state().hangs_up.clear();
-        rig.host.store.borrow_mut().add_refused(folder, 7, 60, 0).unwrap();
+        rig.host.store.borrow_mut().add_refused(folder, 7, 60, -1).unwrap();
         rig.sync().await.unwrap();
+        assert!(rig.host.message(4).is_none());
         assert!(rig.host.message(60).is_some());
         assert_eq!(waiting(), []);
     }
@@ -893,5 +896,317 @@ fn waits_are_spread_and_never_longer() {
     for _ in 0..100 {
         let wait = spread(FIRST);
         assert!(wait >= FIRST / 2 && wait <= FIRST, "{wait:?}");
+    }
+}
+
+/// One sync as the watch runs it, which keeps `memory`. A server that stalls is waited for in paused time.
+async fn watched(rig: &Rig, memory: &mut engine::Memory, limit: Duration) -> Result<(), SyncError> {
+    {
+        let mut state = rig.server.state();
+        state.stalled = false;
+        state.commands.clear();
+    }
+    memory.progressed = false;
+    let sync = async {
+        let mut imap = engine::connect(&rig.host, &rig.connector, &rig.account).await?;
+        let seen = engine::sync(&rig.host, &mut imap, &rig.account, limit, memory).await;
+        seen.map(drop)
+    };
+    let clock = async {
+        until(|| rig.server.state().stalled).await;
+        // What the server sent before it stalled arrives in real time.
+        sleep(Duration::from_millis(200)).await;
+        tokio::time::pause();
+        std::future::pending::<()>().await
+    };
+    let result = tokio::select! {
+        result = sync => result,
+        () = clock => unreachable!(),
+    };
+    if rig.server.state().stalled {
+        tokio::time::resume();
+    }
+    result
+}
+
+/// The folders that were opened, or the numbers of each FETCH that holds `at`.
+fn asked(rig: &Rig, at: &str) -> Vec<String> {
+    let commands = &rig.server.state().commands;
+    let word = |one: &String| match at {
+        "EXAMINE" => one
+            .strip_prefix("EXAMINE \"")
+            .and_then(|rest| rest.split('"').next())
+            .map(String::from),
+        _ => one
+            .contains(at)
+            .then(|| one.split(' ').nth(2).unwrap_or_default().to_string()),
+    };
+    commands.iter().filter_map(word).collect()
+}
+
+/// A plain server with 2, 4, and 6 in the inbox, and two messages in Sent.
+fn two_folders() -> Made {
+    let mut made = Made::plain(3);
+    made.folder("Sent").mail = [(1, Mail::new(1001)), (2, Mail::new(1002))].into();
+    made
+}
+
+fn fails(at: &'static str, path: &str, uid: Option<u32>, how: How) -> Option<Fails> {
+    let path = path.into();
+    Some(Fails { at, path, uid, how })
+}
+
+#[tokio::test]
+async fn each_way_a_server_fails_at_each_step() {
+    use CheckError::{Busy, TooSlow, Unexpected};
+    let no = How::Says("NO [NONEXISTENT] no");
+    let ways = [
+        (How::Drop, ImapError::Lost),
+        (How::Stall, ImapError::Server(TooSlow)),
+        (How::Says("BAD no"), ImapError::Server(Unexpected)),
+        (no, ImapError::Rejected),
+        (How::Says("NO [UNAVAILABLE] later"), ImapError::Server(Busy)),
+        (How::TooLarge, ImapError::Server(Unexpected)),
+    ];
+    let steps = [
+        ("EXAMINE", "Sent", None),
+        ("EXAMINE", "INBOX", None),
+        ("INTERNALDATE", "INBOX", Some(4)),
+        ("BODY.PEEK[]", "INBOX", Some(4)),
+    ];
+    let every: &[&str] = &["Archive", "INBOX", "Sent", "Trash"];
+    let halves: &[&str] = &["2,4,6", "4", "6", "1:2"];
+    for (at, path, uid) in steps {
+        for (how, error) in ways {
+            // For three syncs in a row: the error, what was asked, and whether the waits start again.
+            let (bad, ok) = (Some(error), None);
+            let expected: [(Option<ImapError>, &[&str], bool); 3] = match (at, path, how == no) {
+                // A folder that has mail to download is opened a second time.
+                ("EXAMINE", "Sent", false) => [
+                    (bad, &["Archive", "INBOX", "Sent"], false),
+                    (ok, &["Archive", "INBOX", "Trash", "INBOX"], true),
+                    (ok, &["Archive", "INBOX", "Trash"], false),
+                ],
+                ("EXAMINE", "Sent", true) => [
+                    (ok, &["Archive", "INBOX", "Sent", "Trash", "INBOX"], true),
+                    (ok, every, false),
+                    (ok, every, false),
+                ],
+                ("EXAMINE", _, false) => [
+                    (bad, &["Archive", "INBOX"], false),
+                    (bad, &["Archive", "INBOX"], false),
+                    (bad, &["Archive", "Sent", "Trash", "Sent"], true),
+                ],
+                ("EXAMINE", _, true) => [
+                    (bad, &["Archive", "INBOX", "Sent", "Trash", "Sent"], true),
+                    (bad, every, false),
+                    (bad, every, false),
+                ],
+                (_, _, true) => [(ok, halves, true), (ok, &["4"], true), (ok, &[], false)],
+                ("INTERNALDATE", _, false) => [
+                    (bad, &["2,4,6"], false),
+                    (bad, &["6", "4"], true),
+                    (bad, &["2", "1:2", "4"], true),
+                ],
+                _ => [
+                    (bad, &["2,4,6"], true),
+                    (bad, &["6", "4"], true),
+                    (bad, &["1:2", "4"], true),
+                ],
+            };
+            let rig = Rig::new(two_folders()).await;
+            rig.server.state().fails = fails(at, path, uid, how);
+            let mut memory = engine::Memory::default();
+            for (number, (error, commands, progressed)) in expected.into_iter().enumerate() {
+                let row = format!("{at} {path} {how:?}, sync {}", number + 1);
+                let result = watched(&rig, &mut memory, Duration::MAX).await;
+                let found = result.as_ref().err().map(SyncError::problem);
+                assert_eq!(found, error.map(Problem::Server), "{row}");
+                assert_eq!(asked(&rig, at), commands, "{row}");
+                assert_eq!(memory.progressed, progressed, "{row}");
+                if let Err(error) = result {
+                    let mut wait = FIRST * 4;
+                    pause_after(&error, memory.progressed, &mut wait);
+                    assert_eq!(wait, if progressed { FIRST * 2 } else { FIRST * 8 }, "{row}");
+                }
+            }
+            let there: &[u32] = match (at, path) {
+                ("EXAMINE", "INBOX") => &[1001, 1002],
+                ("EXAMINE", _) => &[2, 4, 6],
+                _ => &[2, 6, 1001, 1002],
+            };
+            for uid in there {
+                assert!(rig.host.message(*uid).is_some(), "{at} {path} {how:?}: {uid}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_folder_that_was_left_out_is_tried_again_later() {
+    let rig = Rig::new(two_folders()).await;
+    rig.server.state().fails = fails("EXAMINE", "Sent", None, How::Drop);
+    let mut memory = engine::Memory::default();
+    assert!(watched(&rig, &mut memory, Duration::MAX).await.is_err());
+    rig.server.state().fails = None;
+    watched(&rig, &mut memory, Duration::MAX).await.unwrap();
+    assert!(rig.host.message(1001).is_none());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5 * 60 + 1)).await;
+    tokio::time::resume();
+    watched(&rig, &mut memory, Duration::MAX).await.unwrap();
+    assert!(rig.host.message(1001).is_some());
+}
+
+#[tokio::test]
+async fn after_a_drop_the_lost_ones_come_before_newer_mail() {
+    let rig = Rig::new(two_folders()).await;
+    rig.server.state().fails = fails("BODY.PEEK[]", "INBOX", Some(4), How::Drop);
+    assert!(rig.sync().await.is_err());
+    rig.server.state().fails = None;
+    let new = rig.server.arrive("INBOX");
+    rig.server.state().commands.clear();
+    rig.sync().await.unwrap();
+    assert_eq!(asked(&rig, "BODY.PEEK[]"), ["6", "4", &new.to_string(), "1:2"]);
+}
+
+#[tokio::test]
+async fn a_first_sync_counts_only_when_nothing_is_left() {
+    let rig = Rig::new(two_folders()).await;
+    let account = || rig.host.store.borrow().accounts().unwrap().remove(0);
+    rig.host
+        .store
+        .borrow_mut()
+        .set_problem(rig.account.id, Some("old"))
+        .unwrap();
+    let mut memory = engine::Memory::default();
+    // Stops after the inbox.
+    watched(&rig, &mut memory, Duration::ZERO).await.unwrap();
+    assert_eq!((account().last_sync, account().problem), (None, None));
+    watched(&rig, &mut memory, Duration::MAX).await.unwrap();
+    assert!(account().last_sync.is_some());
+}
+
+#[tokio::test]
+async fn a_server_in_trouble_for_everything_gives_up_no_message() {
+    let rig = Rig::new(Made::plain(3)).await;
+    rig.server.state().fails = fails("INTERNALDATE", "INBOX", None, How::Says("NO [UNAVAILABLE] later"));
+    let mut memory = engine::Memory::default();
+    // Each message is asked for alone once.
+    for _ in 0..3 {
+        assert!(watched(&rig, &mut memory, Duration::MAX).await.is_err());
+        // Nothing got anywhere, so the waits keep growing.
+        assert!(!memory.progressed);
+    }
+    rig.server.state().fails = None;
+    watched(&rig, &mut memory, Duration::MAX).await.unwrap();
+    assert_eq!(rig.host.mail().len(), 3);
+}
+
+#[tokio::test]
+async fn only_a_refusal_of_the_server_lets_removing_go_on() {
+    let ways = [
+        (How::Drop, true),
+        (How::Says("NO [UNAVAILABLE] later"), true),
+        (How::Says("BAD no"), false),
+    ];
+    for (how, holds) in ways {
+        let rig = Rig::new(two_folders()).await;
+        rig.sync().await.unwrap();
+        let new = rig.server.arrive("INBOX");
+        rig.server.delete("INBOX", 2);
+        rig.server.state().fails = fails("BODY.PEEK[]", "INBOX", Some(new), how);
+        // With the others, then alone twice.
+        for _ in 0..3 {
+            assert!(rig.sync().await.is_err(), "{how:?}");
+        }
+        let folder = rig.host.folder("INBOX");
+        let one = rig.host.store.borrow().refused(folder, 7).unwrap()[0];
+        assert_eq!((one.tries, one.last < 0), (2, holds), "{how:?}");
+        // Due at once, and asked for a third and a fourth time.
+        let time = one.last.signum();
+        rig.host.store.borrow_mut().add_refused(folder, 7, new, time).unwrap();
+        assert!(rig.sync().await.is_err(), "{how:?}");
+        rig.sync().await.unwrap();
+        assert_eq!(rig.host.message(2).is_some(), holds, "{how:?}");
+    }
+}
+
+/// What a person did elsewhere before the sync that is cut.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Before {
+    Nothing,
+    Renumbered,
+    Moved,
+}
+
+/// An account whose next sync has this to do.
+async fn about_to_sync(gmail: bool, before: Before) -> Rig {
+    let (mut made, inbox, trash) = match gmail {
+        true => (Made::gmail(3), ALL_MAIL, TRASH),
+        false => (two_folders(), "INBOX", "Trash"),
+    };
+    let mail = &mut made.folder(inbox).mail;
+    mail.get_mut(&4).unwrap().flags.push("\\Seen".into());
+    mail.get_mut(&6).unwrap().flags.push("\\Flagged".into());
+    let rig = Rig::new(made).await;
+    if before != Before::Nothing {
+        rig.sync().await.unwrap();
+    }
+    match before {
+        Before::Nothing => {}
+        Before::Renumbered => rig.server.renumber(inbox),
+        Before::Moved => drop(rig.server.move_mail(inbox, 4, trash)),
+    }
+    rig
+}
+
+fn paths(rig: &Rig) -> Vec<String> {
+    let folders = rig.host.store.borrow().folders(rig.host.id()).unwrap();
+    folders.into_iter().map(|one| one.path).collect()
+}
+
+#[tokio::test]
+async fn a_cut_at_every_step_takes_nothing_away_and_shows_nothing_twice() {
+    for gmail in [false, true] {
+        for before in [Before::Nothing, Before::Renumbered, Before::Moved] {
+            let rig = about_to_sync(gmail, before).await;
+            rig.sync().await.unwrap();
+            let whole = (rig.host.content(), paths(&rig));
+            let mut cuts = 0;
+            for at in (0..).step_by(97) {
+                let case = format!("gmail {gmail}, {before:?}, cut at {at}");
+                let rig = about_to_sync(gmail, before).await;
+                let shown = rig.host.mail();
+                rig.server.state().cut = Some(at);
+                let first = rig.sync().await;
+                // Still there, so the whole exchange is shorter.
+                if rig.server.state().cut.take().is_some() {
+                    first.unwrap();
+                    break;
+                }
+                // Elsewhere than at Gmail, a moved message is a new one, and both show until the old one goes.
+                let moved = |raw: &[u8]| !gmail && before == Before::Moved && raw == Mail::new(4).body;
+                let check = |now: &[Seen]| {
+                    for old in &shown {
+                        let mut same = now.iter().filter(|one| one.raw == old.raw);
+                        assert!(
+                            same.any(|one| one.uid == old.uid || moved(&old.raw)),
+                            "{case}: {old:?} is gone"
+                        );
+                    }
+                    for one in now {
+                        let count = now.iter().filter(|other| other.raw == one.raw).count();
+                        assert!(count == 1 || moved(&one.raw), "{case}: twice {one:?}");
+                    }
+                };
+                check(&rig.host.mail());
+                rig.sync().await.unwrap();
+                check(&rig.host.mail());
+                assert_eq!((rig.host.content(), paths(&rig)), whole, "{case}");
+                cuts += 1;
+            }
+            assert!(cuts > 5, "gmail {gmail}, {before:?}: {cuts}");
+        }
     }
 }

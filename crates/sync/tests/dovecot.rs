@@ -835,7 +835,7 @@ async fn a_message_that_dovecot_cannot_read_holds_nothing_else_up() {
     assert_eq!(numbers(), [1, 2, 4, 5, 6], "all but the unreadable one");
     assert_eq!(stored(&rig.host, &rig.account)["Sent"].len(), 1, "the folder after it");
 
-    // It counts for the third time, and is not due again. Then mail that is deleted elsewhere goes here too.
+    // As if the server had refused it in words, which a connection that ends is not. It is not due again. Then mail that is deleted elsewhere goes here too.
     let folders = rig.host.store.borrow().folders(rig.account.id).unwrap();
     let inbox = folders.iter().find(|one| one.path == "INBOX").unwrap();
     let (id, validity) = (inbox.id, inbox.uid_validity.unwrap());
