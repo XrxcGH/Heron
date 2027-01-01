@@ -4,7 +4,9 @@ import { readReport, shortAddress, type Frames, type Look, type Shown } from './
 type Props = {
   frames: Frames;
   /** The whole message as it was sent. */
-  raw: string;
+  raw?: string;
+  /** Or the id of a stored message. */
+  id?: string;
   /** What a screen reader calls the frame. */
   title: string;
   /** Whether pictures from the internet wait for a click. */
@@ -28,7 +30,7 @@ function watchLook(changed: () => void): () => void {
 }
 
 /** Shows a message exactly as tall as it is. Nothing in it can reach the app or the internet. */
-export function MessageFrame({ frames, raw, title, askPictures, onSize }: Props) {
+export function MessageFrame({ frames, raw, id: stored, title, askPictures, onSize }: Props) {
   const look = useSyncExternalStore(watchLook, readLook);
   const [allowed, setAllowed] = useState(false);
   const [shown, setShown] = useState<(Shown & { look: string }) | 'failed' | null>(null);
@@ -42,7 +44,7 @@ export function MessageFrame({ frames, raw, title, askPictures, onSize }: Props)
   useEffect(() => {
     let current = true;
     let id: number | null = null;
-    frames.show(raw, JSON.parse(used) as Look, pictures).then(
+    frames.show(raw ?? { id: stored! }, JSON.parse(used) as Look, pictures).then(
       (next) => {
         if (!current) return frames.hide(next.id);
         id = next.id;
@@ -55,7 +57,7 @@ export function MessageFrame({ frames, raw, title, askPictures, onSize }: Props)
       current = false;
       if (id !== null) frames.hide(id);
     };
-  }, [frames, raw, used, pictures]);
+  }, [frames, raw, stored, used, pictures]);
 
   const links = shown && shown !== 'failed' ? shown.links : null;
   useEffect(() => {

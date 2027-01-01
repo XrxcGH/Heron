@@ -333,6 +333,34 @@
   text-align: center;
 }
 
+/* Below the message, so that it covers nothing and moves no text. */
+.reading-note > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-5);
+  border-top: 1px solid var(--border);
+  background: var(--panel-2);
+  font-size: var(--t-body);
+}
+.reading-note p {
+  margin: 0;
+}
+
+.list-failed {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--border);
+}
+.list-failed p {
+  margin: 0;
+}
+
 .splitter {
   position: relative;
   z-index: var(--layer-divider);

@@ -1,5 +1,6 @@
 // What the app asks of its own window. In a plain browser, as in tests, there is no window to ask.
 import type { Accounts } from './accounts/source';
+import { realMail, type MailSource } from './mail/source';
 import type { Frames, LinkQuestion } from './reading/frames';
 import type { Mode } from './settings/settings';
 import type { Progress, Updates } from './updates/updates';
@@ -20,7 +21,7 @@ function onEvent<T>(name: string, heard: (value: T) => void): () => void {
 
 export const frames: Frames | null = inApp
   ? {
-      show: (raw, look, pictures) => invoke('show_message', { raw, look, pictures }),
+      show: (message, look, pictures) => invoke('show_message', { ...(typeof message === 'string' ? { raw: message } : message), look, pictures }),
       hide: (id) => void invoke('hide_message', { id }),
       open: (address) => void invoke('open_link', { address }),
       onQuestion: (ask) => onEvent<LinkQuestion>('link', ask),
@@ -84,6 +85,8 @@ export const accounts: Accounts | null = inApp
       },
     }
   : null;
+
+export const mail: MailSource | null = inApp ? realMail(invoke, onEvent) : null;
 
 /** Stops Heron. Closing the window only hides it. */
 export const quit = inApp ? () => void invoke('quit', {}) : null;

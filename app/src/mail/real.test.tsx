@@ -1,0 +1,268 @@
+// The app with real accounts, from a made-up source.
+import axe from 'axe-core';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { page, userEvent } from 'vitest/browser';
+import { App } from '../App';
+import { mail } from '../native';
+import { render, settle, unmount } from '../test/render';
+import { mailAccount, mailConversation, mailRow, storedMessage, type madeMail } from './made';
+import type { Slice } from './source';
+
+vi.mock('../native', async () => {
+  const { made } = await import('../accounts/made');
+  const { madeMail } = await import('./made');
+  return { accounts: made(), mail: madeMail(), frames: null, quit: null, setUnread: () => {}, setWindowMode: () => {}, startup: null, storage: null, tray: null, updates: null };
+});
+const source = mail as unknown as ReturnType<typeof madeMail>;
+
+const many = (count: number) => Array.from({ length: count }, (_, number) => mailRow(number));
+
+beforeEach(async () => {
+  localStorage.clear();
+  for (const call of [source.accounts, source.unread, source.list, source.conversation]) call.mockReset();
+  source.data.accounts = [mailAccount()];
+  source.data.rows = many(3);
+  document.title = 'Heron';
+  document.documentElement.lang = 'en';
+  await page.viewport(1280, 800);
+});
+afterEach(unmount);
+
+const list = () => document.querySelector<HTMLElement>('.message-list')!;
+const rows = () => [...document.querySelectorAll<HTMLElement>('.message-list [role="option"]')];
+const subjects = () => rows().map((row) => row.querySelector('.row-subject')?.textContent);
+const row = (subject: string) => rows().find((next) => next.querySelector('.row-subject')?.textContent === subject)!;
+const folders = () => [...document.querySelectorAll('.nav ul')].map((next) => next.getAttribute('aria-label'));
+const status = () => document.querySelector('.statusbar')!.textContent!;
+/** Only what a screen reader says by itself. */
+const announced = () => [...document.querySelectorAll('.statusbar [role="status"]')].map((next) => next.textContent).join('');
+const reading = () => document.querySelector('.pane-reading')!.textContent!;
+const button = (name: string) => page.getByRole('button', { name, exact: true });
+
+async function start() {
+  await render(<App />);
+  await vi.waitFor(() => expect(row('Subject 0')).toBeDefined());
+}
+async function scrollTo(top: number) {
+  list().scrollTop = top;
+  await settle();
+}
+
+it('shows sample mail without an account, real mail with one, and sample mail again after the last one', async () => {
+  source.data.accounts = [];
+  await render(<App />);
+  await vi.waitFor(() => expect(status()).toContain('Sample mail. Heron is not connected to any account.'));
+  expect(folders()).toEqual(['All accounts', 'Studio', 'Home', 'Garden club']);
+  expect(source.list).not.toHaveBeenCalled();
+
+  source.data.accounts = [mailAccount({ name: 'Work', state: { is: 'syncing', done: 200, total: 5000 } })];
+  source.tell();
+  await vi.waitFor(() => expect(subjects()).toEqual(['Subject 0', 'Subject 1', 'Subject 2']));
+  expect(folders()).toEqual(['All accounts', 'Work']);
+  expect(document.querySelector('[role="tablist"]')).toBeNull();
+  expect(status()).not.toContain('Sample mail');
+  expect(status()).toContain('Getting mail, 200 of 5,000 messages');
+  expect(status()).toContain('3 conversations');
+  expect(announced()).toBe('Getting mail');
+
+  source.data.accounts = [mailAccount({ name: 'Work', state: { is: 'syncing', done: 400, total: 5000 } })];
+  source.tell({ lists: false });
+  await vi.waitFor(() => expect(status()).toContain('400 of 5,000'));
+  expect(announced()).toBe('Getting mail');
+  source.data.accounts = [mailAccount({ name: 'Work' })];
+  source.tell();
+  await vi.waitFor(() => expect(announced()).toBe('All accounts are up to date.'));
+
+  source.data.accounts = [];
+  source.tell();
+  await vi.waitFor(() => expect(status()).toContain('Sample mail.'));
+  await settle();
+  expect(folders()).toEqual(['All accounts', 'Studio', 'Home', 'Garden club']);
+  expect(row('Subject 0')).toBeUndefined();
+  expect(rows().length).toBeGreaterThan(2);
+});
+
+it('shows no mail before it knows whether there is an account', async () => {
+  source.accounts.mockImplementation(() => new Promise(() => {}));
+  await render(<App />);
+  expect(rows()).toHaveLength(0);
+  expect(status()).not.toContain('Sample mail');
+});
+
+it('says when the accounts cannot be read, and tries again', async () => {
+  source.accounts.mockRejectedValue(new Error('made up'));
+  await render(<App />);
+  await vi.waitFor(() => expect(status()).toContain('Heron could not read your accounts, so this is sample mail.'));
+  expect(rows().length).toBeGreaterThan(2);
+  source.accounts.mockReset();
+  await button('Try again').click();
+  await vi.waitFor(() => expect(row('Subject 0')).toBeDefined());
+});
+
+it('names the account that has a problem, with a way to the accounts', async () => {
+  const problem = { from: 'check', side: 'reading', error: 'refused' } as const;
+  source.data.accounts = [mailAccount({ name: 'Work', state: { is: 'problem', problem } }), mailAccount({ id: '2', name: 'Home' })];
+  await start();
+  expect(announced()).toBe('Heron cannot get mail for Work.');
+  await button('Manage accounts').click();
+  await settle();
+  expect(document.querySelector('main[aria-label="Accounts"]')).not.toBeNull();
+});
+
+it('reads rows as they are scrolled to, and asks once for each place', async () => {
+  source.data.rows = many(10_000);
+  await start();
+  expect(rows()[0]!.getAttribute('aria-setsize')).toBe('10000');
+  expect(source.list).toHaveBeenCalledTimes(1);
+  await scrollTo(500_000);
+  await vi.waitFor(() => expect(row('Subject 5952')).toBeDefined());
+  expect(source.list).toHaveBeenCalledTimes(2);
+  expect(source.list.mock.lastCall!.slice(2, 4)).toEqual([5900, 200]);
+  await scrollTo(500_100);
+  expect(source.list).toHaveBeenCalledTimes(2);
+});
+
+it('holds the place of rows that are not here yet', async () => {
+  source.data.rows = many(10_000);
+  await start();
+  source.list.mockImplementation(() => new Promise(() => {}));
+  await scrollTo(500_000);
+  const waiting = rows().find((next) => next.getAttribute('aria-posinset') === '5953')!;
+  expect(waiting.textContent).toBe('Not loaded yet');
+  expect(waiting.getAttribute('aria-setsize')).toBe('10000');
+  expect(waiting.offsetHeight).toBe(84);
+});
+
+it('goes to the last conversation with the keyboard', async () => {
+  source.data.rows = many(10_000);
+  await start();
+  list().focus();
+  await userEvent.keyboard('{End}');
+  await vi.waitFor(() => expect(document.querySelector('[role="option"][aria-selected="true"]')?.getAttribute('aria-posinset')).toBe('10000'));
+});
+
+it('drops an answer for a folder that was left', async () => {
+  let answer!: (slice: Slice) => void;
+  source.list.mockImplementation((folder) =>
+    folder.folder === 'inbox' ? new Promise<Slice>((done) => (answer = done)) : Promise.resolve({ total: 1, rows: [mailRow(7)], at: [] }),
+  );
+  await render(<App />);
+  await vi.waitFor(() => expect(answer).toBeDefined());
+  await button('All sent').click();
+  await vi.waitFor(() => expect(subjects()).toEqual(['Subject 7']));
+  answer({ total: 1, rows: [mailRow(1)], at: [] });
+  await settle();
+  expect(subjects()).toEqual(['Subject 7']);
+});
+
+it('keeps its place and its selection when mail arrives above', async () => {
+  source.data.rows = many(1000);
+  await start();
+  await scrollTo(84 * 300);
+  await vi.waitFor(() => expect(row('Subject 302')).toBeDefined());
+  row('Subject 302').click();
+  await settle();
+  const top = row('Subject 300').getBoundingClientRect().top;
+  source.data.rows = [mailRow(-3), mailRow(-2), mailRow(-1), ...source.data.rows];
+  source.tell();
+  await vi.waitFor(() => expect(row('Subject 302').getAttribute('aria-posinset')).toBe('306'));
+  await settle();
+  expect(list().scrollTop).toBe(84 * 303);
+  expect(row('Subject 300').getBoundingClientRect().top).toBe(top);
+  expect(row('Subject 302').getAttribute('aria-selected')).toBe('true');
+});
+
+it('shows new mail at once when the list is at the top', async () => {
+  source.data.rows = many(100);
+  await start();
+  await button('Settings').hover();
+  source.data.rows = [mailRow(-1), ...source.data.rows];
+  source.tell();
+  await vi.waitFor(() => expect(subjects()[0]).toBe('Subject -1'));
+  await settle();
+  expect(list().scrollTop).toBe(0);
+});
+
+it('says when the open conversation is gone', async () => {
+  await start();
+  row('Subject 0').click();
+  await vi.waitFor(() => expect(reading()).toContain('Lee'));
+  source.data.rows = source.data.rows.slice(1);
+  source.tell({ conversations: ['m0'] });
+  await vi.waitFor(() => expect(reading()).toContain('This conversation is no longer here.'));
+  expect(reading()).toContain('Choose another conversation.');
+});
+
+it('says when a folder or a conversation cannot be read, and tries again', async () => {
+  source.list.mockRejectedValue(new Error('made up'));
+  await render(<App />);
+  await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain('Heron could not read this folder.'));
+  source.list.mockReset();
+  await button('Try again').click();
+  await vi.waitFor(() => expect(row('Subject 0')).toBeDefined());
+  source.conversation.mockRejectedValue(new Error('made up'));
+  row('Subject 0').click();
+  await vi.waitFor(() => expect(reading()).toContain('Heron could not read this conversation.'));
+  source.conversation.mockReset();
+  await button('Try again').click();
+  await vi.waitFor(() => expect(reading()).toContain('Lee'));
+});
+
+it('leaves mail unread when it is opened, and says so once', async () => {
+  source.data.rows = [mailRow(0, { unread: true }), mailRow(1, { unread: true })];
+  await start();
+  row('Subject 0').click();
+  await vi.waitFor(() => expect(reading()).toContain('Heron does not mark mail as read when you open it.'));
+  expect(row('Subject 0').classList.contains('unread')).toBe(true);
+  expect(JSON.parse(localStorage.getItem('heron.settings')!).readNoticeSeen).toBe(true);
+  await button('Close this note').click();
+  expect(reading()).not.toContain('does not mark mail');
+  row('Subject 1').click();
+  await vi.waitFor(() => expect(document.querySelector('.reading-subject')?.textContent).toBe('Subject 1'));
+  expect(reading()).not.toContain('does not mark mail');
+  await start();
+  row('Subject 0').click();
+  await vi.waitFor(() => expect(document.querySelector('.reading-subject')?.textContent).toBe('Subject 0'));
+  expect(reading()).not.toContain('does not mark mail');
+});
+
+it('shows a damaged message, and the name and size of an attachment', async () => {
+  source.conversation.mockImplementation(async () =>
+    mailConversation(mailRow(0), [
+      storedMessage({ id: '1', read: false, damaged: true }),
+      storedMessage({ id: '2', attachments: [{ name: 'plan.pdf', size: 12_288 }] }),
+    ]),
+  );
+  await start();
+  row('Subject 0').click();
+  await vi.waitFor(() => expect(document.querySelector('.attachment')?.textContent).toBe('plan.pdf12 KB'));
+  expect(document.querySelector('.attachment button')).toBeNull();
+  expect(reading()).toContain('This message is damaged on this computer. Heron is getting it from the server again.');
+});
+
+it('lists the other folders of an account, in a part that can be closed', async () => {
+  const long = 'x'.repeat(200);
+  const others = [{ id: 'long', name: long }, ...Array.from({ length: 300 }, (_, number) => ({ id: `f${number}`, name: `Folder ${number}` }))];
+  source.data.accounts = [mailAccount({ others })];
+  await start();
+  const nav = document.querySelector<HTMLElement>('.nav')!;
+  expect(folders()).toEqual(['All accounts', 'Studio', 'Other folders, Studio']);
+  expect(nav.scrollWidth).toBe(nav.clientWidth);
+  expect(nav.querySelector(`[title="${long}"]`)).not.toBeNull();
+  await button('Folder 7').click();
+  await vi.waitFor(() => expect(source.list.mock.lastCall![0]).toEqual({ account: '1', folder: 'other', id: 'f7', name: 'Folder 7' }));
+  expect(document.querySelector('.pane-list .pane-title')!.textContent).toBe('Folder 7, Studio');
+  await button('Other folders').click();
+  expect(folders()).toEqual(['All accounts', 'Studio']);
+});
+
+it('has no accessibility violations with real mail', async () => {
+  source.data.accounts = [mailAccount({ others: [{ id: 'a', name: 'Receipts' }], state: { is: 'syncing', done: 1, total: 2 } })];
+  await start();
+  row('Subject 0').click();
+  await vi.waitFor(() => expect(reading()).toContain('does not mark mail'));
+  // Colors fade in, so wait for them.
+  await new Promise((done) => setTimeout(done, 200));
+  const { violations } = await axe.run(document, { runOnly: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-practice'] });
+  expect(violations.map((next) => `${next.id}: ${next.nodes.map((node) => node.target.join(' ')).slice(0, 3).join(' | ')}`)).toEqual([]);
+});

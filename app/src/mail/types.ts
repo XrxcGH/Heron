@@ -4,8 +4,11 @@ export type Tab = (typeof TABS)[number];
 export const FOLDERS = ['inbox', 'drafts', 'sent', 'archive', 'spam', 'trash'] as const;
 export type Folder = (typeof FOLDERS)[number];
 
-/** A folder of one account, or the same folder of every account together. */
-export type FolderRef = { account: string | 'all'; folder: Folder };
+/** A folder of one account, the same folder of every account together, or another folder or label of one account. */
+export type FolderRef = { account: string | 'all'; folder: Folder } | { account: string; folder: 'other'; id: string; name: string };
+
+/** The key of a folder in the unread counts. */
+export const folderKey = (ref: FolderRef) => (ref.folder === 'other' ? `${ref.account}/other/${ref.id}` : `${ref.account}/${ref.folder}`);
 
 export type Account = { id: string; name: string; address: string };
 export type Person = { name: string; address: string };

@@ -1,4 +1,5 @@
-import type { Account, Folder, FolderRef } from '../mail/types';
+import type { MailAccount } from '../mail/source';
+import { folderKey, type Account, type Folder, type FolderRef } from '../mail/types';
 import type { AccountMarks } from '../mail/marks';
 import { Icon, type IconName } from '../shell/Icon';
 import './nav.css';
@@ -15,20 +16,17 @@ export const FOLDER_NAMES: Record<Folder, string> = {
 const COMBINED = { inbox: 'All inboxes', drafts: 'All drafts', sent: 'All sent', archive: 'All archived' };
 const PER_ACCOUNT: Folder[] = ['inbox', 'drafts', 'sent', 'archive', 'spam', 'trash'];
 
-export function folderTitle({ account, folder }: FolderRef, accounts: Account[]): string {
-  if (account === 'all') return COMBINED[folder as keyof typeof COMBINED];
-  return `${FOLDER_NAMES[folder]}, ${accounts.find((a) => a.id === account)?.name ?? ''}`;
+export function folderTitle(ref: FolderRef, accounts: Account[]): string {
+  if (ref.account === 'all') return COMBINED[ref.folder as keyof typeof COMBINED];
+  return `${ref.folder === 'other' ? ref.name : FOLDER_NAMES[ref.folder]}, ${accounts.find((a) => a.id === ref.account)?.name ?? ''}`;
 }
 
-/** The key of a folder in the unread counts. */
-export const folderKey = ({ account, folder }: FolderRef) => `${account}/${folder}`;
-
 type Props = {
-  accounts: Account[];
+  accounts: MailAccount[];
   marks: AccountMarks;
   current: FolderRef;
   unread: Map<string, number>;
-  /** The ids of the accounts whose folders are put away. */
+  /** The ids of the accounts whose folders are put away, and `id/other` for their other folders. */
   closed: string[];
   onClosedChange(closed: string[]): void;
   onSelect(folder: FolderRef): void;
@@ -41,8 +39,8 @@ export function Navigation({ accounts, marks, current, unread, closed, onClosedC
     return (
       <li key={folderKey(ref)}>
         <button type="button" className="nav-item" aria-current={here ? 'page' : undefined} onClick={() => onSelect(ref)}>
-          <Icon name={ref.folder} />
-          <span className="cut" title={name}>{name}</span>
+          <Icon name={ref.folder === 'other' ? 'archive' : ref.folder} />
+          <span className="cut" dir="auto" title={name}>{name}</span>
           {count > 0 && (
             <span className="nav-count">
               {count.toLocaleString('en-US')}
@@ -78,6 +76,8 @@ export function Navigation({ accounts, marks, current, unread, closed, onClosedC
         </ul>
         {accounts.map((account) => {
           const open = !closed.includes(account.id);
+          const others = `${account.id}/other`;
+          const toggle = (key: string) => onClosedChange(closed.includes(key) ? closed.filter((id) => id !== key) : [...closed, key]);
           return (
             <div key={account.id}>
               <h3 className="nav-account">
@@ -85,7 +85,7 @@ export function Navigation({ accounts, marks, current, unread, closed, onClosedC
                   type="button"
                   aria-expanded={open}
                   title={account.address}
-                  onClick={() => onClosedChange(open ? [...closed, account.id] : closed.filter((id) => id !== account.id))}
+                  onClick={() => toggle(account.id)}
                 >
                   <Icon name="chevron" />
                   <span className="tile" style={marks[account.id]!.style} aria-hidden="true">
@@ -95,6 +95,17 @@ export function Navigation({ accounts, marks, current, unread, closed, onClosedC
                 </button>
               </h3>
               {open && <ul aria-label={account.name}>{PER_ACCOUNT.map((folder) => item({ account: account.id, folder }, FOLDER_NAMES[folder]))}</ul>}
+              {open && account.others.length > 0 && (
+                <div className="nav-others">
+                  <button type="button" className="nav-item" aria-expanded={!closed.includes(others)} onClick={() => toggle(others)}>
+                    <Icon name="chevron" />
+                    <span className="cut">Other folders</span>
+                  </button>
+                  {!closed.includes(others) && (
+                    <ul aria-label={`Other folders, ${account.name}`}>{account.others.map(({ id, name }) => item({ account: account.id, folder: 'other', id, name }, name))}</ul>
+                  )}
+                </div>
+              )}
             </div>
           );
         })}

@@ -41,10 +41,12 @@
   color: var(--text);
   font-weight: 600;
 }
-.nav-account .icon {
+.nav-account .icon,
+.nav-item[aria-expanded] .icon {
   transition: transform var(--dur-fast) var(--ease);
 }
-.nav-account button[aria-expanded='true'] .icon {
+.nav-account button[aria-expanded='true'] .icon,
+.nav-item[aria-expanded='true'] .icon {
   transform: rotate(90deg);
 }
 .nav-item:hover:not([aria-disabled='true'], [aria-current]),
@@ -69,4 +71,7 @@
   margin-left: auto;
   font-size: var(--t-hint);
   font-variant-numeric: tabular-nums;
+}
+.nav-others ul {
+  padding-left: var(--space-4);
 }

@@ -1,7 +1,9 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import type { Conversation } from '../mail/types';
 import { page } from 'vitest/browser';
 import { render, unmount } from '../test/render';
+import { storedMessage } from '../mail/made';
+import type { Frames } from './frames';
 import { ReadingPane } from './ReadingPane';
 
 afterEach(unmount);
@@ -41,4 +43,12 @@ it('shows words for a missing subject, and the address for a missing name', asyn
   expect(document.querySelector('.reading-subject')!.textContent).toBe('No subject');
   expect(document.querySelector('.message-from')!.textContent).toBe('ana@example.com');
   expect(document.querySelector('.message-to')!.textContent).toContain('to ana@example.com');
+});
+
+it('asks for a stored message by its id', async () => {
+  const show = vi.fn<Frames['show']>(() => new Promise(() => {}));
+  const frames: Frames = { show, hide: () => {}, open: () => {}, onQuestion: () => () => {} };
+  const stored = { id: '1', accountId: '1', subject: 'Hello', messages: [storedMessage({ id: '7' })] };
+  await render(<ReadingPane account={account} conversation={stored} unreadIds={[]} frames={frames} askPictures={false} />);
+  expect(show.mock.lastCall![0]).toEqual({ id: '7' });
 });

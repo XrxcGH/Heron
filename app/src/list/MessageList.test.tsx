@@ -4,9 +4,11 @@ import { useState } from 'react';
 import { sampleMail } from '../mail/sample';
 import type { AccountMarks } from '../mail/marks';
 import type { Conversation } from '../mail/types';
+import { rowOf } from '../mail/source';
 import type { Density } from '../settings/settings';
 import { render, settle, unmount } from '../test/render';
 import { MessageList } from './MessageList';
+import { useRows } from './rows';
 
 const NOW = Date.UTC(2026, 11, 28, 15);
 let mail: Conversation[];
@@ -21,11 +23,24 @@ function Harness({ first = null, width = 400, textSize = 100, accounts = {}, edg
   const [shown, changeShown] = useState(mail);
   setDensity = changeDensity;
   setShown = changeShown;
+  const rows = useRows(
+    (from, count, keep) => ({
+      total: shown.length,
+      rows: shown.slice(from, from + count).map((conversation) => rowOf(conversation, false)),
+      at: keep.map((id) => {
+        const index = shown.findIndex((conversation) => conversation.id === id);
+        return index < 0 ? null : index;
+      }),
+    }),
+    [shown],
+    selected,
+  );
   return (
     <div style={{ display: 'flex', width, height: 600 }}>
       <MessageList
         label="Test"
-        conversations={shown}
+        list={rows}
+        outgoing={false}
         selectedId={selected}
         density={density}
         textSize={textSize}
@@ -33,7 +48,6 @@ function Harness({ first = null, width = 400, textSize = 100, accounts = {}, edg
         wide={false}
         now={NOW}
         accounts={accounts}
-        isUnread={() => false}
         justRead={null}
         onSelect={setSelected}
         onOpen={() => {}}
