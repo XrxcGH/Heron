@@ -7,7 +7,7 @@
 use super::{Auth, Connector, Imap, ImapError};
 use crate::setup::{Login, Security, Server};
 use base64::{prelude::BASE64_STANDARD, Engine};
-use rustls::{pki_types::CertificateDer, ClientConfig, RootCertStore, ServerConfig};
+use rustls::{pki_types::CertificateDer, ServerConfig};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard},
@@ -217,14 +217,7 @@ impl MadeUp {
 
     /// Trusts the certificate of this server, and no other.
     pub fn connector(&self) -> Connector {
-        let mut roots = RootCertStore::empty();
-        roots.add(self.root.clone()).unwrap();
-        let config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        Connector::new(Arc::new(config).into())
+        Connector::trusting(&self.root)
     }
 
     pub async fn connect(&self) -> Result<Imap, ImapError> {

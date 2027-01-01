@@ -98,6 +98,22 @@ impl Connector {
         Connector { tls, round: ROUND }
     }
 
+    /// Trusts this certificate, in DER, and no other. For tests with a server that made its own.
+    #[cfg(any(test, feature = "made-up-server"))]
+    pub fn trusting(root: &[u8]) -> Connector {
+        use rustls::{pki_types::CertificateDer, ClientConfig, RootCertStore};
+        let mut roots = RootCertStore::empty();
+        let root = CertificateDer::from(root.to_vec());
+        roots.add(root).expect("the certificate can be read");
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("the provider has the default versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Connector::new(std::sync::Arc::new(config).into())
+    }
+
     /// For tests, which cannot wait a whole round.
     #[cfg(any(test, feature = "made-up-server"))]
     pub fn with_round(self, round: Duration) -> Connector {
