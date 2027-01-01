@@ -6,6 +6,9 @@ import { SETTINGS_KEY } from './limits.mjs';
 const settle = (page) =>
   page.evaluate(async () => {
     await document.fonts.ready;
+    // A message has no height until its frame says it, and then everything below it moves.
+    const end = performance.now() + 5000;
+    while (performance.now() < end && [...document.querySelectorAll('iframe')].some((frame) => !frame.clientHeight)) await new Promise(requestAnimationFrame);
     const running = document.getAnimations().filter((a) => a.effect?.getTiming().iterations !== Infinity);
     await Promise.race([Promise.allSettled(running.map((a) => a.finished)), new Promise((done) => setTimeout(done, 1000))]);
     await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
@@ -42,7 +45,7 @@ function standIn(document_) {
       return calls.length - 1;
     },
     async invoke(command, values) {
-      if (command === 'show_message') return { id: ++id, address: document_, links: ['https://example.net/plan'], waiting: !values.pictures, plain: false };
+      if (command === 'show_message') return { id: ++id, address: document_, links: ['https://example.net/plan'], waiting: !values.pictures, plain: false, inside: [] };
       if (command === 'choose_updates') return { is: 'unknown' };
       // What a state wants instead: an answer, or 'waits' or 'fails'.
       const wanted = JSON.parse(sessionStorage.getItem('ui-audit-accounts') ?? '{}');
