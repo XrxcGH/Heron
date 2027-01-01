@@ -2,7 +2,7 @@
 
 use crate::{
     files::{delete_message, intact},
-    sync::forget_server,
+    sync::{forget_server, listed_once},
     KeyStore, MailError, Secret, Store,
 };
 use rusqlite::{params, OptionalExtension};
@@ -203,9 +203,9 @@ impl Store {
             .query_map(params![uid, most as i64], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         let mut files: Vec<String> = vec![];
-        for &id in &ids {
-            delete_message(&work, id, &mut files)?;
-        }
+        listed_once(&work, || {
+            ids.iter().try_for_each(|&id| delete_message(&work, id, &mut files))
+        })?;
         intact(&work)?;
         work.commit()?;
         self.delete_files(files)?;

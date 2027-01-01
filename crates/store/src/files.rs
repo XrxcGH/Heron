@@ -2,7 +2,7 @@
 
 use crate::{
     is_damage, patiently,
-    sync::{numbered, set_labels, syncing},
+    sync::{listed_once, numbered, set_labels, syncing},
     KeyError, Secret, Store,
 };
 use aws_lc_rs::aead::{Aad, Nonce, RandomizedNonceKey, AES_256_GCM, NONCE_LEN};
@@ -115,12 +115,15 @@ const BY_MESSAGE_ID: &str =
 const PLACES: &str = "SELECT folder_id, uid_validity, server_uid FROM place CROSS JOIN folder ON folder.id = folder_id
     WHERE message_id = ?1 AND server_uid IS NOT NULL ORDER BY place.id";
 
-/// Messages that had this Message-ID, sender, date, and size before the folder was numbered again. Two are enough to know
-/// that the match is not clear. The copy of a message from a mailing list has more headers, and so another size.
+/// Messages that had this Message-ID, sender, date, size, and subject before the folder was numbered again. Two are
+/// enough to know that the match is not clear. The copy of a message from a mailing list has more headers, and so another
+/// size.
+// shortcut: a message with all five the same and other text is still taken for the old one, and its text is not stored.
+// Compare a digest of the content when a server sends such messages.
 const RENUMBERED: &str = "SELECT message.id FROM message CROSS JOIN renumbered
     ON renumbered.folder_id = ?1 AND renumbered.message_id = message.id
     WHERE message.account_id = ?2 AND message.message_id = ?3 AND sender_address = ?4 AND sent IS ?5
-      AND size = ?6 LIMIT 2";
+      AND size = ?6 AND subject = ?7 LIMIT 2";
 
 impl Store {
     /// Stores a message with its attachments, its place, and in Gmail its labels, and finds its conversation. Returns
@@ -169,7 +172,8 @@ impl Store {
                 "DELETE FROM refused WHERE folder_id = ?1 AND server_uid = ?2",
                 params![place.folder, place.server_uid],
             )?;
-            if gmail {
+            // Folders beside All Mail give no labels, so none from there takes away what All Mail said.
+            if gmail && (!labels.is_empty() || keeps_labels(&work, place.folder)?) {
                 set_labels(&work, arrived.account, id, labels)?;
             }
             intact(&work)?;
@@ -233,7 +237,8 @@ impl Store {
                     message_id,
                     message.sender_address,
                     message.sent,
-                    size(&message.stored) as i64
+                    size(&message.stored) as i64,
+                    message.subject
                 ],
                 |row| row.get(0),
             )?
@@ -599,13 +604,16 @@ fn insert(work: &Transaction, message: &Parsed, arrived: Arrived) -> Result<i64,
         }
         Placement::Existing(id) => id,
         Placement::Join { keep, others } => {
-            for other in others {
-                work.execute(
-                    "UPDATE message SET conversation_id = ?1, changed = unixepoch() WHERE conversation_id = ?2",
-                    [keep, other],
-                )?;
-                work.execute("DELETE FROM conversation WHERE id = ?1", [other])?;
-            }
+            listed_once(work, || {
+                for other in others {
+                    work.execute(
+                        "UPDATE message SET conversation_id = ?1, changed = unixepoch() WHERE conversation_id = ?2",
+                        [keep, other],
+                    )?;
+                    work.execute("DELETE FROM conversation WHERE id = ?1", [other])?;
+                }
+                Ok::<_, MailError>(())
+            })?;
             keep
         }
     };
@@ -699,6 +707,12 @@ fn insert_text(work: &Transaction, id: i64, message: &Parsed, files: &Files) -> 
         }
     }
     Ok(old)
+}
+
+/// Whether a message from the folder comes with all its labels, as those of Gmail do that has All Mail.
+fn keeps_labels(db: &Connection, folder: i64) -> rusqlite::Result<bool> {
+    let sql = "SELECT coalesce(role, '') IN ('all', 'spam', 'trash') FROM folder WHERE id = ?1";
+    db.query_row(sql, [folder], |row| row.get(0))
 }
 
 fn insert_place(db: &Connection, message: i64, arrived: Arrived) -> rusqlite::Result<()> {

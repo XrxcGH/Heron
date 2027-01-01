@@ -379,7 +379,9 @@ impl Store {
             return Ok(vec![]);
         };
         let sql = if account.labels {
-            "SELECT uid, name FROM label WHERE account_id = ?1 AND name NOT LIKE '\\%'"
+            // Only those that show something.
+            "SELECT uid, name FROM label WHERE account_id = ?1 AND name NOT LIKE '\\%'
+               AND EXISTS (SELECT 1 FROM listing WHERE account_id = ?1 AND box = label.uid)"
         } else {
             "SELECT uid, path FROM folder WHERE account_id = ?1 AND role IS NULL"
         };
@@ -471,8 +473,11 @@ impl Store {
 
     /// The accounts of a view, without those that are being removed.
     fn shown(&self, only: Option<&str>) -> Result<Vec<Shown>, MailError> {
+        // While All Mail is hidden or shown again, there is also an inbox until that sync ends. The one that was there
+        // first has all the mail.
         let sql = "SELECT id, uid, kind = 'gmail'
-               AND EXISTS (SELECT 1 FROM folder WHERE account_id = account.id AND role = 'all')
+               AND EXISTS (SELECT 1 FROM folder AS every WHERE account_id = account.id AND role = 'all'
+                 AND NOT EXISTS (SELECT 1 FROM folder WHERE account_id = account.id AND role = 'inbox' AND id < every.id))
              FROM account WHERE NOT removing AND (?1 IS NULL OR uid = ?1) ORDER BY position, id";
         let accounts = self
             .db
@@ -492,17 +497,17 @@ impl Store {
     /// The messages of a conversation that show, oldest first.
     fn members(&self, conversation: i64, junk: &str) -> Result<Vec<Member>, MailError> {
         let sql = "SELECT id, uid, sender_name, sender_address, subject, preview, received,
-               EXISTS (SELECT 1 FROM place WHERE message_id = message.id AND seen = 0),
-               EXISTS (SELECT 1 FROM place WHERE message_id = message.id AND flagged = 1),
+               EXISTS (SELECT 1 FROM held WHERE message_id = message.id AND seen = 0),
+               EXISTS (SELECT 1 FROM held WHERE message_id = message.id AND flagged = 1),
                EXISTS (SELECT 1 FROM part JOIN attachment ON part_id = part.id WHERE part.message_id = message.id
                  AND (content_id IS NULL OR type NOT LIKE 'image/%')),
-               EXISTS (SELECT 1 FROM place JOIN folder ON folder.id = folder_id
+               EXISTS (SELECT 1 FROM held JOIN folder ON folder.id = folder_id
                  WHERE message_id = message.id AND role = 'spam'),
                EXISTS (SELECT 1 FROM damaged WHERE damaged.message_id = message.id), cut_off
              FROM message WHERE conversation_id = ?1
-               AND EXISTS (SELECT 1 FROM place JOIN folder ON folder.id = folder_id WHERE message_id = message.id
+               AND EXISTS (SELECT 1 FROM held JOIN folder ON folder.id = folder_id WHERE message_id = message.id
                  AND (coalesce(role, '') NOT IN ('spam', 'trash') OR role = ?2))
-             ORDER BY received, id";
+             ORDER BY received, sent, id";
         // shortcut: a picture with a Content-ID that the text does not show counts as no file. Save at arrival what the
         // text shows when people miss the sign.
         let members = self
@@ -665,7 +670,7 @@ fn addresses(headers: &[u8], field: &str, most: usize) -> Vec<Person> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Arrived, MemoryKeys, Place, UPGRADES};
+    use crate::{Arrived, Flags, MemoryKeys, Place, UPGRADES};
     use std::time::{Duration, Instant};
 
     /// `work` has a server with folders, `home` is Gmail with All Mail, and `hidden` is Gmail without it.
@@ -1004,28 +1009,36 @@ mod tests {
         assert!(addresses(headers, "cc", 10).is_empty());
     }
 
+    /// That what the triggers kept is what is there when all is listed again. Returns how many rows.
+    fn check(store: &Store) -> usize {
+        let read = |sql: &str| -> Vec<String> {
+            let mut found = store.db.prepare(sql).unwrap();
+            let rows = found.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let kept = read(
+            "SELECT concat_ws(' ', account_id, box, conversation_id, newest, message_id, unread, copy) FROM listing
+             ORDER BY 1",
+        );
+        let fresh = read(
+            "WITH one AS (SELECT conversation_id, account_id, box, message_id, max(received) AS received,
+               max(sent) AS sent, max(unread) AS unread FROM boxed GROUP BY conversation_id, box, message_id),
+             keyed AS (SELECT *, (SELECT copy FROM copy_key WHERE copy_key.message_id = one.message_id) AS key,
+               row_number() OVER (PARTITION BY conversation_id, box
+                 ORDER BY received DESC, sent DESC, message_id DESC) AS n FROM one)
+             SELECT concat_ws(' ', account_id, box, conversation_id, max(received),
+               max(iif(n = 1, message_id, NULL)), max(unread),
+               iif(count(*) <= 20 AND count(key) = count(*), group_concat(key, '' ORDER BY key), NULL))
+             FROM keyed GROUP BY conversation_id, box ORDER BY 1",
+        );
+        assert_eq!(kept, fresh);
+        assert_eq!(read("SELECT CAST(conversation_id AS TEXT) FROM later"), [""; 0]);
+        kept.len()
+    }
+
     #[test]
     fn the_lists_follow_every_change() {
         let (_dir, mut store) = store();
-        // What the triggers kept, and what is there when all is listed again.
-        let check = |store: &Store| {
-            let read = |sql: &str| -> Vec<String> {
-                let mut found = store.db.prepare(sql).unwrap();
-                let rows = found.query_map([], |row| row.get(0)).unwrap();
-                rows.collect::<Result<_, _>>().unwrap()
-            };
-            let kept = read(
-                "SELECT concat_ws(' ', account_id, box, conversation_id, newest, unread, copy) FROM listing ORDER BY 1",
-            );
-            let fresh = read(
-                "SELECT concat_ws(' ', account_id, box, conversation_id, newest, unread,
-                   (SELECT copy FROM copy_key WHERE copy_key.message_id = found.message_id))
-                 FROM (SELECT account_id, box, conversation_id, max(received) AS newest, message_id,
-                   sum(unread) > 0 AS unread FROM boxed GROUP BY conversation_id, box) AS found ORDER BY 1",
-            );
-            assert_eq!(kept, fresh);
-            kept.len()
-        };
         let a = add(&mut store, 1, 0, &raw("a", ""), 10, false);
         add(&mut store, 1, 0, &raw("b", ""), 20, true);
         assert_eq!(check(&store), 2);
@@ -1182,6 +1195,283 @@ mod tests {
         let left = seen(&store);
         assert_eq!(left.len(), 4);
         assert_eq!(left[1], row("Both", "home", &["hidden"], false));
+    }
+
+    /// With a sender and a date, so that it can be the same as a message in another account.
+    fn dated(id: &str, subject: &str, more: &str) -> String {
+        let head = "From: Ana <ana@example.com>\r\nDate: Mon, 5 Jan 2026 10:00:00 +0000\r\n";
+        raw(id, &format!("{head}Subject: {subject}\r\n{more}"))
+    }
+
+    #[test]
+    fn two_conversations_are_one_row_only_when_nothing_is_hidden() {
+        let (_dir, mut store) = store();
+        let total = |store: &Store| {
+            check(store);
+            rows(store, None, Folder::Inbox).len()
+        };
+        let reply = |id: &str| dated(id, "Plan", "In-Reply-To: <x@example.com>\r\n");
+        // Only the other account has X. Both have Y, the newest.
+        add(&mut store, 1, 0, &reply("y"), 20, true);
+        let x = add(&mut store, 21, 1, &dated("x", "Plan", ""), 10, false);
+        add(&mut store, 21, 1, &reply("y"), 20, true);
+        assert_eq!(total(&store), 2);
+        // Now both have both, in whatever order they came.
+        add(&mut store, 1, 0, &dated("x", "Plan", ""), 10, true);
+        assert_eq!(total(&store), 1);
+        assert!(rows(&store, None, Folder::Inbox)[0].unread);
+
+        // A change to an older message counts too: a second one like it, and that one going again.
+        let double = add(&mut store, 5, 0, &dated("x", "Plan", ""), 10, true);
+        assert_eq!(total(&store), 2);
+        store.db.execute("DELETE FROM message WHERE id = ?1", [double]).unwrap();
+        assert_eq!(total(&store), 1);
+        store.db.execute("DELETE FROM message WHERE id = ?1", [x]).unwrap();
+        assert_eq!(total(&store), 2);
+        add(&mut store, 21, 1, &dated("x", "Plan", ""), 10, false);
+        assert_eq!(total(&store), 1);
+
+        // Up to 20 messages are compared, and no more.
+        for n in 3..=21 {
+            add(&mut store, 1, 0, &reply(&format!("n{n}")), 20 + n, true);
+            add(&mut store, 21, 1, &reply(&format!("n{n}")), 20 + n, true);
+            assert_eq!(total(&store), if n <= 20 { 1 } else { 2 }, "{n}");
+        }
+    }
+
+    #[test]
+    fn messages_with_another_subject_are_not_one() {
+        let (_dir, mut store) = store();
+        add(&mut store, 1, 0, &dated("a", "Invoice for Studio", ""), 10, true);
+        add(&mut store, 21, 1, &dated("a", "Invoice for Home", ""), 10, true);
+        assert_eq!(rows(&store, None, Folder::Inbox).len(), 2);
+    }
+
+    #[test]
+    fn messages_of_one_second_are_in_the_order_they_were_sent() {
+        let (_dir, mut store) = store();
+        let mail = |id: &str, second: u8| {
+            let date = format!("Date: Mon, 5 Jan 2026 10:00:0{second} +0000\r\n");
+            raw(id, &format!("{date}In-Reply-To: <first@example.com>\r\n"))
+        };
+        add(&mut store, 1, 0, &mail("late", 2), 10, true);
+        add(&mut store, 1, 0, &mail("early", 1), 10, true);
+        let row = rows(&store, None, Folder::Inbox).remove(0);
+        assert_eq!(row.preview, "Hello late");
+        let shown = store.conversation(&row.id, &Folder::Inbox).unwrap().unwrap();
+        let previews: Vec<&str> = shown.messages.iter().map(|one| one.preview.as_str()).collect();
+        assert_eq!(previews, ["Hello early", "Hello late"]);
+        check(&store);
+    }
+
+    #[test]
+    fn mail_of_a_renumbered_folder_shows_until_it_is_found_or_removed() {
+        let (_dir, mut store) = store();
+        let reply = raw("b", "In-Reply-To: <a@example.com>\r\n");
+        add(&mut store, 1, 0, &raw("a", "Subject: Kept\r\n"), 10, false);
+        add(&mut store, 1, 0, &reply, 20, true);
+        add(&mut store, 5, 0, &raw("c", "Subject: Filed\r\n"), 30, false);
+        let gmail = add(&mut store, 11, 1, &raw("g", "Subject: Gmail\r\n"), 40, false);
+        label(&store, gmail, 1);
+        label(&store, gmail, 4);
+        store
+            .db
+            .execute("UPDATE place SET flagged = 1 WHERE message_id = 1", [])
+            .unwrap();
+        let seen = |store: &Store| {
+            check(store);
+            let found = rows(store, None, Folder::Inbox);
+            let found = found
+                .into_iter()
+                .map(|row| (row.subject, row.count, row.unread, row.starred));
+            (found.collect::<Vec<_>>(), store.unread_counts().unwrap())
+        };
+        let before = seen(&store);
+        assert_eq!(before.0.len(), 2);
+
+        for folder in [1, 5, 11] {
+            assert!(store.set_uid_validity(folder, 5).unwrap());
+        }
+        assert_eq!(seen(&store), before);
+        assert_eq!(
+            subjects(&store, Some("home"), Folder::Other("travel".into())),
+            ["Gmail"]
+        );
+        // Another server for the Gmail account keeps the labels too, until Gmail gives them again.
+        crate::sync::forget_server(&store.db, 2).unwrap();
+        assert_eq!(seen(&store), before);
+
+        // Found again under a new number, it is not there twice.
+        let arrived = Arrived {
+            account: 1,
+            received: 10,
+            gmail: None,
+            uid_validity: Some(5),
+            place: Place {
+                folder: 1,
+                server_uid: Some(100),
+                seen: false,
+                flagged: true,
+                answered: false,
+            },
+        };
+        let again = parse(raw("a", "Subject: Kept\r\n").as_bytes());
+        assert_eq!(store.add_message(&again, arrived, &[]).unwrap(), 1);
+        assert_eq!(seen(&store), before);
+
+        // The rest of the folder was not found, and a folder that is gone takes its mail along.
+        while store.finish_renumbering(1, 10).unwrap() > 0 {}
+        check(&store);
+        assert_eq!(rows(&store, Some("work"), Folder::Inbox)[0].count, 1);
+        store.set_folders(1, &[("INBOX", Some("inbox"))]).unwrap();
+        check(&store);
+        assert!(rows(&store, Some("work"), Folder::Other("projects".into())).is_empty());
+
+        for account in ["work", "home"] {
+            store.begin_removing(account).unwrap();
+            while store.remove_messages(account, 10).unwrap() > 0 {}
+            store.remove_account(account, &MemoryKeys::default()).unwrap();
+        }
+        assert_eq!(check(&store), 0);
+        let left = "SELECT count(*) FROM renumbered";
+        assert_eq!(store.db.query_row(left, [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn gmail_keeps_its_labels_while_all_mail_is_hidden_or_shown_again() {
+        let (_dir, mut store) = store();
+        let mail = raw("a", "Subject: Both\r\n");
+        let id = add(&mut store, 11, 1, &mail, 10, true);
+        label(&store, id, 1);
+
+        // All Mail is hidden now, so there is an inbox too, and the message comes from there without labels.
+        let sql = "INSERT INTO folder (id, uid, account_id, path, role) VALUES (30, 'in', 2, 'INBOX', 'inbox')";
+        store.db.execute(sql, []).unwrap();
+        let arrived = Arrived {
+            account: 2,
+            received: 10,
+            gmail: Some((1, 1)),
+            uid_validity: None,
+            place: Place {
+                folder: 30,
+                server_uid: Some(1),
+                seen: true,
+                flagged: false,
+                answered: false,
+            },
+        };
+        assert_eq!(store.add_message(&parse(mail.as_bytes()), arrived, &[]).unwrap(), id);
+        assert_eq!(subjects(&store, Some("home"), Folder::Inbox), ["Both"]);
+        assert!(subjects(&store, Some("home"), Folder::Archive).is_empty());
+
+        // The other way around, the inbox was there first and has all the mail.
+        let sql = "UPDATE folder SET id = 10 WHERE id = 30";
+        store
+            .db
+            .execute_batch("DELETE FROM place WHERE folder_id = 30")
+            .unwrap();
+        store.db.execute(sql, []).unwrap();
+        add(&mut store, 10, 2, &raw("b", "Subject: Folder\r\n"), 20, true);
+        assert_eq!(subjects(&store, Some("home"), Folder::Inbox), ["Folder"]);
+    }
+
+    #[test]
+    fn a_label_that_is_used_again_is_the_same_folder() {
+        let (_dir, mut store) = store();
+        let id = add(&mut store, 11, 1, &raw("a", "Subject: Trip\r\n"), 10, true);
+        let set = |store: &Store, names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+            crate::sync::set_labels(&store.db, 2, id, &names).unwrap();
+        };
+        let travel = Folder::Other("travel".into());
+        set(&store, &["Travel"]);
+        assert_eq!(subjects(&store, Some("home"), travel.clone()), ["Trip"]);
+        set(&store, &[]);
+        assert!(store.other_folders("home").unwrap().is_empty());
+        set(&store, &["Travel"]);
+        assert_eq!(store.other_folders("home").unwrap()[0].id, "travel");
+        assert_eq!(subjects(&store, Some("home"), travel), ["Trip"]);
+    }
+
+    /// Far above what a slow computer needs, and far below what listing a message once for each one like it takes.
+    const LIMIT_3000: Duration = Duration::from_secs(600);
+
+    /// Stores the same message again and again, as a mail loop does, and then removes all, each within `limit`.
+    fn same_message_many_times(count: u32, limit: Duration) {
+        let (_dir, mut store) = store();
+        // Without waiting for the disk, which would be most of the time on a slow computer.
+        store.db.execute_batch("PRAGMA synchronous = OFF").unwrap();
+        store.set_uid_validity(1, 5).unwrap();
+        let mail = parse(dated("a", "Again", "").as_bytes());
+        let start = Instant::now();
+        for number in 1..=count {
+            let arrived = Arrived {
+                account: 1,
+                received: 10,
+                gmail: None,
+                uid_validity: Some(5),
+                place: Place {
+                    folder: 1,
+                    server_uid: Some(number),
+                    seen: false,
+                    flagged: false,
+                    answered: false,
+                },
+            };
+            store.add_message(&mail, arrived, &[]).unwrap();
+            assert!(start.elapsed() < limit, "{number} arrived in {:?}", start.elapsed());
+        }
+        assert_eq!(rows(&store, None, Folder::Inbox)[0].count, count as usize);
+        check(&store);
+        let numbers: Vec<u32> = (1..=count).collect();
+        let start = Instant::now();
+        assert_eq!(store.remove_numbers(1, 5, &numbers).unwrap(), numbers.len());
+        assert!(start.elapsed() < limit, "removed in {:?}", start.elapsed());
+        assert_eq!(check(&store), 0);
+    }
+
+    #[test]
+    fn many_identical_messages_do_not_freeze_the_store() {
+        same_message_many_times(300, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn thousands_of_identical_messages_arrive_and_go() {
+        same_message_many_times(3000, LIMIT_3000);
+    }
+
+    /// Lists the conversation once for each change would take minutes.
+    #[test]
+    fn a_long_conversation_is_marked_read_fast() {
+        let (_dir, mut store) = store();
+        store.set_uid_validity(1, 5).unwrap();
+        let work = store.db.unchecked_transaction().unwrap();
+        // Listed once at the end, which fills the database much faster.
+        crate::sync::listed_once(&work, || {
+            work.execute_batch(
+                "CREATE TEMP TABLE n AS
+                   WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) SELECT i FROM n;
+                 INSERT INTO conversation (id, account_id) VALUES (1, 1);
+                 INSERT INTO message (id, account_id, conversation_id, received, sender_name, sender_address, subject,
+                   preview, size, headers) SELECT i, 1, 1, i, 'Ana', 'ana@example.com', 's', 'p', 1, x'' FROM n;
+                 INSERT INTO place (account_id, folder_id, server_uid, message_id, received, seen, flagged, answered)
+                   SELECT 1, 1, i, i, i, 0, 0, 0 FROM n;",
+            )
+        })
+        .unwrap();
+        work.commit().unwrap();
+        assert!(rows(&store, None, Folder::Inbox)[0].unread);
+        let read = Flags {
+            seen: true,
+            flagged: false,
+            answered: false,
+        };
+        let flags: Vec<(u32, Flags)> = (1..=2000).map(|number| (number, read)).collect();
+        let start = Instant::now();
+        assert_eq!(store.set_flags(1, 5, &flags).unwrap().len(), 2000);
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        assert!(!rows(&store, None, Folder::Inbox)[0].unread);
+        check(&store);
     }
 
     #[test]
