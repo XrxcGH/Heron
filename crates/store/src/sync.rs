@@ -75,12 +75,14 @@ pub(crate) fn numbered(db: &Connection, folder: i64, uid_validity: Option<u32>) 
     Ok(account)
 }
 
-/// Gives a message these labels and no others.
-pub(crate) fn set_labels(db: &Connection, account: i64, message: i64, labels: &[String]) -> rusqlite::Result<()> {
+/// Gives a message these labels and no others. Returns whether they changed.
+pub(crate) fn set_labels(db: &Connection, account: i64, message: i64, labels: &[String]) -> rusqlite::Result<bool> {
     let old: Vec<(i64, String)> = db
         .prepare_cached("SELECT id, name FROM message_label JOIN label ON label.id = label_id WHERE message_id = ?1")?
         .query_map([message], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
+    let changed = labels.iter().any(|name| !old.iter().any(|(_, had)| had == name))
+        || old.iter().any(|(_, had)| !labels.contains(had));
     for name in labels {
         db.prepare_cached(
             "INSERT INTO label (account_id, name) VALUES (?1, ?2) ON CONFLICT (account_id, name) DO NOTHING",
@@ -103,7 +105,7 @@ pub(crate) fn set_labels(db: &Connection, account: i64, message: i64, labels: &[
             .execute([label])?;
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Deletes a message that is in no folder, and does not wait to be found again after a renumbering.
@@ -249,18 +251,20 @@ impl Store {
         Ok(numbers)
     }
 
-    /// Returns how many places changed. Numbers that are not stored are left alone.
-    pub fn set_flags(&mut self, folder: i64, uid_validity: u32, flags: &[(u32, Flags)]) -> Result<usize, MailError> {
+    /// Returns the numbers whose flags changed. Numbers that are not stored are left alone.
+    pub fn set_flags(&mut self, folder: i64, uid_validity: u32, flags: &[(u32, Flags)]) -> Result<Vec<u32>, MailError> {
         let work = self.db.transaction()?;
         numbered(&work, folder, Some(uid_validity))?;
-        let mut changed = 0;
+        let mut changed = vec![];
         {
             let mut update = work.prepare(
                 "UPDATE place SET seen = ?3, flagged = ?4, answered = ?5
                  WHERE folder_id = ?1 AND server_uid = ?2 AND (seen, flagged, answered) IS NOT (?3, ?4, ?5)",
             )?;
             for (number, now) in flags {
-                changed += update.execute(params![folder, number, now.seen, now.flagged, now.answered])?;
+                if update.execute(params![folder, number, now.seen, now.flagged, now.answered])? > 0 {
+                    changed.push(*number);
+                }
             }
         }
         intact(&work)?;
@@ -268,24 +272,46 @@ impl Store {
         Ok(changed)
     }
 
-    /// Gives each of these Gmail messages its labels on the server, and no others.
+    /// Gives each of these Gmail messages its labels on the server, and no others. Returns the numbers whose labels
+    /// changed.
     pub fn set_labels(
         &mut self,
         folder: i64,
         uid_validity: u32,
         labels: &[(u32, Vec<String>)],
-    ) -> Result<(), MailError> {
+    ) -> Result<Vec<u32>, MailError> {
         let work = self.db.transaction()?;
         let account = numbered(&work, folder, Some(uid_validity))?;
+        let mut changed = vec![];
         for (number, names) in labels {
             let sql = "SELECT message_id FROM place WHERE folder_id = ?1 AND server_uid = ?2";
             let message = work.query_row(sql, params![folder, number], |row| row.get(0));
             if let Some(message) = message.optional()? {
-                set_labels(&work, account, message, names)?;
+                if set_labels(&work, account, message, names)? {
+                    changed.push(*number);
+                }
             }
         }
         intact(&work)?;
-        Ok(work.commit()?)
+        work.commit()?;
+        Ok(changed)
+    }
+
+    /// The uids of the conversations with a message at one of these numbers, which the window knows them by.
+    pub fn conversations_at(&self, folder: i64, uid_validity: u32, numbers: &[u32]) -> Result<Vec<String>, MailError> {
+        numbered(&self.db, folder, Some(uid_validity))?;
+        let mut find = self.db.prepare_cached(
+            "SELECT conversation.uid FROM place CROSS JOIN message ON message.id = place.message_id
+             JOIN conversation ON conversation.id = message.conversation_id
+             WHERE place.folder_id = ?1 AND place.server_uid = ?2",
+        )?;
+        let mut found = vec![];
+        for number in numbers {
+            let uid = find.query_row(params![folder, number], |row| row.get(0));
+            found.extend(uid.optional()?);
+        }
+        intact(&self.db)?;
+        Ok(found)
     }
 
     /// The server no longer has these numbers. A message that is then in no folder is deleted with its files. One that
@@ -538,8 +564,8 @@ mod tests {
             flagged: false,
             answered: false,
         };
-        assert_eq!(store.set_flags(1, 7, &[(2, read), (9, read)]).unwrap(), 1);
-        assert_eq!(store.set_flags(1, 7, &[(2, read)]).unwrap(), 0);
+        assert_eq!(store.set_flags(1, 7, &[(2, read), (9, read)]).unwrap(), [2]);
+        assert_eq!(store.set_flags(1, 7, &[(2, read)]).unwrap(), [0_u32; 0]);
         store.set_mod_seq(1, 7, 900).unwrap();
         assert_eq!(store.folders(1).unwrap()[0].mod_seq, Some(900));
         waits(&store, 1, ids[2]);
@@ -563,7 +589,7 @@ mod tests {
         let wrong = [
             store.known_numbers(1, 8).map(drop),
             store.set_flags(1, 8, &[(1, read)]).map(drop),
-            store.set_labels(1, 8, &[(1, vec!["Trip".into()])]),
+            store.set_labels(1, 8, &[(1, vec!["Trip".into()])]).map(drop),
             store.remove_numbers(1, 8, &[1]).map(drop),
             store.set_mod_seq(1, 8, 5),
             store.add_refused(1, 8, 2, 0),
@@ -689,7 +715,7 @@ mod tests {
             store.set_uid_validity(1, 8).map(drop),
             store.finish_renumbering(1, 10).map(drop),
             store.set_flags(1, 7, &[(1, read)]).map(drop),
-            store.set_labels(1, 7, &[]),
+            store.set_labels(1, 7, &[]).map(drop),
             store.remove_numbers(1, 7, &[1]).map(drop),
             store.set_mod_seq(1, 7, 5),
             store.add_refused(1, 7, 2, 0),

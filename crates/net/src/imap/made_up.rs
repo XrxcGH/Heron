@@ -138,6 +138,21 @@ impl State {
         }
     }
 
+    /// A server without what Gmail adds, with `count` messages in the inbox.
+    pub fn plain(count: u32) -> State {
+        State {
+            gmail: false,
+            condstore: false,
+            folders: vec![
+                MadeFolder::new("INBOX", "\\HasNoChildren", count),
+                MadeFolder::new("Sent", "\\HasNoChildren \\Sent", 0),
+                MadeFolder::new("Archive", "\\HasNoChildren \\Archive", 0),
+                MadeFolder::new("Trash", "\\HasNoChildren \\Trash", 0),
+            ],
+            ..State::gmail(0)
+        }
+    }
+
     pub fn folder(&mut self, path: &str) -> &mut MadeFolder {
         self.folders
             .iter_mut()
@@ -209,7 +224,7 @@ impl MadeUp {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        Connector(Arc::new(config).into())
+        Connector::new(Arc::new(config).into())
     }
 
     pub async fn connect(&self) -> Result<Imap, ImapError> {
@@ -253,6 +268,35 @@ impl MadeUp {
         folder.mail.remove(&uid).expect("the message exists");
         folder.gone.push((uid, mod_seq));
         let _ = self.news.send("* 1 EXPUNGE\r\n".to_string());
+    }
+}
+
+impl MadeUp {
+    /// Moves a message, which keeps everything but its number. Gives the new one.
+    pub fn move_mail(&self, from: &str, uid: u32, to: &str) -> u32 {
+        let mut state = self.state();
+        state.mod_seq += 1;
+        let mod_seq = state.mod_seq;
+        let folder = state.folder(from);
+        let mut mail = folder.mail.remove(&uid).expect("the message exists");
+        folder.gone.push((uid, mod_seq));
+        mail.mod_seq = mod_seq;
+        let folder = state.folder(to);
+        let new = folder.mail.keys().last().map_or(1, |last| last + 3);
+        folder.mail.insert(new, mail);
+        let _ = self.news.send("* 1 EXPUNGE\r\n".to_string());
+        new
+    }
+
+    /// Gives every message of a folder a new number, under a new UIDVALIDITY.
+    pub fn renumber(&self, path: &str) {
+        let mut state = self.state();
+        state.mod_seq += 1;
+        let folder = state.folder(path);
+        folder.validity += 1;
+        let mail = std::mem::take(&mut folder.mail);
+        folder.mail = mail.into_iter().map(|(uid, mail)| (uid + 1000, mail)).collect();
+        folder.gone.clear();
     }
 }
 
