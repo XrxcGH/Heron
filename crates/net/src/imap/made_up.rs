@@ -1,0 +1,532 @@
+//! A made-up mail server on this computer, for tests. It acts like Gmail or like a plainer server, and can be worse
+//! than both.
+//!
+//! Change [`State`] through [`MadeUp::state`] to set up a fault. [`MadeUp::arrive`], [`MadeUp::change`], and
+//! [`MadeUp::delete`] do what a person does elsewhere, and tell open connections.
+
+use super::{Auth, Connector, Imap, ImapError};
+use crate::setup::{Login, Security, Server};
+use base64::{prelude::BASE64_STANDARD, Engine};
+use rustls::{pki_types::CertificateDer, ClientConfig, RootCertStore, ServerConfig};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, MutexGuard},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    sync::broadcast::{self, Receiver},
+};
+use tokio_rustls::TlsAcceptor;
+
+pub const NAME: &str = "sam@example.com";
+pub const PASSWORD: &str = "made-up password";
+pub const TOKEN: &str = "made-up-token";
+pub const ALL_MAIL: &str = "[Gmail]/All Mail";
+
+#[derive(Debug, Clone)]
+pub struct Mail {
+    pub id: u64,
+    pub thread: u64,
+    /// As the server writes them, so that a test can make odd ones.
+    pub labels: Vec<String>,
+    pub flags: Vec<String>,
+    pub date: String,
+    pub body: Vec<u8>,
+    /// Said instead of the true size.
+    pub size: Option<u32>,
+    pub mod_seq: u64,
+}
+
+impl Mail {
+    /// The body holds lines that look like replies.
+    pub fn new(uid: u32) -> Mail {
+        let trap = "h1 OK fake\r\n* 5 EXISTS\r\n)\r\n* BYE\r\n{3}\r\n";
+        let text = "text ".repeat(uid as usize % 40);
+        Mail {
+            id: 1_278_455_344_230_334_865 + u64::from(uid),
+            thread: 1_278_455_344_230_000_000 + u64::from(uid / 3),
+            labels: vec!["\"\\\\Inbox\"".into(), "\"Trip \\\"plans\\\"\"".into()],
+            flags: vec![],
+            date: "17-Jul-1996 02:44:25 -0700".into(),
+            body: format!("Message-ID: <{uid}@example.com>\r\nSubject: Number {uid}\r\n\r\n{trap}{text}\r\n")
+                .into_bytes(),
+            size: None,
+            mod_seq: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MadeFolder {
+    pub path: String,
+    /// Such as `\All \HasNoChildren`.
+    pub marks: String,
+    pub validity: u32,
+    pub mail: BTreeMap<u32, Mail>,
+    gone: Vec<(u32, u64)>,
+}
+
+impl MadeFolder {
+    pub fn new(path: &str, marks: &str, count: u32) -> MadeFolder {
+        MadeFolder {
+            path: path.into(),
+            marks: marks.into(),
+            validity: 7,
+            mail: (1..=count).map(|n| (n * 2, Mail::new(n * 2))).collect(),
+            gone: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct State {
+    pub gmail: bool,
+    pub qresync: bool,
+    pub condstore: bool,
+    pub idle: bool,
+    pub folders: Vec<MadeFolder>,
+    pub mod_seq: u64,
+    /// Every command that arrived, without its tag. Passwords and tokens are not commands.
+    pub commands: Vec<String>,
+    /// Ends the connection after this many more bytes, once.
+    pub cut: Option<usize>,
+    /// A FETCH that includes one of these is refused after half of the others.
+    pub refused: BTreeSet<u32>,
+    /// Their flags come under a name that nobody knows.
+    pub partial: BTreeSet<u32>,
+    /// Their reply does not close its list.
+    pub broken: BTreeSet<u32>,
+    /// A FETCH ends the connection with the words of a daily limit.
+    pub over_limit: bool,
+    /// A sign-in is refused because there are too many connections.
+    pub full: bool,
+    /// Commands get no answer.
+    pub mute: bool,
+    /// IDLE says nothing until it ends.
+    pub quiet: bool,
+    /// For a command that starts with the first text, the second is all that comes before its end.
+    pub answers: Vec<(&'static str, String)>,
+}
+
+impl State {
+    /// A Gmail account with `count` messages in All Mail.
+    pub fn gmail(count: u32) -> State {
+        State {
+            gmail: true,
+            qresync: false,
+            condstore: true,
+            idle: true,
+            folders: vec![
+                MadeFolder::new("INBOX", "\\HasNoChildren", 0),
+                MadeFolder::new("[Gmail]", "\\HasChildren \\Noselect", 0),
+                MadeFolder::new(ALL_MAIL, "\\All \\HasNoChildren", count),
+                MadeFolder::new("[Gmail]/Spam", "\\HasNoChildren \\Junk", 0),
+                MadeFolder::new("[Gmail]/Trash", "\\HasNoChildren \\Trash", 0),
+            ],
+            mod_seq: 1,
+            commands: vec![],
+            cut: None,
+            refused: BTreeSet::new(),
+            partial: BTreeSet::new(),
+            broken: BTreeSet::new(),
+            over_limit: false,
+            full: false,
+            mute: false,
+            quiet: false,
+            answers: vec![],
+        }
+    }
+
+    pub fn folder(&mut self, path: &str) -> &mut MadeFolder {
+        self.folders
+            .iter_mut()
+            .find(|f| f.path == path)
+            .expect("the folder exists")
+    }
+}
+
+pub struct MadeUp {
+    state: Arc<Mutex<State>>,
+    news: broadcast::Sender<String>,
+    port: u16,
+    root: CertificateDer<'static>,
+}
+
+impl MadeUp {
+    pub async fn start(state: State) -> MadeUp {
+        let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let root: CertificateDer<'static> = made.cert.der().clone();
+        let config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![root.clone()], made.signing_key.serialize_der().try_into().unwrap())
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(state));
+        let news = broadcast::channel(64).0;
+        let (shared, tell) = (state.clone(), news.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (acceptor, shared, news) = (acceptor.clone(), shared.clone(), tell.subscribe());
+                tokio::spawn(async move {
+                    if let Ok(stream) = acceptor.accept(stream).await {
+                        serve(stream, shared, news).await;
+                    }
+                });
+            }
+        });
+        MadeUp {
+            state,
+            news,
+            port,
+            root,
+        }
+    }
+
+    pub fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    pub fn server(&self) -> Server {
+        Server {
+            host: "127.0.0.1".into(),
+            port: self.port,
+            security: Security::Tls,
+            login: Login::Address,
+        }
+    }
+
+    /// Trusts the certificate of this server, and no other.
+    pub fn connector(&self) -> Connector {
+        let mut roots = RootCertStore::empty();
+        roots.add(self.root.clone()).unwrap();
+        let config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Connector(Arc::new(config).into())
+    }
+
+    pub async fn connect(&self) -> Result<Imap, ImapError> {
+        Imap::connect(&self.connector(), &self.server(), NAME, Auth::Password(PASSWORD)).await
+    }
+
+    /// New mail in a folder. Gives its number.
+    pub fn arrive(&self, path: &str) -> u32 {
+        let mut state = self.state();
+        state.mod_seq += 1;
+        let mod_seq = state.mod_seq;
+        let folder = state.folder(path);
+        let uid = folder.mail.keys().last().map_or(1, |last| last + 3);
+        folder.mail.insert(
+            uid,
+            Mail {
+                mod_seq,
+                ..Mail::new(uid)
+            },
+        );
+        let _ = self.news.send(format!("* {} EXISTS\r\n", folder.mail.len()));
+        uid
+    }
+
+    pub fn change(&self, path: &str, uid: u32, change: impl FnOnce(&mut Mail)) {
+        let mut state = self.state();
+        state.mod_seq += 1;
+        let mod_seq = state.mod_seq;
+        let mail = state.folder(path).mail.get_mut(&uid).expect("the message exists");
+        change(mail);
+        mail.mod_seq = mod_seq;
+        let flags = mail.flags.join(" ");
+        let _ = self.news.send(format!("* 1 FETCH (UID {uid} FLAGS ({flags}))\r\n"));
+    }
+
+    pub fn delete(&self, path: &str, uid: u32) {
+        let mut state = self.state();
+        state.mod_seq += 1;
+        let mod_seq = state.mod_seq;
+        let folder = state.folder(path);
+        folder.mail.remove(&uid).expect("the message exists");
+        folder.gone.push((uid, mod_seq));
+        let _ = self.news.send("* 1 EXPUNGE\r\n".to_string());
+    }
+}
+
+/// Sends, unless the connection is to be cut on the way. Returns whether it goes on.
+async fn send<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut BufReader<S>,
+    state: &Mutex<State>,
+    bytes: &[u8],
+) -> bool {
+    let cut = {
+        let mut state = state.lock().unwrap();
+        match state.cut {
+            Some(left) if left < bytes.len() => {
+                state.cut = None;
+                Some(left)
+            }
+            Some(left) => {
+                state.cut = Some(left - bytes.len());
+                None
+            }
+            None => None,
+        }
+    };
+    let part = &bytes[..cut.unwrap_or(bytes.len())];
+    let sent = stream.write_all(part).await.is_ok() && stream.flush().await.is_ok();
+    if cut.is_some() {
+        close(stream).await;
+    }
+    sent && cut.is_none()
+}
+
+/// Reads until the other side leaves, so that what was sent is not thrown away with the connection.
+async fn close<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut BufReader<S>) {
+    let _ = stream.shutdown().await;
+    while stream.read(&mut [0; 4096]).await.is_ok_and(|length| length > 0) {}
+}
+
+async fn line<S: AsyncRead + Unpin>(stream: &mut BufReader<S>) -> Option<String> {
+    let mut line = String::new();
+    let length = stream.read_line(&mut line).await.ok()?;
+    (length > 0).then(|| line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<Mutex<State>>, mut news: Receiver<String>) {
+    let mut stream = BufReader::new(stream);
+    if !send(&mut stream, &state, b"* OK ready\r\n").await {
+        return;
+    }
+    let mut open = String::new();
+    while let Some(full) = line(&mut stream).await {
+        let Some((tag, command)) = full.split_once(' ') else {
+            return;
+        };
+        let up = command.to_uppercase();
+        let (mute, answer) = {
+            let mut state = state.lock().unwrap();
+            state.commands.push(command.to_string());
+            let answer = state.answers.iter().find(|a| command.starts_with(a.0));
+            (state.mute, answer.map(|a| a.1.clone()))
+        };
+        if mute {
+            continue;
+        }
+        let mut out = vec![];
+        let mut end = "OK done";
+        if let Some(answer) = answer {
+            out = answer.into_bytes();
+        } else if up == "CAPABILITY" {
+            let state = state.lock().unwrap();
+            let offered = [
+                (state.gmail, " X-GM-EXT-1"),
+                (state.condstore, " CONDSTORE"),
+                (state.qresync, " QRESYNC"),
+                (state.idle, " IDLE"),
+            ];
+            let offered: String = offered.iter().filter(|o| o.0).map(|o| o.1).collect();
+            out = format!("* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=XOAUTH2 ENABLE{offered}\r\n").into_bytes();
+        } else if let Some(way) = up.strip_prefix("AUTHENTICATE ") {
+            if !send(&mut stream, &state, b"+ \r\n").await {
+                return;
+            }
+            let Some(given) = line(&mut stream).await else {
+                return;
+            };
+            let expected = match way {
+                "PLAIN" => format!("\0{NAME}\0{PASSWORD}"),
+                _ => format!("user={NAME}\x01auth=Bearer {TOKEN}\x01\x01"),
+            };
+            if state.lock().unwrap().full {
+                end = "NO [ALERT] Too many simultaneous connections. (Failure)";
+            } else if given != BASE64_STANDARD.encode(expected) {
+                if way == "XOAUTH2" {
+                    let why = b"+ eyJzdGF0dXMiOiI0MDAifQ==\r\n";
+                    if !send(&mut stream, &state, why).await || line(&mut stream).await.is_none() {
+                        return;
+                    }
+                }
+                end = "NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)";
+            }
+        } else if up.starts_with("LIST ") {
+            for folder in &state.lock().unwrap().folders {
+                let path = folder.path.replace('\\', "\\\\").replace('"', "\\\"");
+                out.extend(format!("* LIST ({}) \"/\" \"{path}\"\r\n", folder.marks).bytes());
+            }
+        } else if up.starts_with("EXAMINE ") {
+            // The path stands in quotes, with its own quotes and backslashes escaped.
+            let quoted = command[8..].split(" (").next().unwrap_or_default();
+            let path = quoted[1..quoted.len() - 1].replace("\\\"", "\"").replace("\\\\", "\\");
+            match examine(&state.lock().unwrap(), &path, &up) {
+                Some(replies) => {
+                    (out, open) = (replies, path);
+                    news = news.resubscribe();
+                    end = "OK [READ-ONLY] done";
+                }
+                None => end = "NO [NONEXISTENT] Unknown Mailbox (Failure)",
+            }
+        } else if up == "UID SEARCH ALL" {
+            let mut state = state.lock().unwrap();
+            let numbers: String = state.folder(&open).mail.keys().map(|uid| format!(" {uid}")).collect();
+            out = format!("* SEARCH{numbers}\r\n").into_bytes();
+        } else if up.starts_with("UID FETCH ") {
+            let (over, refused) = {
+                let mut state = state.lock().unwrap();
+                let words: Vec<&str> = up.splitn(4, ' ').collect();
+                let (set, items) = (words[2], words[3]);
+                let since = items.split("CHANGEDSINCE ").nth(1);
+                let since = since.map_or(0, |n| n.trim_end_matches(')').parse().unwrap());
+                let mut wanted = within(state.folder(&open), set);
+                let refused = wanted.iter().any(|uid| state.refused.contains(uid));
+                if refused {
+                    wanted.retain(|uid| !state.refused.contains(uid));
+                    wanted.truncate(wanted.len() / 2);
+                }
+                out = fetches(&state, &open, &wanted, since, items);
+                (state.over_limit, refused)
+            };
+            if over {
+                send(
+                    &mut stream,
+                    &state,
+                    b"* BYE Account exceeded command or bandwidth limits.\r\n",
+                )
+                .await;
+                return close(&mut stream).await;
+            }
+            if refused {
+                end = "NO Some messages could not be FETCHed (Failure)";
+            }
+        } else if up == "IDLE" {
+            if !send(&mut stream, &state, b"+ idling\r\n").await {
+                return;
+            }
+            let quiet = state.lock().unwrap().quiet;
+            loop {
+                tokio::select! {
+                    said = news.recv(), if !quiet => {
+                        if let Ok(said) = said {
+                            if !send(&mut stream, &state, said.as_bytes()).await {
+                                return;
+                            }
+                        }
+                    }
+                    // Only waits, so that giving it up for news loses nothing of the line.
+                    _ = stream.fill_buf() => break,
+                }
+            }
+            let done = line(&mut stream).await.is_some();
+            if !done {
+                return;
+            }
+            while let Ok(said) = news.try_recv() {
+                out.extend(said.bytes());
+            }
+        } else if up == "NOOP" {
+            while let Ok(said) = news.try_recv() {
+                out.extend(said.bytes());
+            }
+        } else if up != "ENABLE QRESYNC" {
+            end = "BAD unknown command";
+        }
+        out.extend(format!("{tag} {end}\r\n").bytes());
+        if !send(&mut stream, &state, &out).await {
+            return;
+        }
+    }
+}
+
+fn examine(state: &State, path: &str, up: &str) -> Option<Vec<u8>> {
+    let folder = state.folders.iter().find(|f| f.path == path)?;
+    if folder.marks.contains("\\Noselect") {
+        return None;
+    }
+    let mut out = format!(
+        "* FLAGS (\\Seen \\Flagged)\r\n* {} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY {}] ok\r\n",
+        folder.mail.len(),
+        folder.validity
+    )
+    .into_bytes();
+    if state.condstore {
+        out.extend(format!("* OK [HIGHESTMODSEQ {}] ok\r\n", state.mod_seq).bytes());
+    }
+    if let Some(known) = up.split("(QRESYNC (").nth(1) {
+        let mut known = known.trim_end_matches(')').split(' ');
+        let same = known.next() == Some(&folder.validity.to_string());
+        let since: u64 = known.next()?.parse().ok()?;
+        if same {
+            let gone = folder.gone.iter().filter(|g| g.1 > since);
+            let gone: Vec<String> = gone.map(|g| g.0.to_string()).collect();
+            if !gone.is_empty() {
+                out.extend(format!("* VANISHED (EARLIER) {}\r\n", gone.join(",")).bytes());
+            }
+            let all: Vec<u32> = folder.mail.keys().copied().collect();
+            let items = match state.gmail {
+                true => "(UID FLAGS X-GM-LABELS)",
+                false => "(UID FLAGS)",
+            };
+            out.extend(fetches(state, path, &all, since, items));
+        }
+    }
+    Some(out)
+}
+
+fn within(folder: &MadeFolder, set: &str) -> Vec<u32> {
+    let mut all = BTreeSet::new();
+    for part in set.split(',') {
+        let (first, last) = part.split_once(':').unwrap_or((part, part));
+        let first: u32 = first.parse().unwrap();
+        let last: u32 = last.parse().unwrap_or(u32::MAX);
+        all.extend(folder.mail.range(first..=last).map(|(uid, _)| *uid));
+    }
+    all.into_iter().collect()
+}
+
+fn fetches(state: &State, path: &str, wanted: &[u32], since: u64, items: &str) -> Vec<u8> {
+    let folder = state
+        .folders
+        .iter()
+        .find(|f| f.path == path)
+        .expect("the folder is open");
+    let mut out = vec![];
+    for (at, (uid, mail)) in folder.mail.iter().enumerate() {
+        if !wanted.contains(uid) || (since > 0 && mail.mod_seq <= since) {
+            continue;
+        }
+        let mut reply = format!("* {} FETCH (UID {uid}", at + 1);
+        if items.contains("FLAGS") {
+            let name = if state.partial.contains(uid) { "FLAGZ" } else { "FLAGS" };
+            reply += &format!(" {name} ({})", mail.flags.join(" "));
+        }
+        if items.contains("INTERNALDATE") {
+            reply += &format!(" INTERNALDATE \"{}\"", mail.date);
+        }
+        if items.contains("RFC822.SIZE") {
+            let size = mail.size.unwrap_or(mail.body.len() as u32);
+            reply += &format!(" RFC822.SIZE {size}");
+        }
+        if items.contains("X-GM-MSGID") {
+            reply += &format!(" X-GM-MSGID {} X-GM-THRID {}", mail.id, mail.thread);
+        }
+        if items.contains("X-GM-LABELS") {
+            reply += &format!(" X-GM-LABELS ({})", mail.labels.join(" "));
+        }
+        if since > 0 {
+            reply += &format!(" MODSEQ ({})", mail.mod_seq);
+        }
+        out.extend(reply.bytes());
+        if items.contains("BODY.PEEK[]") {
+            out.extend(format!(" BODY[] {{{}}}\r\n", mail.body.len()).bytes());
+            out.extend(&mail.body);
+        }
+        if !state.broken.contains(uid) {
+            out.push(b')');
+        }
+        out.extend(b"\r\n");
+    }
+    out
+}
