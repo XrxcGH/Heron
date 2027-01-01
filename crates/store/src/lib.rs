@@ -3,6 +3,7 @@
 mod accounts;
 mod files;
 mod keys;
+mod rows;
 
 // SQLCipher calls this crate by name, so it only has to be in the program.
 use aws_lc_sqlcipher as _;
@@ -26,6 +27,7 @@ pub use files::{Arrived, MailError, OldAttachments, Place};
 #[cfg(windows)]
 pub use keys::WindowsKeys;
 pub use keys::{KeyError, KeyStore, MemoryKeys, Secret};
+pub use rows::{AttachmentInfo, Conversation, Folder, Message, OtherFolder, Person, Row, Slice, View};
 
 const FILE: &str = "heron.db";
 /// A copy made before an upgrade, and used if the database is gone at the next start.
@@ -43,7 +45,11 @@ const TRIES: u32 = 10;
 const PAUSE: Duration = Duration::from_millis(100);
 
 /// Each entry upgrades the database by one version. An entry never changes once a release has it.
-const UPGRADES: &[&str] = &[include_str!("schema.sql"), include_str!("sign-ins.sql")];
+const UPGRADES: &[&str] = &[
+    include_str!("schema.sql"),
+    include_str!("sign-ins.sql"),
+    include_str!("rows.sql"),
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
