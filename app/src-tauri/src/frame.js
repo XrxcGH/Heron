@@ -30,7 +30,10 @@ addEventListener('keydown', (event) => {
     tell({ key: 'check' });
   }
   if (!event.ctrlKey || event.altKey) return;
-  const key = event.key.toLowerCase() === 'f' ? 'find' : zooms[event.key];
+  // As in keys.ts: a keyboard for another alphabet gives the letter of the place of the key.
+  const other = /[^\x00-\x7f]/.test(event.key) && !/\p{Script=Latin}/u.test(event.key);
+  const letter = (other ? event.code.replace('Key', '') : event.key).toLowerCase();
+  const key = letter === 'f' ? 'find' : zooms[event.key];
   if (!key) return;
   event.preventDefault();
   tell({ key });

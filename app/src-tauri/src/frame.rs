@@ -32,7 +32,7 @@ const STYLE: &str = include_str!("frame.css");
 /// Escape, Ctrl+F, and zoom. When the page asks, it makes the message larger, and finds words in it.
 const SCRIPT: &str = include_str!("frame.js");
 /// The policy allows the script by this. A test prints the right one when the script changes.
-const SCRIPT_HASH: &str = "sha256-mIjCNjDzW1eLEityxbI2bFaS89RMAzUvv3sFNC9ksr4=";
+const SCRIPT_HASH: &str = "sha256-n6dn+J9N0jH4pdZjA9NtHfGawgMBrZvkd35c5kCycKo=";
 /// The oldest one goes away when there are more, if the page forgot to say so.
 const MOST: usize = 1000;
 
@@ -59,6 +59,8 @@ pub struct Shown {
     waiting: bool,
     /// It has no look of its own, so it follows the app.
     plain: bool,
+    /// The parts that show as pictures in the text, which the list of attachments leaves out.
+    inside: Vec<usize>,
 }
 
 /// A link that opens only after a question, or not at all yet.
@@ -133,12 +135,22 @@ impl Frames {
             },
         );
         let document = document(&cleaned, body.plain.then_some(look));
+        // Only what can really be drawn, so nothing is left out of the list that does not show.
+        // shortcut: a picture that the message's own styles hide counts as shown. Have frame.js report what is drawn if
+        // people miss files.
+        let drawn = |picture: &Picture| {
+            let Picture::Inside(name) = picture else { return None };
+            let part = mail::part_named(message, name)?;
+            heron_net::Picture::from_bytes(inside(name)?).map(|_| part)
+        };
+        let in_text = cleaned.pictures.iter().filter_map(drawn).collect();
         let shown = Shown {
             id,
             address: format!("{MAIL}{id}"),
             links: cleaned.links.iter().map(|link| link.address.clone()).collect(),
             waiting: cleaned.waiting,
             plain: body.plain,
+            inside: in_text,
         };
         let message = Message {
             id,
@@ -373,10 +385,7 @@ pub async fn show_message(
                 let message = parse(raw.as_bytes()).stored;
                 let inside = message.clone();
                 let find = move |id: &str| {
-                    let part = inside
-                        .parts
-                        .iter()
-                        .find(|part| part.attachment.as_ref().and_then(|a| a.content_id.as_deref()) == Some(id))?;
+                    let part = &inside.parts[mail::part_named(&inside, id)?];
                     Some(content(&part.headers, part.body.as_deref()?))
                 };
                 (message, Box::new(find))
@@ -536,6 +545,22 @@ mod tests {
             assert_eq!(get(number).status(), 404, "{number}");
         }
         assert!(show(&frames, &raw, false).waiting);
+    }
+
+    #[test]
+    fn only_a_picture_that_the_text_shows_is_left_out_of_the_files() {
+        let frames = Frames::new().unwrap();
+        let part = |id: &str| format!("--b\r\nContent-Type: image/gif\r\nContent-ID: <{id}>\r\n\r\nx\r\n");
+        // The second is named, but its bytes are not a picture. The third is not named.
+        let raw = format!(
+            "Content-Type: multipart/related; boundary=b\r\n\r\n--b\r\n{}\r\n{}{}{}--b--\r\n",
+            html("<img src=cid:a@x><img src=cid:b@x>"),
+            part("a@x"),
+            part("b@x"),
+            part("c@x")
+        );
+        let first = mail::part_named(&parse(raw.as_bytes()).stored, "a@x").unwrap();
+        assert_eq!(show(&frames, &raw, false).inside, [first]);
     }
 
     #[test]

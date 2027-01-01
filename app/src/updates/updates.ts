@@ -37,6 +37,8 @@ export type UpdateState = {
   words: string;
   /** What the person can do now. */
   action: { label: string; run(): void } | null;
+  /** Whether this build updates itself. */
+  works: boolean;
   /** Whether Heron is busy, so that nothing can be done now. */
   busy: boolean;
   /** Whether this belongs in the status bar: there is something to do, or the person asked. */
@@ -105,6 +107,7 @@ export function useUpdates(choice: Settings['updates']): UpdateState | null {
         ? 'Heron does not check for updates unless you ask.'
         : `${failed && version ? 'Heron could not look for a newer version. ' : ''}${WORDS[progress.is](version)}`,
     action: actions[progress.is] ?? null,
+    works: progress.is !== 'unable',
     busy: progress.is === 'checking' || progress.is === 'downloading',
     shows: ['offered', 'ready', 'unstarted'].includes(progress.is) || (asked && progress.is !== 'unknown'),
     check,

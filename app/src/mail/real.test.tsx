@@ -83,6 +83,13 @@ it('shows sample mail without an account, real mail with one, and sample mail ag
   expect(rows().length).toBeGreaterThan(2);
 });
 
+it('says one message as one', async () => {
+  source.data.accounts = [mailAccount({ name: 'Work', state: { is: 'syncing', done: 0, total: 1 } })];
+  await start();
+  expect(status()).toContain('Getting mail, 0 of 1 message');
+  expect(status()).not.toContain('1 messages');
+});
+
 it('shows no mail before it knows whether there is an account', async () => {
   source.accounts.mockImplementation(() => new Promise(() => {}));
   await render(<App />);

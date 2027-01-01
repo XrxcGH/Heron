@@ -12,6 +12,8 @@ export type Shown = {
   waiting: boolean;
   /** Whether it has no look of its own, so it follows the app. */
   plain: boolean;
+  /** The positions of the attachments that show as pictures in the text. */
+  inside: number[];
 };
 
 /** A link that needs an answer before it opens, or that Heron cannot open yet. */

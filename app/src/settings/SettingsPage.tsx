@@ -292,7 +292,9 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
           <section key={group.name} aria-label={group.name}>
             <h2>{group.name}</h2>
             {group.rows.map((row) => {
-              const { title, about } = ROWS[row.id];
+              const { title } = ROWS[row.id];
+              // A build that does not update itself gets nothing from GitHub.
+              const about = row.id === 'updates' && !updates?.works ? 'Heron never restarts by itself.' : ROWS[row.id].about;
               // Windows and the mail database hold these, so they have no default to go back to.
               const id = row.id === 'startup' || row.id === 'manage' ? null : row.id;
               const changed = id !== null && !same(settings[id], DEFAULT_SETTINGS[id]);

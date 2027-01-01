@@ -17,7 +17,9 @@ const KEYS: [string, string][] = [
   ['Arrows on a divider', 'Resize a pane'],
 ];
 
-export function HelpDialog({ topic, sample, onClose }: { topic: HelpTopic; /** Whether the sample mail shows. */ sample: boolean; onClose(): void }) {
+type Props = { topic: HelpTopic; /** Whether the sample mail shows. */ sample: boolean; /** Whether this build updates itself. */ updates: boolean; onClose(): void };
+
+export function HelpDialog({ topic, sample, updates, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
@@ -47,7 +49,7 @@ export function HelpDialog({ topic, sample, onClose }: { topic: HelpTopic; /** W
           <>
             <p>An open-source desktop email app, under the Apache License 2.0.</p>
             <p>{sample ? 'Sample mail. Heron is not connected to any account.' : 'Heron gets your mail from the servers of your accounts.'}</p>
-            <p>Heron looks for updates on GitHub by itself, unless you choose Never check in Settings.</p>
+            {updates && <p>Heron looks for updates on GitHub by itself, unless you choose Never check in Settings.</p>}
             <p>Version {version}</p>
             <p>The Atkinson Hyperlegible Next typeface is under the SIL Open Font License 1.1.</p>
             <p>The licenses of everything in the app are in the folder where Heron is installed.</p>

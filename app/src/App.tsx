@@ -30,6 +30,7 @@ import type { LinkQuestion } from './reading/frames';
 import { LinkDialog } from './reading/LinkDialog';
 import { ReadingPane } from './reading/ReadingPane';
 import { useUpdates } from './updates/updates';
+import { letterOf } from './keys';
 import { accounts, frames, mail, quit, setUnread, setWindowMode, startup, storage, tray, type Stored } from './native';
 import { ROWS, type RowId } from './settings/rows';
 import { DENSITIES, keepSame, loadSettings, MODES, saveSettings, watchSettings, type Settings } from './settings/settings';
@@ -392,7 +393,7 @@ export function App() {
     if (event.key === 'F5' && mail) {
       event.preventDefault();
       checkMail?.();
-    } else if (event.ctrlKey && event.key.toLowerCase() === 'f') {
+    } else if (event.ctrlKey && letterOf(event) === 'f') {
       event.preventDefault();
       document.getElementById('search')?.focus();
     } else if (event.key === 'Escape' && !event.defaultPrevented && help === null && question === null && !closing && !offers && (stored === null || stored.is === 'ready')) escape(event.target);
@@ -792,7 +793,7 @@ export function App() {
       <>
         <span>
           <span role="status">{words}</span>
-          {!action && total > 0 && `, ${done.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} messages`}
+          {!action && total > 0 && `, ${done.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} ${total === 1 ? 'message' : 'messages'}`}
         </span>
         {action && (
           <button type="button" className="btn ghost" onClick={action.run}>
@@ -907,7 +908,7 @@ export function App() {
           onCancel={() => setClosing(false)}
         />
       )}
-      {help && <HelpDialog topic={help} sample={!isReal} onClose={() => setHelp(null)} />}
+      {help && <HelpDialog topic={help} sample={!isReal} updates={!!updates?.works} onClose={() => setHelp(null)} />}
     </div>
   );
 }

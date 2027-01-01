@@ -15,7 +15,7 @@ use std::{
     pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Mutex, OnceLock,
+        mpsc, Mutex, OnceLock,
     },
     task::Poll,
     thread::{self, JoinHandle},
@@ -648,7 +648,16 @@ pub async fn download_update(app: AppHandle, updates: State<'_, Updates>) -> Res
 pub fn restart_to_update(app: AppHandle, updates: State<Updates>) {
     // The updater has hidden the window and the tray icon by the time that an installer fails.
     let install = |ready: Ready, restart: bool| {
-        // The installer ends Heron at once.
+        // The installer ends Heron at once. The window is kept on the main thread, and this one waits for it.
+        let (tell, told) = mpsc::channel();
+        let handle = app.clone();
+        let kept = app.run_on_main_thread(move || {
+            tray::keep_window(&handle);
+            let _ = tell.send(());
+        });
+        if kept.is_ok() {
+            let _ = told.recv();
+        }
         storage::close(&app);
         ready.install(restart);
     };
