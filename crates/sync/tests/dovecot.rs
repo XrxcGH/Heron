@@ -843,7 +843,10 @@ async fn a_message_that_dovecot_cannot_read_holds_nothing_else_up() {
         let mut store = rig.host.store.borrow_mut();
         store.add_refused(id, validity, 3, time).unwrap();
     };
-    again(i64::MAX / 2);
+    // Three times, because the lost connections before do not count.
+    for _ in 0..3 {
+        again(i64::MAX / 2);
+    }
     doveadm(&["expunge", "-u", user, "mailbox", "INBOX", "uid", "5"], b"");
     server = Own::snapshot(user);
     let result = sync_without(&rig, bad).await;
