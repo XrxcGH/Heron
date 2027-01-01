@@ -459,6 +459,26 @@ describe('a conversation with a message in a frame', () => {
     await waitFor(() => expect(scroller().scrollTop).toBeGreaterThan(500));
   });
 
+  it('loads no pictures because of Find, and loads them once the person closes and opens the message', async () => {
+    const frames = made('<p>needle</p>');
+    await render(<div style={{ height: 500, display: 'grid' }}><ReadingPane account={account} conversation={{ ...conversation, messages: [{ ...message('1'), raw: 'older' }, message('2')] }} unreadIds={[]} frames={frames} askPictures={false} /></div>);
+    const asked = () => frames.show.mock.calls.filter(([raw]) => raw === 'older').map(([, , pictures]) => pictures);
+    await page.getByRole('button', { name: 'Find in this conversation' }).click();
+    await page.getByRole('textbox', { name: 'Find in this conversation' }).fill('needle');
+    await waitFor(() => expect(document.querySelector('.find-count')!.textContent).toBe('1 of 2'));
+    expect(asked()).toEqual([false]);
+    await userEvent.keyboard('{Escape}');
+    await settle();
+    const head = document.querySelector<HTMLElement>('.message-head')!;
+    expect(head.getAttribute('aria-expanded')).toBe('true');
+    expect(asked()).toEqual([false]);
+    await expect.element(page.getByRole('button', { name: 'Show pictures' })).toBeVisible();
+    head.click();
+    await settle();
+    head.click();
+    await waitFor(() => expect(asked()).toEqual([false, true]));
+  });
+
   it('does not list a picture that shows in the text', async () => {
     const file = (name: string, position: number) => ({ name, size: 3, position, kept: true });
     const conversation = mailConversation(mailRow(1), [storedMessage({ attachments: [file('in-text.png', 1), file('beside.png', 2)] })]);

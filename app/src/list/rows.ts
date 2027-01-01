@@ -21,6 +21,10 @@ export class Rows {
   failed = false;
   /** By how many places the rows on screen moved. The list scrolls that far, and sets it back to 0. */
   shift = 0;
+  /** Where the selected row was last, also after it went, so that the arrow keys can go on from there. */
+  place: { id: string; at: number } | null = null;
+  /** The most rows that one read gives, once the app gave fewer than were asked for. */
+  private limit = Infinity;
   /** Whether the rows on screen keep their place when others arrive above. At the very top, new rows show instead. */
   anchored: () => boolean = () => true;
   private from = 0;
@@ -48,8 +52,9 @@ export class Rows {
   /** -1 when it is not among what is kept. */
   indexOf(id: string): number {
     const index = this.rows.findIndex((row) => row.id === id);
-    if (index >= 0) return this.from + index;
-    return this.pinned?.row.id === id ? this.pinned.at : -1;
+    const at = index >= 0 ? this.from + index : this.pinned?.row.id === id ? this.pinned.at : -1;
+    if (at >= 0 && id === this.chosen) this.place = { id, at };
+    return at;
   }
 
   choose(id: string | null): void {
@@ -75,8 +80,8 @@ export class Rows {
     this.last = last;
     if (this.busy || this.failed || this.total === null) return;
     const held = Math.max(0, first - AROUND) >= this.from && Math.min(last + AROUND, this.total - 1) < this.from + this.rows.length;
-    // The same place again would give the same rows.
-    const short = this.rows.length < Math.min(sizeFor(this.from, last), this.total - this.from);
+    // The same place with no more rows than before would give the same rows.
+    const short = this.rows.length < Math.min(sizeFor(this.from, last), this.total - this.from, this.limit);
     if (!held && (startFor(first) !== this.from || short)) this.read();
   }
 
@@ -111,13 +116,13 @@ export class Rows {
       const covered = top >= from && Math.min(top + span, slice.total - 1) < from + slice.rows.length;
       const next = startFor(top);
       const opening = this.total === null;
-      const done = (start: number, answer: Slice) => this.take(start, answer, { chosen, position, shift, opening, top, span });
+      const done = (start: number, answer: Slice) => this.take(start, answer, { chosen, position, shift, opening, top, span, last: first + span });
       if (covered || next === from) done(from, slice);
       else ask(next, (answer) => done(next, answer));
     });
   }
 
-  private take(from: number, slice: Slice, read: { chosen: string | null; position: number | null; shift: number; opening: boolean; top: number; span: number }): void {
+  private take(from: number, slice: Slice, read: { chosen: string | null; position: number | null; shift: number; opening: boolean; top: number; span: number; last: number }): void {
     this.busy = false;
     if (this.closed) return;
     const before = this.chosen === null ? -1 : this.indexOf(this.chosen);
@@ -130,6 +135,7 @@ export class Rows {
     this.from = from;
     this.rows = slice.rows;
     this.total = slice.total;
+    if (slice.rows.length < Math.min(sizeFor(from, read.last), slice.total - from)) this.limit = slice.rows.length;
     this.shift += read.shift;
     // The first read can go to the selected row. Later, what is on screen moves with its rows.
     this.first = read.opening ? read.top : Math.max(0, this.first + read.shift);

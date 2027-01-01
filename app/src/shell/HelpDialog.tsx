@@ -17,7 +17,7 @@ const KEYS: [string, string][] = [
   ['Arrows on a divider', 'Resize a pane'],
 ];
 
-type Props = { topic: HelpTopic; /** Whether the sample mail shows. `null` when the accounts could not be read. */ sample: boolean | null; /** Whether this build updates itself. */ updates: boolean; onClose(): void };
+type Props = { topic: HelpTopic; /** Whether the sample mail shows. `null` when the accounts could not be read. */ sample: boolean | 'opening' | null; /** Whether this build updates itself. */ updates: boolean; onClose(): void };
 
 export function HelpDialog({ topic, sample, updates, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -48,7 +48,7 @@ export function HelpDialog({ topic, sample, updates, onClose }: Props) {
         ) : (
           <>
             <p>An open-source desktop email app, under the Apache License 2.0.</p>
-            <p>{sample === null ? 'Heron could not read your accounts.' : sample ? 'Sample mail. Heron is not connected to any account.' : 'Heron gets your mail from the servers of your accounts.'}</p>
+            <p>{sample === null ? 'Heron could not read your accounts.' : sample === 'opening' ? 'Heron is opening your mail.' : sample ? 'Sample mail. Heron is not connected to any account.' : 'Heron gets your mail from the servers of your accounts.'}</p>
             {updates && <p>Heron looks for updates on GitHub by itself, unless you choose Never check in Settings.</p>}
             <p>Version {version}</p>
             <p>The Atkinson Hyperlegible Next typeface is under the SIL Open Font License 1.1.</p>

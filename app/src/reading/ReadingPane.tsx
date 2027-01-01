@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type UIEvent } from 'react';
+import { flushSync } from 'react-dom';
 import { fullDate, isoDate } from '../list/dates';
 import type { AccountMark } from '../mail/marks';
 import type { MailConversation, StoredMessage } from '../mail/source';
@@ -32,6 +33,11 @@ const zoomed = (zoom: number, by: 1 | -1 | 0) => (by === 0 ? 100 : (ZOOMS[ZOOMS.
  * Text size in Settings is the choice that lasts.
  */
 let remembered = 100;
+/** This long after the last answer, Find stops waiting for a message that does not answer. */
+const LATE = 3000;
+
+/** One match: the message, and which of its matches. */
+type Spot = { id: string; nth: number };
 
 type Props = {
   account: AccountMark;
@@ -107,8 +113,13 @@ export function ReadingPane({ account, also = [], conversation, unreadIds, frame
 
   // Find
 
-  /** What is looked for, and how many steps the person took from the first place. */
-  const [find, setFind] = useState<{ words: string; go: number } | null>(null);
+  /**
+   * What is looked for. `go` counts the steps the person took. `at` is the match in use, kept by its message, so that
+   * the view does not jump when another message answers late. `late` is set when Find stops waiting.
+   */
+  const [find, setFind] = useState<{ words: string; go: number; at: Spot | null; late: boolean } | null>(null);
+  /** The messages that stayed open when Find closed. Nothing loads because of Find, so their pictures still wait. */
+  const [quiet, setQuiet] = useState(() => new Set<string>());
   const [asked, setAsked] = useState(0);
   const [counts, setCounts] = useState<Record<string, number | null>>({});
   /** What gets the focus back. */
@@ -117,15 +128,28 @@ export function ReadingPane({ account, also = [], conversation, unreadIds, frame
     if (!document.activeElement?.closest('.find-bar')) opener.current = document.activeElement;
     // Nothing scrolls by itself while the person looks for something.
     started.current = true;
-    setFind((old) => old ?? { words: '', go: 0 });
+    setFind((old) => old ?? { words: '', go: 0, at: null, late: false });
     setAsked((count) => count + 1);
   };
   function closeFind() {
-    setFind(null);
-    setCounts({});
-    setShut(new Set());
+    // The message with the current match stays open, and where it was on screen.
+    const kept = spot?.id;
+    const article = kept === undefined ? null : scroller.current!.children[messages.findIndex((message) => message.id === kept)]!;
+    const top = article?.getBoundingClientRect().top;
     const back = opener.current;
-    (back instanceof HTMLElement && back.isConnected && back !== document.body ? back : scroller.current!).focus({ preventScroll: true });
+    // What closes has to be gone before the focus can be given to something that stays.
+    flushSync(() => {
+      setFind(null);
+      setCounts({});
+      setShut(new Set());
+      if (kept !== undefined && !open.has(kept)) {
+        setOpen(new Set([...open, kept]));
+        setQuiet(new Set([...quiet, kept]));
+      }
+    });
+    if (article) scroller.current!.scrollTop += article.getBoundingClientRect().top - top!;
+    if (back instanceof HTMLElement && back.isConnected && back !== document.body) back.focus({ preventScroll: true });
+    if (document.activeElement !== back) scroller.current!.focus({ preventScroll: true });
   }
   // While something is looked for, closed messages open too, without a change to `open`, so they close again when it ends.
   /** The messages that the person closed during this search. */
@@ -136,16 +160,53 @@ export function ReadingPane({ account, also = [], conversation, unreadIds, frame
   const total = searched.reduce((sum, message) => sum + (counts[message.id] ?? 0), 0);
   /** Whether every open message has answered. */
   const counted = searched.every((message) => message.id in counts);
-  const current = total && find ? ((find.go % total) + total) % total : 0;
-  // A message that is damaged, cut off, or could not be shown has text that was not looked at.
-  const partly = searched.some((message) => counts[message.id] === null || ('damaged' in message && (message.damaged || message.cutOff)));
-  const none = searched.length < messages.length ? 'No matches in the open messages' : partly ? 'No matches in the text shown' : 'No matches';
-  let before = 0;
+  const wanted = !!find?.words.trim();
+  /** Whether the count can show. */
+  const ready = wanted && (counted || find!.late);
+  const waiting = wanted && !ready;
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setTimeout(() => setFind((old) => old && { ...old, late: true }), LATE);
+    return () => clearTimeout(timer);
+  }, [waiting, find?.words, counts]);
+  /** How many matches the messages before this one have. */
+  const countBefore = (id: string) => {
+    const end = messages.findIndex((message) => message.id === id);
+    return searched.reduce((sum, message) => sum + (messages.indexOf(message) < end ? (counts[message.id] ?? 0) : 0), 0);
+  };
+  /** The match with this number, counted from the oldest message. */
+  function spotOf(number: number): Spot | null {
+    for (const { id } of searched) {
+      const count = counts[id] ?? 0;
+      if (number < count) return { id, nth: number };
+      number -= count;
+    }
+    return null;
+  }
+  let spot = find?.at ?? null;
+  /** The number of the match in use, among those found so far. */
+  let current = 0;
+  if (spot && searched.some((message) => message.id === spot!.id) && spot.nth < (counts[spot.id] ?? 0)) {
+    current = countBefore(spot.id) + spot.nth;
+  } else if (find) {
+    // The first match, or the next one after a match that is gone.
+    current = spot && total ? countBefore(spot.id) % total : 0;
+    spot = wanted && (spot || ready) ? spotOf(current) : null;
+    if (spot !== find.at) setFind({ ...find, at: spot });
+  }
+  // A message that is damaged, cut off, not answering, or could not be shown has text that was not looked at.
+  const partly = searched.some((message) => counts[message.id] == null || ('damaged' in message && (message.damaged || message.cutOff)));
+  const shutNewest = messages.slice(-MOST_SEARCHED).some((message) => !opened.has(message.id));
+  const none = shutNewest ? 'No matches in the open messages' : partly ? 'No matches in the text shown' : 'No matches';
+  const older = messages.slice(0, -MOST_SEARCHED);
+  const beyond = !older.some((message) => !opened.has(message.id))
+    ? ''
+    : older.some((message) => opened.has(message.id))
+      ? `. Only the newest ${MOST_SEARCHED} and the open messages were searched`
+      : `. Only the newest ${MOST_SEARCHED} messages were searched`;
   const finds = new Map<string, Find | undefined>(
     searched.map((message) => {
-      const count = counts[message.id] ?? 0;
-      const show = total && current >= before && current < before + count ? current - before : null;
-      before += count;
+      const show = spot?.id === message.id ? spot.nth : null;
       const onFound = (found: number | null) => setCounts((old) => (old[message.id] === found ? old : { ...old, [message.id]: found }));
       return [message.id, find ? { words: find.words, go: find.go, show, onFound } : undefined];
     }),
@@ -207,6 +268,8 @@ export function ReadingPane({ account, also = [], conversation, unreadIds, frame
     if (opened.has(id)) {
       next.delete(id);
       closed.add(id);
+      // Closed and opened again by the person, its pictures follow the setting.
+      setQuiet((old) => new Set([...old].filter((other) => other !== id)));
     } else {
       next.add(id);
       closed.delete(id);
@@ -246,12 +309,14 @@ export function ReadingPane({ account, also = [], conversation, unreadIds, frame
         <FindBar
           words={find.words}
           asked={asked}
-          count={!find.words.trim() || !counted ? '' : total ? `${current + 1} of ${total}` : none}
+          count={!ready ? '' : `${total ? `${current + 1} of ${total}` : none}${beyond}`}
           onWords={(words) => {
             setCounts({});
-            setFind({ words, go: 0 });
+            setFind({ words, go: 0, at: null, late: false });
           }}
-          onStep={(by) => setFind({ words: find.words, go: current + by })}
+          onStep={(by) => {
+            if (spot) setFind({ ...find, go: find.go + 1, at: spotOf((current + by + total) % total) });
+          }}
           onClose={closeFind}
         />
       )}
@@ -274,7 +339,7 @@ export function ReadingPane({ account, also = [], conversation, unreadIds, frame
                 </Menu>
               )}
             </div>
-            {opened.has(message.id) && <Body message={message} frames={frames} files={files} askPictures={askPictures} onSize={goToNewest} zoom={zoom} find={finds.get(message.id)} />}
+            {opened.has(message.id) && <Body message={message} frames={frames} files={files} askPictures={askPictures || !open.has(message.id) || quiet.has(message.id)} onSize={goToNewest} zoom={zoom} find={finds.get(message.id)} />}
           </article>
         ))}
       </div>

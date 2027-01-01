@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { useState } from 'react';
 import { mailRow } from '../mail/made';
@@ -282,4 +282,15 @@ it('reads enough rows for a window that shows more than are usually kept', () =>
     rows.need(first, last);
     for (let index = first; index <= last; index++) expect(rows.at(index)?.id).toBe(`m${index}`);
   }
+});
+
+it('does not read the same place again and again when the app gives fewer rows than asked', () => {
+  const all = Array.from({ length: 1000 }, (_, number) => mailRow(number));
+  const load = vi.fn((from: number, count: number) => ({ total: all.length, rows: all.slice(from, from + Math.min(count, 200)), at: [] }));
+  const rows = new Rows(load, () => {});
+  rows.open();
+  rows.need(0, 250);
+  rows.need(0, 250);
+  expect(load.mock.calls.length).toBeLessThan(4);
+  expect(rows.at(199)?.id).toBe('m199');
 });

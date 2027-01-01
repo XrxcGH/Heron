@@ -47,13 +47,16 @@ export const mailConversation = (row: Row, messages = [storedMessage({ id: `${ro
   messages,
 });
 
+/** The most rows that one read gives. Keep it the same as MOST_ROWS in the app. */
+const MOST_ROWS = 200;
+
 /** Change `data`, and then `tell` the page, as the app does. Every folder holds the same rows. */
 export function madeMail(accounts: MailAccount[] = [], rows: Row[] = []) {
   const listeners = new Set<(change: Change) => void>();
   const data = { accounts, rows };
   const slice = (from: number, count: number, keep: string[]): Slice => ({
     total: data.rows.length,
-    rows: data.rows.slice(from, from + count),
+    rows: data.rows.slice(from, from + Math.min(count, MOST_ROWS)),
     at: keep.map((id) => {
       const index = data.rows.findIndex((row) => row.id === id);
       return index < 0 ? null : index;

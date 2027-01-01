@@ -71,10 +71,48 @@ it('opens closed messages while something is looked for, and closes them again',
   await field().fill('');
   await count('');
   expect(expanded()).toEqual(['false', 'true']);
-  await field().fill('ready');
+  await field().fill('other');
   await count('1 of 1');
   await button('Close find').click();
   await vi.waitFor(() => expect(expanded()).toEqual(['false', 'true']));
+});
+
+it('keeps the message with the current match open and in view when Find closes', async () => {
+  const messages = Array.from({ length: 40 }, (_, number) => sample(`${number}`, number === 20 ? 'needle' : 'Hello'));
+  await draw({ ...plans, messages }, null, []);
+  await find('needle');
+  await count('1 of 1');
+  await button('Close find').click();
+  await settle();
+  expect(expanded().flatMap((value, index) => (value === 'true' ? [index] : []))).toEqual([20, 39]);
+  const [box, kept] = [scroller().getBoundingClientRect(), document.querySelectorAll('.message')[20]!.getBoundingClientRect()];
+  expect(kept.top).toBeGreaterThanOrEqual(box.top - 1);
+  expect(kept.top).toBeLessThan(box.bottom);
+});
+
+it('keeps the focus in sight when Find closes a message that had it', async () => {
+  await draw(plans, null, []);
+  await find('other');
+  await count('1 of 1');
+  (button('Show quoted text').element() as HTMLElement).focus();
+  await userEvent.keyboard('{Control>}f{/Control}');
+  await settle();
+  await userEvent.keyboard('{Escape}');
+  await settle();
+  expect(document.activeElement).toBe(scroller());
+});
+
+it('goes to the first match with Enter before the count is there, and does not move before that', async () => {
+  let fail!: () => void;
+  const frames: Frames = { show: () => new Promise((_, reject) => (fail = () => reject(new Error('no')))), hide: () => {}, open: () => {}, onQuestion: () => () => {} };
+  await draw({ ...plans, messages: [storedMessage({ id: '0' }), ...plans.messages] }, null, ['0', '1', '2'], frames);
+  await find('plan');
+  await userEvent.keyboard('{Enter}');
+  await settle();
+  expect(CSS.highlights.get('heron-current')?.size ?? 0).toBe(0);
+  fail();
+  await count('1 of 4');
+  expect(CSS.highlights.get('heron-current')!.size).toBe(1);
 });
 
 it('leaves a message closed that the person closes during a search', async () => {
@@ -90,10 +128,10 @@ it('opens only the newest 50 of a very long conversation, and says so', async ()
   const messages = Array.from({ length: 52 }, (_, number) => sample(`${number}`, number === 0 ? 'oldest' : number === 2 ? 'fiftieth' : 'Hello'));
   await draw({ ...plans, messages }, null, []);
   await find('fiftieth');
-  await count('1 of 1');
+  await count('1 of 1. Only the newest 50 messages were searched');
   expect(expanded().filter((value) => value === 'true')).toHaveLength(50);
   await field().fill('oldest');
-  await count('No matches in the open messages');
+  await count('No matches. Only the newest 50 messages were searched');
 });
 
 it('says when it could not search all of the text of a message', async () => {
@@ -106,6 +144,50 @@ it('says when it could not search all of the text of a message', async () => {
   await draw({ ...plans, id: 'failed', messages: [storedMessage()] }, null, [], frames);
   await find('zebra');
   await count('No matches in the text shown');
+});
+
+it('does not wait for a message that never answers, and does not move when it answers late', async () => {
+  const shown = { id: 1, address: 'about:blank', links: [], waiting: false, plain: true, inside: [] };
+  const frames: Frames = { show: () => Promise.resolve(shown), hide: () => {}, open: () => {}, onQuestion: () => () => {} };
+  await draw({ ...plans, messages: [storedMessage({ id: '0' }), ...plans.messages] }, null, ['0', '1', '2'], frames);
+  await find('plan');
+  await vi.waitFor(() => expect(document.querySelector('.find-count')!.textContent).toBe('1 of 4'), 8000);
+  await userEvent.keyboard('{Enter}');
+  await count('2 of 4');
+  const current = () => {
+    const [range] = [...CSS.highlights.get('heron-current')!] as Range[];
+    return [range!.startContainer, range!.startOffset, scroller().scrollTop];
+  };
+  const before = current();
+  const source = document.querySelector('iframe')!.contentWindow;
+  window.dispatchEvent(new MessageEvent('message', { data: { found: 2 }, source }));
+  await count('4 of 6');
+  expect(current()).toEqual(before);
+});
+
+it('cuts off and covers nothing in a narrow pane with the longest count', async () => {
+  const messages = Array.from({ length: 52 }, (_, number) => sample(`${number}`, 'Hello'));
+  await render(
+    <div style={{ width: 280, height: 600, display: 'grid' }}>
+      <ReadingPane account={account} conversation={{ ...plans, messages }} unreadIds={['0']} frames={null} askPictures={false} />
+    </div>,
+  );
+  await find('Hello');
+  await count('1 of 51. Only the newest 50 and the open messages were searched');
+  const bar = document.querySelector('.find-bar')!;
+  const box = bar.getBoundingClientRect();
+  expect(box.width).toBeLessThanOrEqual(280);
+  const parts = [...bar.children].map((part) => [part, part.getBoundingClientRect()] as const);
+  for (const [part, a] of parts) {
+    expect(a.left, part.outerHTML).toBeGreaterThanOrEqual(box.left);
+    expect(a.right, part.outerHTML).toBeLessThanOrEqual(box.right);
+    expect(a.top, part.outerHTML).toBeGreaterThanOrEqual(box.top);
+    expect(a.bottom, part.outerHTML).toBeLessThanOrEqual(box.bottom);
+    if (part.tagName !== 'INPUT') expect(part.scrollWidth, part.outerHTML).toBeLessThanOrEqual(Math.ceil(a.width));
+    for (const [other, b] of parts) {
+      if (other !== part) expect(a.right <= b.left + 0.5 || b.right <= a.left + 0.5, part.outerHTML + other.outerHTML).toBe(true);
+    }
+  }
 });
 
 it('takes Ctrl+F only while the focus is in the reading pane', async () => {
