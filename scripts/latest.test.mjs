@@ -130,3 +130,16 @@ test('only the build of main looks for updates', () => {
   assert.match(readFileSync('.github/workflows/build.yml', 'utf8'), /HERON_UPDATES: \$\{\{ github\.event_name == 'push' && github\.ref == 'refs\/heads\/main' && 'on'/);
   assert.match(readFileSync('app/src-tauri/src/updates.rs', 'utf8'), /option_env!\("HERON_UPDATES"\)\.filter\(\|on\| \*on == "on"\)/);
 });
+
+test('the test of a real update runs only by hand, and keeps nothing', () => {
+  const workflow = readFileSync('.github/workflows/build.yml', 'utf8').replaceAll('\r\n', '\n');
+  const jobs = workflow.split('\njobs:\n')[1].split(/^ {2}(?=[\w-]+:$)/m).filter((job) => /^[\w-]+:\n/.test(job));
+  const update = jobs.find((job) => job.startsWith('update:'));
+  assert.match(update, /\n {4}if: \$\{\{ inputs\.update \}\}\n/);
+  assert.doesNotMatch(update, /upload-artifact|rust-cache|secrets\.|permissions:/);
+  assert.equal(jobs.length, 5);
+  for (const job of jobs) if (job !== update) assert.match(job, /\n {4}if: \$\{\{ !inputs\.update \}\}\n/);
+  // It changes what Windows trusts, so never on a person's computer.
+  const env = { ...process.env, GITHUB_ACTIONS: '' };
+  assert.equal(spawnSync(process.execPath, ['scripts/test-update.mjs'], { env }).status, 1);
+});
