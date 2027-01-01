@@ -27,10 +27,10 @@ const PICTURES: &str = "pic://localhost/";
 const TOKENS: &str = include_str!("../../src/theme/tokens.css");
 const STYLE: &str = include_str!("frame.css");
 /// The only script that runs in the frame. It reports how tall the message is, which link is in use, and the keys
-/// Escape and Ctrl+F.
+/// Escape, Ctrl+F, and zoom. When the page asks, it makes the message larger, and finds words in it.
 const SCRIPT: &str = include_str!("frame.js");
 /// The policy allows the script by this. A test prints the right one when the script changes.
-const SCRIPT_HASH: &str = "sha256-KWNJNjTmDrQtOZVb4p/jfMGJ9ts2XLT1+yEIdfeJv9E=";
+const SCRIPT_HASH: &str = "sha256-J7udIktwRhCg9Wl/UEhsm7/QGaqV2JjS4GeOiVtzO98=";
 /// The oldest one goes away when there are more, if the page forgot to say so.
 const MOST: usize = 1000;
 

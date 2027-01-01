@@ -1,4 +1,5 @@
 mod accounts;
+mod attachments;
 mod frame;
 mod startup;
 mod storage;
@@ -49,6 +50,9 @@ pub fn run() {
             frame::show_message,
             frame::hide_message,
             frame::open_link,
+            attachments::open_attachment,
+            attachments::save_attachment,
+            attachments::message_source,
             tray::explain_tray,
             tray::tray_explained,
             tray::close_window,
@@ -81,6 +85,10 @@ pub fn run() {
             let handle = app.handle().clone();
             let data = app.path().app_local_data_dir()?;
             app.state::<updates::Updates>().keep_in(storage::updates_folder(&data));
+            // What was opened last time goes now.
+            let temp = storage::opened_folder(&data);
+            attachments::clean(&temp);
+            app.manage(attachments::Temp(temp));
             app.manage(storage::for_app(data));
             let hidden = startup::starts_hidden();
             let main = WebviewWindowBuilder::from_config(app, &window)?
@@ -122,6 +130,9 @@ pub fn run() {
         // Every way out comes by here, also a restart. Only the installer of an update ends Heron without it.
         .run(|app, event| {
             if let RunEvent::Exit = event {
+                if let Some(temp) = app.try_state::<attachments::Temp>() {
+                    attachments::clean(&temp.0);
+                }
                 storage::close(app);
             }
         });

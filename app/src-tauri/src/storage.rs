@@ -60,9 +60,16 @@ pub fn name() -> &'static str {
 
 /// Where a downloaded update waits for the next start. A test has its own folder here too.
 pub fn updates_folder(data: &Path) -> PathBuf {
-    env::var_os(TEST_FOLDER)
-        .map_or_else(|| data.to_path_buf(), PathBuf::from)
-        .join("updates")
+    own_folder(data).join("updates")
+}
+
+/// Where the temporary copies of opened attachments go.
+pub fn opened_folder(data: &Path) -> PathBuf {
+    own_folder(data).join("opened")
+}
+
+fn own_folder(data: &Path) -> PathBuf {
+    env::var_os(TEST_FOLDER).map_or_else(|| data.to_path_buf(), PathBuf::from)
 }
 
 /// The test of the finished app sets HERON_TEST_FOLDER, so that it never touches real mail or the real key.
@@ -295,6 +302,16 @@ mod tests {
         keys.set("Database key", &Secret::random().unwrap()).unwrap();
         fs::write(dir.path().join("heron.db"), GARBAGE).unwrap();
         (dir, keys)
+    }
+
+    #[test]
+    fn opened_attachments_have_a_folder_of_their_own_below_the_data() {
+        // The test of the finished app is the only one that names another folder.
+        if env::var_os(TEST_FOLDER).is_none() {
+            let data = Path::new("data");
+            assert_eq!(opened_folder(data), data.join("opened"));
+            assert_ne!(opened_folder(data), updates_folder(data));
+        }
     }
 
     #[test]

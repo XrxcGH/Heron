@@ -230,7 +230,7 @@ it('shows a damaged message, and the name and size of an attachment', async () =
   source.conversation.mockImplementation(async () =>
     mailConversation(mailRow(0), [
       storedMessage({ id: '1', read: false, damaged: true }),
-      storedMessage({ id: '2', attachments: [{ name: 'plan.pdf', size: 12_288 }] }),
+      storedMessage({ id: '2', attachments: [{ name: 'plan.pdf', size: 12_288, position: 1, kept: true }] }),
     ]),
   );
   await start();

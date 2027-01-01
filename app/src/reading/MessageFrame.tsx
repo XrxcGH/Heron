@@ -1,5 +1,25 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { readReport, shortAddress, type Frames, type Look, type Shown } from './frames';
+import { bringIntoView } from './find';
+import { readReport, shortAddress, type Frames, type Key, type Look, type Shown } from './frames';
+
+/** What is looked for in a message. */
+export type Find = {
+  words: string;
+  /** The place in this message to show, if the one in use is here. */
+  show: number | null;
+  /** Changes with each step, so that the same place can be shown again. */
+  go: number;
+  onFound(count: number): void;
+};
+
+/** A key that was pressed in a frame, as if it was pressed here, so that the rest of the app does not need to know about frames. */
+const PRESSED: Record<Key, KeyboardEventInit> = {
+  back: { key: 'Escape' },
+  find: { key: 'f', ctrlKey: true },
+  in: { key: '+', ctrlKey: true },
+  out: { key: '-', ctrlKey: true },
+  actual: { key: '0', ctrlKey: true },
+};
 
 type Props = {
   frames: Frames;
@@ -13,6 +33,9 @@ type Props = {
   askPictures: boolean;
   /** After the message got taller or shorter. */
   onSize?(): void;
+  /** How large the message is, in percent. */
+  zoom?: number;
+  find?: Find;
 };
 
 /** The look of the app now, as text, so that equal looks are equal. */
@@ -30,13 +53,21 @@ function watchLook(changed: () => void): () => void {
 }
 
 /** Shows a message exactly as tall as it is. Nothing in it can reach the app or the internet. */
-export function MessageFrame({ frames, raw, id: stored, title, askPictures, onSize }: Props) {
+export function MessageFrame({ frames, raw, id: stored, title, askPictures, onSize, zoom = 100, find }: Props) {
   const look = useSyncExternalStore(watchLook, readLook);
   const [allowed, setAllowed] = useState(false);
   const [shown, setShown] = useState<(Shown & { look: string }) | 'failed' | null>(null);
   const [height, setHeight] = useState(0);
   const [link, setLink] = useState<string | null>(null);
   const frame = useRef<HTMLIFrameElement>(null);
+  /** Counts the pages that loaded in the frame. Each one has to be told again. */
+  const [loaded, setLoaded] = useState(0);
+  /** Where the place in use is, from the top of the frame. */
+  const [spot, setSpot] = useState<{ at: number } | null>(null);
+  const finding = useRef(find);
+  useLayoutEffect(() => {
+    finding.current = find;
+  });
   const pictures = allowed || !askPictures;
   // A message with its own colors stays as it is when the app changes, with its open quotes and its focus.
   const used = shown && shown !== 'failed' && !shown.plain ? shown.look : look;
@@ -68,12 +99,35 @@ export function MessageFrame({ frames, raw, id: stored, title, askPictures, onSi
       const report = readReport(event.data, links);
       if (report && 'height' in report) setHeight(report.height);
       else if (report && 'link' in report) setLink(report.link);
-      // As if it was pressed here, so that the rest of the app does not need to know about frames.
-      else if (report) frame.current.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, ...(report.key === 'back' ? { key: 'Escape' } : { key: 'f', ctrlKey: true }) }));
+      else if (report && 'found' in report) finding.current?.onFound(report.found);
+      // Only a message that was asked to show a place can scroll the conversation.
+      else if (report && 'at' in report) finding.current?.show != null && setSpot({ at: report.at });
+      else if (report) frame.current.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, ...PRESSED[report.key] }));
     };
     window.addEventListener('message', listen);
     return () => window.removeEventListener('message', listen);
   }, [links]);
+
+  // The frame has an origin of its own, which cannot be named. Its script hears only this page.
+  const tell = (message: object) => frame.current?.contentWindow?.postMessage(message, '*');
+  // A message that was never made larger or searched hears nothing.
+  const zoomed = useRef(false);
+  useEffect(() => {
+    zoomed.current ||= zoom !== 100;
+    if (loaded && zoomed.current) tell({ zoom: zoom / 100 });
+  }, [zoom, loaded]);
+  const searched = useRef(false);
+  useEffect(() => {
+    searched.current ||= !!find?.words;
+    if (loaded && searched.current) tell({ find: find?.words ?? '', show: find?.show ?? null });
+  }, [find?.words, find?.show, find?.go, loaded]);
+  useLayoutEffect(() => {
+    if (spot && frame.current) bringIntoView(frame.current, spot.at);
+  }, [spot]);
+  // There is nothing to find in a message that cannot be shown.
+  useEffect(() => {
+    if (shown === 'failed') find?.onFound(0);
+  }, [shown, find?.words]);
 
   const sized = useRef(onSize);
   useEffect(() => {
@@ -100,7 +154,7 @@ export function MessageFrame({ frames, raw, id: stored, title, askPictures, onSi
           </button>
         </div>
       )}
-      {shown && <iframe key={shown.address} ref={frame} className="message-frame" title={title} src={shown.address} sandbox="allow-scripts allow-popups" referrerPolicy="no-referrer" style={{ height }} />}
+      {shown && <iframe key={shown.address} ref={frame} className="message-frame" title={title} src={shown.address} sandbox="allow-scripts allow-popups" referrerPolicy="no-referrer" style={{ height }} onLoad={() => setLoaded((count) => count + 1)} />}
       {link !== null && (
         // The screen reader says the link itself.
         <div className="link-address" aria-hidden="true">

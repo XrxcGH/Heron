@@ -73,8 +73,10 @@ function standIn(document_) {
         if (mail.conversation === 'gone') return null;
         const { accountId, subject, people } = row(Number(values.id.slice(1)));
         const message = (id, more) => ({ id, from: people[0], to: [{ name: 'Ana', address: 'ana@example.com' }], date: Date.UTC(2026, 0, 5, 12), read: false, preview: 'Here is the plan.', damaged: false, attachments: [], ...more });
-        return { id: values.id, accountId, subject, spam: false, messages: [message('1', { damaged: true }), message('2', { attachments: [{ name: `${'plan'.repeat(30)}.pdf`, size: 123_456 }] })] };
+        return { id: values.id, accountId, subject, spam: false, messages: [message('1', { damaged: true }), message('2', { attachments: [{ name: `${'plan'.repeat(30)}.pdf`, size: 123_456, position: 1, kept: true }, { name: 'photos.zip', size: 2_000_000, position: 2, kept: false }] })] };
       }
+      if (command === 'message_source') return { text: `Subject: Plans\r\nX-Long: ${'plan'.repeat(200)}\r\n\r\n${'Here is the plan.\r\n'.repeat(100)}`, cut: true, missing: true };
+      if (command === 'open_attachment') return { is: 'ask', name: `${'plan'.repeat(30)}.html`, kind: 'a web page or drawing that can run scripts' };
       if (command === 'account_details') return values.id === '2' ? { signIn: 'google' } : { signIn: 'password', servers, reading: 'ana@example.com', sending: 'ana@example.com', appPassword: false };
       if (command === 'find_servers') return [{ ...servers, signIn: 'password', source: 'dns', confirm: true }];
       if (command === 'check_sign_in') return { side: 'reading', error: 'refused' };
@@ -108,7 +110,7 @@ const STORED = [
 ];
 
 /** A message in a frame says how tall it is, and which link is under the pointer. */
-const FRAME = `data:text/html,${encodeURIComponent('<!doctype html><html lang="en"><title>Message</title><body style="margin:0;font:14px/20px Arial"><p>Hello</p><script>parent.postMessage({ height: 300 }, "*"); parent.postMessage({ link: "https://example.net/plan" }, "*")</script>')}`;
+const FRAME = `data:text/html,${encodeURIComponent('<!doctype html><html lang="en"><title>Message</title><body style="margin:0;font:14px/20px Arial"><p>Hello</p><script>parent.postMessage({ height: 300 }, "*"); parent.postMessage({ link: "https://example.net/plan" }, "*"); addEventListener("message", (event) => event.data.find && parent.postMessage({ found: 3 }, "*"))</script>')}`;
 
 const source = (path) => readFileSync(join(import.meta.dirname, '..', 'app', path), 'utf8');
 /** Plain text with a link and an open quote, with the styles that Heron gives every message. `root` has the look of the app. */
@@ -313,6 +315,20 @@ async function mailStates(page, open, state) {
   await message();
   await page.getByRole('button', { name: 'Close this note' }).waitFor();
   await state('mail: damaged message, and the note about unread mail');
+  await page.getByRole('button', { name: 'Find in this conversation' }).click();
+  await page.getByRole('textbox', { name: 'Find in this conversation' }).fill('plan');
+  await page.getByText('1 of 3').waitFor();
+  await state('mail: find in the conversation');
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: /^More for the message/ }).first().click();
+  await page.getByRole('menuitem', { name: 'View source and headers' }).click();
+  await page.getByRole('region', { name: 'Source of the message' }).waitFor();
+  await state('dialog: source and headers');
+  await page.keyboard.press('Escape');
+  await page.getByRole('dialog').waitFor({ state: 'detached' });
+  await page.getByRole('button', { name: /^Open plan/ }).click();
+  await page.getByRole('dialog', { name: 'Open this file?' }).waitFor();
+  await state('dialog: a risky file');
   await openMail({ state: { is: 'syncing', done: 12_000, total: 50_000 } });
   await page.getByText('Getting mail').waitFor();
   await state('mail: getting mail');

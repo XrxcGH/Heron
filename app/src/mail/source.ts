@@ -1,5 +1,6 @@
 // Where the page gets its mail: the sample mail, or the mail that the app keeps. The two never mix.
 import type { Problem } from '../accounts/source';
+import type { Files } from '../reading/files';
 import { conversationsIn, tabOf } from './sample';
 import { folderKey, type Account, type Conversation, type FolderRef, type Mailbox, type Message, type Person, type Tab } from './types';
 
@@ -42,7 +43,8 @@ export type StoredMessage = Omit<Message, 'body' | 'raw' | 'quoted' | 'attachmen
   preview: string;
   /** It is damaged on this computer, and will be fetched again. */
   damaged: boolean;
-  attachments: { name: string; size: number }[];
+  /** `position` is where it is in the message, and `kept` whether it is still on this computer. */
+  attachments: { name: string; size: number; position: number; kept: boolean }[];
 };
 
 export type MailConversation = {
@@ -69,6 +71,8 @@ export type MailSource = {
   onChange(listener: (change: Change) => void): () => void;
   /** Only sample mail is marked read when it is opened, until real mail can be changed. */
   markRead?(id: string): void;
+  /** The originals of stored mail and their attachments. Sample mail has neither. */
+  files?: Files;
 };
 
 const isUnread = (conversation: Conversation) => conversation.messages.some((message) => !message.read);
@@ -156,5 +160,10 @@ export function realMail(
     list: (folder, tab, from, count, keep) => invoke('list_mail', { folder, tab, from, count, keep }),
     conversation: (id) => invoke('read_conversation', { id }),
     onChange: (listener) => onEvent<Change>('mail', listener),
+    files: {
+      source: (uid) => invoke('message_source', { uid }),
+      open: (uid, position, sure, download) => invoke('open_attachment', { uid, position, sure, download }),
+      save: (uid, position) => invoke('save_attachment', { uid, position }),
+    },
   };
 }

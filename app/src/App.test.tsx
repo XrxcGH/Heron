@@ -700,7 +700,13 @@ describe('focus is never lost', () => {
     list().focus();
     await userEvent.keyboard('{ArrowDown}');
     document.querySelector<HTMLElement>(place)!.focus();
-    await search(command);
+    // In the reading pane, Ctrl+F looks in the conversation, so the search box is reached by itself.
+    if (place === '.reading-scroll') {
+      document.getElementById('search')!.focus();
+      await userEvent.keyboard(`${command}{Enter}`);
+      await settle();
+      await settle();
+    } else await search(command);
     expect(document.querySelector(place)).toBeNull();
     expect(document.activeElement).not.toBe(document.body);
   });
