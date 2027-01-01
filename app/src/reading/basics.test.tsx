@@ -13,8 +13,13 @@ const ana = { name: 'Ana', address: 'ana@example.com' };
 const sample = (id: string, body: string, quoted?: string) => ({ id, from: ana, to: [ana], date: 0, body: [body], quoted: quoted ? [quoted] : undefined, read: true });
 const plans: MailConversation = { id: 'c', accountId: 'a', subject: 'Plans', messages: [sample('1', 'The plan is ready. Plan well.', 'The old plan.'), sample('2', 'No other plan.')] };
 
+/** In a pane with a height, because the reading pane has none of its own. */
 const draw = (conversation: MailConversation, files: Files | null = null) =>
-  render(<ReadingPane key={conversation.id} account={account} conversation={conversation} unreadIds={conversation.messages.map((m) => m.id)} frames={null} askPictures={false} files={files} />);
+  render(
+    <div style={{ height: 600, display: 'grid' }}>
+      <ReadingPane key={conversation.id} account={account} conversation={conversation} unreadIds={conversation.messages.map((m) => m.id)} frames={null} askPictures={false} files={files} />
+    </div>,
+  );
 const button = (name: string) => page.getByRole('button', { name, exact: true });
 const scroller = () => document.querySelector<HTMLElement>('.reading-scroll')!;
 const field = () => page.getByRole('textbox', { name: 'Find in this conversation' });

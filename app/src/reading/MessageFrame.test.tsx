@@ -429,8 +429,8 @@ describe('a conversation with a message in a frame', () => {
   });
 
   it('scrolls to what is found far down in a message', async () => {
-    await render(<div style={{ height: 500, display: 'grid' }}><ReadingPane account={account} conversation={{ ...conversation, messages: [message('1')] }} unreadIds={[]} frames={made('<div style="height:900px"></div><div style="height:20px">needle</div>')} askPictures={false} /></div>);
-    await tall(920);
+    await render(<div style={{ height: 500, display: 'grid' }}><ReadingPane account={account} conversation={{ ...conversation, messages: [message('1')] }} unreadIds={[]} frames={made('<div style="height:900px"></div><div style="height:40px">needle</div>')} askPictures={false} /></div>);
+    await tall(940);
     await page.getByRole('button', { name: 'Find in this conversation' }).click();
     await page.getByRole('textbox', { name: 'Find in this conversation' }).fill('needle');
     await waitFor(() => expect(document.querySelector('.find-count')!.textContent).toBe('1 of 1'));

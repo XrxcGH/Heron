@@ -270,6 +270,10 @@ blockquote {
   gap: 0;
   margin-left: auto;
 }
+/* Level with the percentage beside it. */
+.reading-tools .icon {
+  translate: 0 var(--mark-drop);
+}
 .find-bar {
   display: flex;
   align-items: center;
