@@ -17,7 +17,7 @@ import {
   type Layout,
   type PaneId,
 } from './layout/layout';
-import { readTimeZone } from './list/dates';
+import { checkedAt, readTimeZone } from './list/dates';
 import { MessageList } from './list/MessageList';
 import { useRows, type Load } from './list/rows';
 import { asker } from './mail/ask';
@@ -137,16 +137,22 @@ function useAccounts(source: MailSource | null, stored: Stored['is'] | undefined
 }
 
 /** The unread counts by folder. Empty until they are read. */
-function useUnread(source: MailSource | null): { counts: Map<string, number>; known: boolean } {
+function useUnread(source: MailSource | null) {
   const [read, setRead] = useState<{ source: MailSource; counts: Map<string, number> } | null>(null);
+  const [failed, setFailed] = useState(false);
+  const again = useRef(() => {});
   useLayoutEffect(() => {
     if (!source) return;
     const asking = asker(
       () => source.unread(),
-      (counts) => setRead({ source, counts: new Map(Object.entries(counts)) }),
+      (counts) => {
+        setRead({ source, counts: new Map(Object.entries(counts)) });
+        setFailed(false);
+      },
       // The counts stay as they were until the next change.
-      () => {},
+      () => setFailed(true),
     );
+    again.current = asking.ask;
     const stop = source.onChange((change) => change.lists && asking.ask());
     asking.ask();
     return () => {
@@ -155,7 +161,8 @@ function useUnread(source: MailSource | null): { counts: Map<string, number>; kn
     };
   }, [source]);
   const known = read !== null && read.source === source;
-  return { counts: known ? read.counts : new Map(), known };
+  // Only a count that never arrived is worth a word.
+  return { counts: known ? read.counts : new Map<string, number>(), known, failed: failed && !known, retry: () => again.current() };
 }
 
 /** One conversation, read again when it changes. `value` is `undefined` while it is read, and `null` when it is gone. */
@@ -172,7 +179,8 @@ function useConversation(source: MailSource, id: string | null, folder: FolderRe
       // What is on screen stays, if it was read before.
       () => setRead((old) => (old?.source === source && old.id === id && old.junk === junk && old.value !== undefined ? old : { source, id, junk })),
     );
-    const stop = source.onChange((change) => change.conversations.includes(id) && asking.ask());
+    // A change of real mail that names no conversation can be about any, such as when an account is removed.
+    const stop = source.onChange((change) => (change.conversations.includes(id) || (source === mail && change.lists && !change.conversations.length)) && asking.ask());
     asking.ask();
     return () => {
       stop();
@@ -267,8 +275,9 @@ export function App() {
   const real = useAccounts(mail, stored?.is);
   /** With an account, there is real mail only. Without one, there is the sample mail only. */
   const isReal = mail !== null && real.accounts !== null && real.accounts.length > 0;
-  /** Before the app has answered, neither shows. */
-  const pending = real.accounts === null && !real.failed;
+  /** Before the app has answered, and when it cannot say whether there is an account, neither shows. */
+  const pending = !isReal && (real.accounts === null || real.failed);
+  const unreadable = pending && real.failed;
   const source: MailSource = isReal ? mail! : sample;
   const checkMail = isReal ? mail!.check : undefined;
   const sampleAccounts = useMemo(() => box.accounts.map((a) => ({ ...a, others: [], state: { is: 'ready' }, lastSync: null }) satisfies MailAccount), [box]);
@@ -277,7 +286,7 @@ export function App() {
   const tab = hiddenTabs.includes(chosenTab) ? 'people' : chosenTab;
   // Real mail is not sorted into tabs yet.
   const tabbed = folder.folder === 'inbox' && !isReal && !pending;
-  const { counts, known } = useUnread(pending ? null : source);
+  const { counts, known, failed: uncounted, retry: recount } = useUnread(pending ? null : source);
   const unreadCount = counts.get(folderKey(ALL_INBOXES)) ?? 0;
   useEffect(() => {
     if (known) setUnread(unreadCount);
@@ -495,7 +504,7 @@ export function App() {
       ...(checkMail ? [{ id: 'check-mail', title: 'Check for new mail', group: 'Command', keywords: 'get sync refresh f5', run: checkMail } satisfies Command] : []),
       ...(check ? [{ id: 'check', title: 'Check for updates', group: 'Command', keywords: 'upgrade new version', run: check } satisfies Command] : []),
       ...(quit ? [{ id: 'quit', title: 'Quit', group: 'Command', keywords: 'exit close stop', run: quit } satisfies Command] : []),
-      ...(Object.keys(ROWS) as RowId[]).filter((id) => (startup || id !== 'startup') && (accounts || id !== 'manage')).map((id): Command => ({ id: `row-${id}`, title: ROWS[id].title, group: 'Setting', keywords: ROWS[id].words, run: () => (id === 'manage' ? openAccounts() : openSettings(id)) })),
+      ...(Object.keys(ROWS) as RowId[]).filter((id) => (startup || id !== 'startup') && (accounts || id !== 'manage') && !(isReal && (id === 'hiddenTabs' || id === 'sampleSize'))).map((id): Command => ({ id: `row-${id}`, title: ROWS[id].title, group: 'Setting', keywords: ROWS[id].words, run: () => (id === 'manage' ? openAccounts() : openSettings(id)) })),
       ...MODES.map((mode): Command => ({ id: mode, title: `Mode: ${capital(mode)}`, group: 'Setting', keywords: 'theme appearance', run: () => change({ mode }) })),
       ...DENSITIES.map((density): Command => ({ id: density, title: `Density: ${capital(density)}`, group: 'Setting', keywords: 'spacing rows', run: () => change({ density }) })),
       ...[
@@ -513,7 +522,7 @@ export function App() {
         },
       })),
     ];
-  }, [mailAccounts, change, cramped, fit.tight, goTo, openAccounts, openSettings, roomRight, roomBottom, setLayout, single, checkMail]);
+  }, [mailAccounts, isReal, change, cramped, fit.tight, goTo, openAccounts, openSettings, roomRight, roomBottom, setLayout, single, checkMail]);
 
   function paneMenu(id: PaneId): MenuItem[] {
     const [before, after] = drawn.stacked && id !== 'nav' ? ['Move up', 'Move down'] : ['Move left', 'Move right'];
@@ -595,6 +604,14 @@ export function App() {
           ))}
         </div>
       )}
+      {unreadable && (
+        <div className="pane-empty">
+          <p>Heron could not read your accounts. Try again, or close Heron and open it again.</p>
+          <button type="button" className="btn" onClick={real.retry}>
+            Try again
+          </button>
+        </div>
+      )}
       {rows.failed && (
         <div className="list-failed" role="alert">
           <p>Heron could not read this folder. Try again, or close Heron and open it again.</p>
@@ -610,10 +627,10 @@ export function App() {
           </button>
         </div>
       )}
-      {rows.total === 0 ? (
-        <p className="pane-empty">{isReal && mailAccounts.some((a) => a.state.is === 'syncing') ? 'Nothing here yet. Heron is getting your mail.' : 'Nothing here.'}</p>
+      {unreadable ? null : rows.total === 0 ? (
+        <p className="pane-empty">{emptyWords()}</p>
       ) : (
-        <>
+        <div className="column list-body">
           <MessageList
             label={tabbed ? `${folderTitle(folder, mailAccounts)}, ${TAB_NAMES[tab]}` : folderTitle(folder, mailAccounts)}
             list={rows}
@@ -634,11 +651,18 @@ export function App() {
               <p className="pane-empty">Loading this folder</p>
             </Later>
           )}
-        </>
+        </div>
       )}
     </div>,
     showFolders,
   );
+
+  /** Never "Nothing here." while mail of the folder can still be on its way. */
+  function emptyWords() {
+    const of = isReal ? mailAccounts.filter((a) => folder.account === 'all' || a.id === folder.account) : [];
+    if (of.some((a) => a.state.is === 'syncing' || (a.lastSync === null && a.state.is !== 'problem'))) return 'Nothing here yet. Heron is getting your mail.';
+    return of.some((a) => a.lastSync === null) ? 'Nothing here yet. Heron cannot get your mail. Choose Manage accounts to see why.' : 'Nothing here.';
+  }
 
   function openMessage() {
     setMessageOpen(true);
@@ -773,26 +797,45 @@ export function App() {
     shows('reading') && message(),
   ];
 
-  /** What the status bar says about real mail. Progress is not read aloud, so it stands beside the words that are. */
+  /** From the status bar. Where the page already shows, it goes to the account that has the problem. */
+  function toAccounts() {
+    if (page !== 'accounts') return openAccounts();
+    const at = document.querySelector<HTMLElement>('[data-problem]') ?? document.querySelector<HTMLElement>('main[aria-label="Accounts"] h1');
+    at?.focus();
+  }
+
+  /** What the status bar says about real mail. Progress and times are not read aloud, so they stand beside the words that are. */
   function mailStatus() {
     const broken = mailAccounts.filter((a) => a.state.is === 'problem');
     const syncing = mailAccounts.flatMap((a) => (a.state.is === 'syncing' ? [a.state] : []));
     const total = syncing.reduce((sum, state) => sum + state.total, 0);
     const done = syncing.reduce((sum, state) => sum + state.done, 0);
     const words = real.failed
-      ? `Heron could not read your accounts${isReal ? '' : ', so this is sample mail'}. Try again, or close Heron and open it again.`
+      ? 'Heron could not read your accounts. Try again, or close Heron and open it again.'
       : broken.length
         ? `Heron cannot get mail for ${allOf.format(broken.map((a) => a.name))}.`
-        : syncing.length
-          ? 'Getting mail'
-          : 'All accounts are up to date.';
-    const action = real.failed ? { label: 'Try again', run: real.retry } : broken.length ? { label: 'Manage accounts', run: openAccounts } : null;
+        : uncounted
+          ? 'Heron could not count your unread mail. Try again, or close Heron and open it again.'
+          : mailAccounts.some((a) => a.lastSync === null)
+            ? 'Getting your mail for the first time'
+            : syncing.length
+              ? 'Getting mail'
+              : null;
+    const action = real.failed
+      ? { label: 'Try again', run: real.retry }
+      : broken.length
+        ? { label: 'Manage accounts', run: toAccounts }
+        : uncounted
+          ? { label: 'Try again', run: recount }
+          : null;
     // An update takes the place of good news only.
     if (updates?.shows && !action) return null;
     return (
       <>
         <span>
           <span role="status">{words}</span>
+          {/* The oldest, so that it holds for every account, also without a network. */}
+          {words === null && `Mail was last checked ${checkedAt(Math.min(...mailAccounts.map((a) => a.lastSync!)), now)}.`}
           {!action && total > 0 && `, ${done.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} ${total === 1 ? 'message' : 'messages'}`}
         </span>
         {action && (
@@ -864,9 +907,9 @@ export function App() {
       </header>
       <div className="column" ref={pageRef}>
         {page === 'settings' && (
-          <SettingsPage settings={settings} accounts={mailAccounts} marks={marks} tabNames={TAB_NAMES} updates={updates} onChange={change} onClose={closeSettings} onAccounts={accounts && openAccounts} goTo={row} />
+          <SettingsPage settings={settings} real={isReal} accounts={mailAccounts} marks={marks} tabNames={TAB_NAMES} updates={updates} onChange={change} onClose={closeSettings} onAccounts={accounts && openAccounts} goTo={row} />
         )}
-        {page === 'accounts' && accounts && <AccountsPage accounts={accounts} onClose={() => openSettings('manage')} />}
+        {page === 'accounts' && accounts && <AccountsPage accounts={accounts} changes={mail?.onChange} onClose={() => openSettings('manage')} />}
         {/* Stays behind the other pages, so the list keeps its place and the messages stay open. */}
         <main className={`panes${page !== 'mail' ? ' behind' : ''}`} aria-label="Mail" style={{ gridTemplate: gridTemplate(drawn, fit.sizes) }}>
           <h1 className="sr-only">Mail</h1>
@@ -874,10 +917,11 @@ export function App() {
         </main>
       </div>
       <footer className="statusbar">
-        <span>
+        {/* With no words of its own, it takes no room before the words about real mail. */}
+        <span className={updates?.shows || (!isReal && !pending) ? undefined : 'blank'}>
           {/* Only updates are read aloud, and not the ordinary text that comes back after them. */}
           <span role="status">{updates?.shows && updates.words}</span>
-          {!updates?.shows && !isReal && !pending && !real.failed && 'Sample mail. Heron is not connected to any account.'}
+          {!updates?.shows && !isReal && !pending && 'Sample mail. Heron is not connected to any account.'}
         </span>
         {updates?.shows && (updates.action || updates.busy) && (
           <button type="button" className="btn ghost" aria-disabled={updates.busy || undefined} onClick={updates.action?.run}>
@@ -908,7 +952,7 @@ export function App() {
           onCancel={() => setClosing(false)}
         />
       )}
-      {help && <HelpDialog topic={help} sample={!isReal} updates={!!updates?.works} onClose={() => setHelp(null)} />}
+      {help && <HelpDialog topic={help} sample={unreadable ? null : !isReal} updates={!!updates?.works} onClose={() => setHelp(null)} />}
     </div>
   );
 }

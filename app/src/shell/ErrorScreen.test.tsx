@@ -29,7 +29,8 @@ it('says what happened, and reloads or quits only when asked, also by keyboard',
     </ErrorScreen>,
   );
   await expect.element(page.getByRole('alertdialog', { name: 'Heron ran into a problem' })).toBeVisible();
-  expect(document.body.textContent).toContain('Your mail is safe.');
+  expect(document.body.textContent).toContain('Heron has not changed any mail on your mail server.');
+  expect(document.body.textContent).not.toContain('Nothing was deleted');
   expect(buttons()).toEqual(['Reload', 'Quit Heron']);
   expect(focused()).toBe('Reload');
   expect(reload).not.toHaveBeenCalled();

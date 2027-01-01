@@ -2,7 +2,7 @@
 
 An open-source desktop email app for people with several accounts from different providers. Windows first.
 
-> **Early development.** Heron cannot connect to an account yet. The first builds show sample mail, so the window and its layout can be tried.
+> **Early development.** Heron can receive and read mail from your accounts. It cannot send, archive, or delete yet, and it has not been tried with real accounts. Without an account, it shows sample mail, so the window and its layout can be tried.
 
 ## What it will do
 

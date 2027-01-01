@@ -26,6 +26,8 @@ import './settings.css';
 type Props = {
   settings: Settings;
   accounts: Account[];
+  /** Whether the mail is real, which has no tabs and no sample size yet. */
+  real: boolean;
   marks: AccountMarks;
   tabNames: Record<Tab, string>;
   updates: UpdateState | null;
@@ -45,7 +47,7 @@ type Row = { id: RowId; /** More words that find it. */ words?: string; control:
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-export function SettingsPage({ settings, accounts, marks, tabNames, updates, onChange, onClose, onAccounts, goTo }: Props) {
+export function SettingsPage({ settings, real, accounts, marks, tabNames, updates, onChange, onClose, onAccounts, goTo }: Props) {
   const [query, setQuery] = useState('');
   const [asking, setAsking] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -268,7 +270,8 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
 
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const matches = (row: Row) => words.every((word) => `${Object.values(ROWS[row.id]).join(' ')} ${row.words ?? ''}`.toLowerCase().includes(word));
-  const shown = groups.map((group) => ({ ...group, rows: group.rows.filter(matches) })).filter((group) => group.rows.length);
+  const applies = (row: Row) => !real || (row.id !== 'hiddenTabs' && row.id !== 'sampleSize');
+  const shown = groups.map((group) => ({ ...group, rows: group.rows.filter((row) => applies(row) && matches(row)) })).filter((group) => group.rows.length);
 
   return (
     <main ref={page} className="settings" aria-label="Settings">

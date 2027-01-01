@@ -61,16 +61,21 @@ function standIn(document_) {
         if (!mail) return [];
         const others = [{ id: 'long', name: '2026'.repeat(40) }, ...Array.from({ length: 200 }, (_, n) => ({ id: `f${n}`, name: `Folder ${n}` }))];
         const state = mail.state ?? { is: 'ready' };
+        const lastSync = mail.first ? null : Date.UTC(2026, 0, 5, 12);
         return [
-          { id: '1', name: 'Studio', address: 'ana@example.com', others, state, lastSync: null },
-          { id: '2', name: 'Home and the garden club of the north side', address: 'ana@example.net', others: [], state, lastSync: null },
+          { id: '1', name: 'Studio', address: 'ana@example.com', others, state, lastSync },
+          { id: '2', name: 'Home and the garden club of the north side', address: 'ana@example.net', others: [], state, lastSync },
         ];
       }
-      if (command === 'mail_unread') return { 'all/inbox': 1200, '1/inbox': 1200, '1/other/f1': 3 };
+      if (command === 'mail_unread') {
+        if (mail.unread === 'fails') throw new Error('made up');
+        return { 'all/inbox': 1200, '1/inbox': 1200, '1/other/f1': 3 };
+      }
       const row = (n) => ({ id: `r${n}`, accountId: n % 2 ? '2' : '1', subject: `Plans for week ${n}`, people: [{ name: 'Lee Park', address: 'lee@example.net' }], preview: 'Here is the plan.', date: Date.UTC(2026, 0, 5, 12) - n * 60_000, count: 2, unread: n < 3, starred: n % 5 === 0, attachment: n % 4 === 0 });
       if (command === 'list_mail') {
         if (mail.list === 'fails') throw new Error('made up');
         if (mail.list === 'waits') return new Promise(() => {});
+        if (mail.list === 'empty') return { total: 0, rows: [], at: values.keep.map(() => null) };
         return { total: 5000, rows: Array.from({ length: values.count }, (_, n) => row(values.from + n)), at: values.keep.map((id) => Number(id.slice(1))) };
       }
       if (command === 'read_conversation') {
@@ -326,8 +331,11 @@ async function mailStates(page, open, state) {
   };
   const message = () => page.getByRole('option', { name: /Plans for week 1\b/ }).click();
   await openMail({});
-  await page.getByText('All accounts are up to date.').waitFor();
+  await page.getByText('Mail was last checked').waitFor();
   await state('mail: up to date, with other folders');
+  await openSettings(page);
+  await state('mail: settings');
+  await openMail({});
   await message();
   await page.getByRole('button', { name: 'Close this note' }).waitFor();
   await state('mail: damaged message, and the note about unread mail');
@@ -351,6 +359,12 @@ async function mailStates(page, open, state) {
   await openMail({ state: { is: 'problem', problem: { from: 'check', side: 'reading', error: 'refused' } } });
   await page.getByRole('button', { name: 'Manage accounts' }).waitFor();
   await state('mail: an account with a problem');
+  await openMail({ first: true, state: { is: 'syncing', done: 12_000, total: 50_000 } });
+  await page.getByText('Getting your mail for the first time').waitFor();
+  await state('mail: getting mail for the first time');
+  await openMail({ unread: 'fails' });
+  await page.getByText('Heron could not count your unread mail.').waitFor();
+  await state('mail: unread mail not counted');
   await openMail({ list: 'waits' });
   await page.getByText('Loading this folder').waitFor();
   await state('mail: loading');
@@ -363,9 +377,18 @@ async function mailStates(page, open, state) {
     await page.getByText(words).waitFor();
     await state(`mail: conversation ${conversation}`);
   }
-  await openMail({ accounts: 'fails' });
-  await page.getByText('Heron could not read your accounts').waitFor();
-  await state('mail: accounts not read');
+  // Without a list of messages, so `open` would wait for one.
+  for (const [name, wanted, words] of [
+    ['accounts not read', { accounts: 'fails' }, 'Heron could not read your accounts'],
+    ['nothing here', { list: 'empty' }, 'Nothing here.'],
+    ['no mail yet', { list: 'empty', first: true }, 'Heron is getting your mail.'],
+    ['no mail yet, and an account with a problem', { list: 'empty', first: true, state: { is: 'problem', problem: { from: 'check', side: 'reading', error: 'refused' } } }, 'Choose Manage accounts to see why.'],
+  ]) {
+    await page.evaluate((text) => sessionStorage.setItem('ui-audit-mail', text), JSON.stringify(wanted));
+    await page.reload();
+    await page.getByText(words).first().waitFor();
+    await state(`mail: ${name}`);
+  }
   await page.evaluate(() => sessionStorage.removeItem('ui-audit-mail'));
 }
 

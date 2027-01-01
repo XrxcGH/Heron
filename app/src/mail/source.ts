@@ -158,14 +158,15 @@ export function sampleSource(box: Mailbox, read: Set<string>, hidden: Tab[]): Ma
 /** The mail that the app keeps. */
 export function realMail(
   invoke: <T>(command: string, values: Record<string, unknown>) => Promise<T>,
-  onEvent: <T>(name: string, heard: (value: T) => void) => () => void,
+  onEvent: <T>(name: string, heard: (value: T) => void, listening?: () => void) => () => void,
 ): MailSource {
   return {
     accounts: () => invoke('mail_accounts', {}),
     unread: () => invoke('mail_unread', {}),
     list: (folder, tab, from, count, keep) => invoke('list_mail', { folder, tab, from, count, keep }),
     conversation: (id, folder) => invoke('read_conversation', { id, folder }),
-    onChange: (listener) => onEvent<Change>('mail', listener),
+    // The app takes a moment to listen. What changed until then is told as a change of everything.
+    onChange: (listener) => onEvent<Change>('mail', listener, () => listener({ lists: true, conversations: [] })),
     check: () => void invoke('check_mail', {}),
     files: {
       source: (uid) => invoke('message_source', { uid }),

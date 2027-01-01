@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { asker } from '../mail/ask';
 import '../settings/settings.css';
 import { Icon } from '../shell/Icon';
 import './accounts.css';
@@ -13,32 +14,46 @@ type Open = { is: 'add' } | { is: 'edit' | 'signIn' | 'remove'; account: Account
 
 const when = (time: number) => new Date(time).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
 
-export function AccountsPage({ accounts, onClose }: { accounts: Accounts; onClose(): void }) {
+type Props = {
+  accounts: Accounts;
+  /** Calls back after each change of stored mail or an account. Returns how to stop. */
+  changes?: ((listener: () => void) => () => void) | undefined;
+  onClose(): void;
+};
+
+export function AccountsPage({ accounts, changes, onClose }: Props) {
   const [list, setList] = useState<Account[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState<Open | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
 
-  const load = useCallback(
-    () =>
-      accounts.list().then(
-        (next) => {
-          setList(next);
-          setFailed(false);
-        },
-        () => setFailed(true),
-      ),
-    [accounts],
-  );
-  useEffect(() => void load(), [load]);
+  const again = useRef(() => {});
+  useEffect(() => {
+    const asking = asker(
+      () => accounts.list(),
+      (next) => {
+        setList(next);
+        setFailed(false);
+      },
+      () => setFailed(true),
+    );
+    again.current = asking.ask;
+    const stop = changes?.(asking.ask);
+    asking.ask();
+    return () => {
+      stop?.();
+      asking.stop();
+    };
+  }, [accounts, changes]);
   useEffect(() => heading.current!.focus(), []);
   // The button that opened a dialog can be gone when it closes, or go once the list is new.
   useEffect(() => {
-    if (!open && document.activeElement === document.body) heading.current!.focus();
+    // Without scrolling, or a change while someone reads the page would jump to the top.
+    if (!open && document.activeElement === document.body) heading.current!.focus({ preventScroll: true });
   }, [open, list]);
 
   const close = () => setOpen(null);
-  const changed = () => void load();
+  const changed = () => again.current();
 
   return (
     <main className="settings" aria-label="Accounts">
@@ -70,9 +85,14 @@ export function AccountsPage({ accounts, onClose }: { accounts: Accounts; onClos
             {list.map((account) => {
               const problem = account.removing ? { what: NOT_REMOVED.what, todo: 'Part of its mail can already be gone from this computer.' } : account.problem && problemWords(account.problem);
               return (
-                <div key={account.id} className="setting stacked">
+                <div
+                  key={account.id}
+                  className="setting stacked"
+                  // The status bar sends focus to an account with a problem.
+                  {...(account.problem && !account.removing && { tabIndex: -1, 'data-problem': true, role: 'group', 'aria-labelledby': `account-${account.id}` })}
+                >
                   <div className="setting-text">
-                    <h2>{account.name}</h2>
+                    <h2 id={`account-${account.id}`}>{account.name}</h2>
                     <p>{account.address}</p>
                     <p>{account.kind === 'local' ? 'Only on this computer' : account.lastSync === null ? 'Not synced yet' : `Last synced ${when(account.lastSync)}`}</p>
                     {problem && (

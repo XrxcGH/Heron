@@ -2,11 +2,12 @@
 import axe from 'axe-core';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
+import { account, type made } from '../accounts/made';
 import { App } from '../App';
-import { mail } from '../native';
+import { accounts, mail } from '../native';
 import { render, settle, unmount } from '../test/render';
 import { mailAccount, mailConversation, mailRow, storedMessage, type madeMail } from './made';
-import type { Slice } from './source';
+import { realMail, type Slice } from './source';
 
 vi.mock('../native', async () => {
   const { made } = await import('../accounts/made');
@@ -72,7 +73,7 @@ it('shows sample mail without an account, real mail with one, and sample mail ag
   expect(announced()).toBe('Getting mail');
   source.data.accounts = [mailAccount({ name: 'Work' })];
   source.tell();
-  await vi.waitFor(() => expect(announced()).toBe('All accounts are up to date.'));
+  await vi.waitFor(() => expect(status()).toMatch(CHECKED));
 
   source.data.accounts = [];
   source.tell();
@@ -81,6 +82,34 @@ it('shows sample mail without an account, real mail with one, and sample mail ag
   expect(folders()).toEqual(['All accounts', 'Studio', 'Home', 'Garden club']);
   expect(row('Subject 0')).toBeUndefined();
   expect(rows().length).toBeGreaterThan(2);
+});
+
+/** The made-up time of the last check. A run in a later year also names that year. */
+const CHECKED = /Mail was last checked on Jan 5(, 2026)? at \d{1,2}:\d{2}\s[AP]M\./;
+
+it('says when mail was last checked by the oldest account, with no day for today', async () => {
+  source.data.accounts = [mailAccount({ lastSync: Date.now() }), mailAccount({ id: '2', name: 'Home' })];
+  await start();
+  await vi.waitFor(() => expect(status()).toMatch(CHECKED));
+  source.data.accounts = [mailAccount({ lastSync: Date.now() })];
+  source.tell({ lists: false });
+  await vi.waitFor(() => expect(status()).toMatch(/Mail was last checked at \d{1,2}:\d{2}\s[AP]M\./));
+  // A screen reader does not hear it after every check.
+  expect(announced()).toBe('');
+});
+
+it('never says that mail is complete before the first look at every folder is done', async () => {
+  source.data.accounts = [mailAccount({ lastSync: null })];
+  source.data.rows = [];
+  await render(<App />);
+  await vi.waitFor(() => expect(announced()).toBe('Getting your mail for the first time'));
+  await vi.waitFor(() => expect(document.querySelector('.pane-list .pane-empty')?.textContent).toBe('Nothing here yet. Heron is getting your mail.'));
+  source.data.accounts = [mailAccount({ lastSync: null, state: { is: 'problem', problem: { from: 'check', side: 'reading', error: 'unreachable' } } })];
+  source.tell();
+  await vi.waitFor(() => expect(document.querySelector('.pane-list .pane-empty')?.textContent).toContain('Heron cannot get your mail.'));
+  source.data.accounts = [mailAccount()];
+  source.tell();
+  await vi.waitFor(() => expect(document.querySelector('.pane-list .pane-empty')?.textContent).toBe('Nothing here.'));
 });
 
 it('says one message as one', async () => {
@@ -97,14 +126,109 @@ it('shows no mail before it knows whether there is an account', async () => {
   expect(status()).not.toContain('Sample mail');
 });
 
-it('says when the accounts cannot be read, and tries again', async () => {
+it('shows no mail when the accounts cannot be read, and tries again', async () => {
   source.accounts.mockRejectedValue(new Error('made up'));
   await render(<App />);
-  await vi.waitFor(() => expect(status()).toContain('Heron could not read your accounts, so this is sample mail.'));
-  expect(rows().length).toBeGreaterThan(2);
+  const words = () => document.querySelector('.pane-list .pane-empty')?.textContent;
+  await vi.waitFor(() => expect(words()).toContain('Heron could not read your accounts.'));
+  expect(rows()).toHaveLength(0);
+  expect(folders()).not.toContain('Studio');
+  expect(status()).not.toContain('Sample mail');
+  await button('Help').click();
+  await page.getByRole('menu').getByText('About Heron', { exact: true }).click();
+  await settle();
+  expect(document.querySelector('dialog[open]')!.textContent).toContain('Heron could not read your accounts.');
+  expect(document.querySelector('dialog[open]')!.textContent).not.toContain('not connected');
+  await button('Close').click();
   source.accounts.mockReset();
-  await button('Try again').click();
+  await page.elementLocator(document.querySelector('.pane-list')!).getByRole('button', { name: 'Try again' }).click();
   await vi.waitFor(() => expect(row('Subject 0')).toBeDefined());
+});
+
+it('says when the unread mail cannot be counted, and tries again', async () => {
+  source.unread.mockRejectedValue(new Error('made up'));
+  await start();
+  await vi.waitFor(() => expect(announced()).toContain('Heron could not count your unread mail.'));
+  source.unread.mockReset();
+  await button('Try again').click();
+  await vi.waitFor(() => expect(status()).toMatch(CHECKED));
+});
+
+it('tells each listener to read again once the app listens', () => {
+  let listening: (() => void) | undefined;
+  const onEvent = (_name: string, _heard: unknown, then?: () => void) => {
+    listening = then;
+    return () => {};
+  };
+  const listener = vi.fn();
+  realMail(vi.fn(), onEvent).onChange(listener);
+  expect(listener).not.toHaveBeenCalled();
+  listening!();
+  expect(listener).toHaveBeenCalledExactlyOnceWith({ lists: true, conversations: [] });
+});
+
+it('reads the open conversation again after a change that names none', async () => {
+  await start();
+  row('Subject 0').click();
+  await vi.waitFor(() => expect(reading()).toContain('Lee'));
+  source.data.rows = source.data.rows.slice(1);
+  source.tell();
+  await vi.waitFor(() => expect(reading()).toContain('This conversation is no longer here.'));
+});
+
+it('goes on to the neighbor of a selected row that went, and opens nothing by itself', async () => {
+  await start();
+  row('Subject 1').click();
+  await vi.waitFor(() => expect(document.querySelector('.reading-subject')?.textContent).toBe('Subject 1'));
+  source.data.rows = source.data.rows.filter((next) => next.id !== 'm1');
+  source.tell({ conversations: ['m1'] });
+  await vi.waitFor(() => expect(reading()).toContain('This conversation is no longer here.'));
+  expect(subjects()).toEqual(['Subject 0', 'Subject 2']);
+  expect(document.querySelector('.message-list [aria-selected="true"]')).toBeNull();
+  list().focus();
+  await userEvent.keyboard('{ArrowDown}');
+  await vi.waitFor(() => expect(row('Subject 2').getAttribute('aria-selected')).toBe('true'));
+});
+
+it('offers no setting that does nothing with real mail', async () => {
+  await start();
+  await button('Settings').click();
+  await settle();
+  const titles = [...document.querySelectorAll('.setting h3')].map((next) => next.textContent);
+  expect(titles).toContain('Message list');
+  expect(titles).not.toContain('Inbox tabs');
+  expect(titles).not.toContain('Sample mail');
+});
+
+it('goes to the account with the problem from the status bar when the accounts already show', async () => {
+  const app = accounts as unknown as ReturnType<typeof made>;
+  app.list.mockResolvedValue([account({ problem: { from: 'check', side: 'reading', error: 'refused' } })]);
+  source.data.accounts = [mailAccount({ state: { is: 'problem', problem: { from: 'check', side: 'reading', error: 'refused' } } })];
+  await start();
+  await button('Manage accounts').click();
+  await vi.waitFor(() => expect(document.querySelector('[data-problem]')).not.toBeNull());
+  await button('Manage accounts').click();
+  expect(document.activeElement).toBe(document.querySelector('[data-problem]'));
+  app.list.mockResolvedValue([]);
+});
+
+it('lines up the words about real mail with the edge of the status bar', async () => {
+  await start();
+  const bar = document.querySelector<HTMLElement>('.statusbar')!;
+  await vi.waitFor(() => expect(status()).toMatch(CHECKED));
+  const words = bar.querySelector('.blank + span')!.getBoundingClientRect().left;
+  expect(words - bar.getBoundingClientRect().left).toBeCloseTo(parseFloat(getComputedStyle(bar).paddingLeft), 0);
+});
+
+it('says that a folder loads in the middle of the list', async () => {
+  source.list.mockImplementation(() => new Promise(() => {}));
+  await render(<App />);
+  await vi.waitFor(() => expect(document.querySelector('.list-body > .pane-empty')).not.toBeNull());
+  const middle = (selector: string) => {
+    const box = document.querySelector(selector)!.getBoundingClientRect();
+    return box.top + box.height / 2;
+  };
+  expect(middle('.list-body > .pane-empty')).toBeCloseTo(middle('.list-body'), 0);
 });
 
 it('names the account that has a problem, with a way to the accounts', async () => {
