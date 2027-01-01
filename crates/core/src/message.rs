@@ -1,11 +1,14 @@
 //! Takes a message apart, and puts its original bytes together again.
 
 use crate::clean::LOOKALIKES;
-use mail_parser::{preview_html, Charset, Header, HeaderName, Message, MessageParser, MessagePart, PartFlags};
+use mail_parser::{
+    preview_html, Charset, DateTime, Header, HeaderName, Message, MessageParser, MessagePart, PartFlags,
+};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    fmt, panic,
+    fmt::{self, Write},
+    panic,
 };
 use url::Url;
 
@@ -20,6 +23,8 @@ const LONGEST_NAME: usize = 255;
 /// How much of the end of a long file name or address is kept.
 const NAME_END: usize = 50;
 const LONGEST_PREVIEW: usize = 200;
+/// The parser reads no longer encoded word.
+const LONGEST_WORD: usize = 996;
 
 /// What Heron reads from a message when it arrives.
 #[derive(Clone, PartialEq, Eq)]
@@ -34,6 +39,8 @@ pub struct Parsed {
     pub sender_address: String,
     pub subject: String,
     pub preview: String,
+    /// Whether the message has more parts than are read, so some of it is not shown. Its bytes are all kept.
+    pub cut_off: bool,
     pub stored: Stored,
 }
 
@@ -129,6 +136,7 @@ fn guarded(raw: &[u8], read: fn(&[u8]) -> Option<Parsed>) -> Parsed {
             sender_address: String::new(),
             subject: String::new(),
             preview: preview(&String::from_utf8_lossy(&raw[..raw.len().min(4 * LONGEST_PREVIEW)])),
+            cut_off: false,
             stored: in_one_part(raw, 0),
         })
 }
@@ -293,15 +301,156 @@ fn charset_in(html: &[u8]) -> Option<Charset> {
     charset(&after.as_bytes()[..end]).filter(|charset| charset.decode(b"<meta") == "<meta")
 }
 
-/// The headers again, if they hold bytes that are not UTF-8. The standard forbids those, and old programs send them.
+/// The headers again, if they hold bytes that are not UTF-8, which the standard forbids and old programs send, or encoded words
+/// that belong together. The parser reads those one at a time in a file name, which cuts the name or a character in two.
 fn readable(headers: &[u8], charset: Option<Charset>) -> Option<Message<'static>> {
-    if std::str::from_utf8(headers).is_ok() {
+    let text = match std::str::from_utf8(headers) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => {
+            let charset = charset.filter(|charset| *charset != Charset::default() && !mostly_utf8(headers));
+            Cow::Owned(decode(headers, charset))
+        }
+    };
+    let joined = rejoined(&text);
+    if joined.is_none() && matches!(text, Cow::Borrowed(_)) {
         return None;
     }
-    let charset = charset.filter(|charset| *charset != Charset::default() && !mostly_utf8(headers));
     parser()
-        .parse_headers(&decode(headers, charset))
+        .parse_headers(joined.as_deref().unwrap_or(&text))
         .map(Message::into_owned)
+}
+
+/// The headers with each run of encoded words written as one, or `None` if there is no such run.
+fn rejoined(headers: &str) -> Option<String> {
+    let (mut joined, mut from, mut at) = (String::new(), 0, 0);
+    while let Some(start) = headers[at..].find("=?").map(|next| at + next) {
+        let Some(mut end) = word_end(headers, start) else {
+            at = start + 2;
+            continue;
+        };
+        let mut alone = true;
+        while let Some(next) = word_end(headers, end + fold(&headers.as_bytes()[end..])) {
+            (end, alone) = (next, false);
+        }
+        if let Some(word) = (!alone).then(|| one_word(&headers[start..end])).flatten() {
+            joined.push_str(&headers[from..start]);
+            joined.push_str(&word);
+            from = end;
+        }
+        at = end;
+    }
+    (from > 0).then(|| joined + &headers[from..])
+}
+
+/// Where the encoded word that starts here ends.
+fn word_end(text: &str, start: usize) -> Option<usize> {
+    // Neither part of a word can hold these, so no byte is looked at many times.
+    let stop = |c: char| c == '?' || c.is_ascii_whitespace();
+    let rest = text.get(start..)?.strip_prefix("=?")?;
+    let charset = rest.find(stop).filter(|&length| length > 0)?;
+    let rest = rest[charset..].strip_prefix('?')?;
+    let rest = rest.strip_prefix(['q', 'Q', 'b', 'B'])?.strip_prefix('?')?;
+    let length = rest.find(stop)?;
+    rest[length..].starts_with("?=").then(|| start + charset + length + 7)
+}
+
+/// How many bytes of space are here, with the line breaks of a header that goes on in the next line.
+fn fold(bytes: &[u8]) -> usize {
+    let mut at = 0;
+    loop {
+        match &bytes[at..] {
+            [b' ' | b'\t', ..] => at += 1,
+            [b'\n', b' ' | b'\t', ..] => at += 2,
+            [b'\r', b'\n', b' ' | b'\t', ..] => at += 3,
+            _ => return at,
+        }
+    }
+}
+
+/// The text of encoded words, read as in a subject, where the parser joins them.
+fn decoded(words: &str) -> Option<String> {
+    let subject = format!("Subject: {}\r\n\r\n", words.trim());
+    let message = MessageParser::new().parse(&subject)?;
+    Some(message.subject()?.to_string())
+}
+
+/// A run of encoded words as one word in UTF-8.
+fn one_word(run: &str) -> Option<String> {
+    let mut word = String::from("=?utf-8?q?");
+    let start = word.len();
+    for byte in decoded(run)?.bytes() {
+        match byte {
+            b' ' => word.push('_'),
+            byte if byte.is_ascii_alphanumeric() || b".-".contains(&byte) => word.push(byte.into()),
+            byte => drop(write!(word, "={byte:02X}")),
+        }
+        // shortcut: a longer run stays as it was sent, so write base64 words, cut between characters, if long names come out wrong.
+        if word.len() - start > LONGEST_WORD {
+            return None;
+        }
+    }
+    word.push_str("?=");
+    Some(word)
+}
+
+/// A date in a form that the parser does not read: without seconds, with the whole name of the month, or as in `2026-12-01`. Only
+/// with a zone that is known, because a guess could be hours wrong.
+fn other_date(value: &[u8]) -> Option<DateTime> {
+    const MONTHS: [&str; 11] = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    const ZONES: [&str; 12] = [
+        "GMT", "UTC", "UT", "Z", "EST", "EDT", "CST", "CDT", "MST", "MDT", "PST", "PDT",
+    ];
+    let value = String::from_utf8_lossy(value);
+    let value = value.split('(').next()?;
+    let mut words: Vec<String> = value.split_ascii_whitespace().take(8).map(str::to_string).collect();
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let year = words.first()?.split_once('-').map_or("", |(year, _)| year);
+    if year.len() == 4 && digits(year) {
+        let all = words.join(" ");
+        let (date, rest) = (all.get(..10)?, all.get(10..)?.strip_prefix(['T', 't', ' '])?);
+        let (time, zone) = rest.split_at(rest.find(|c: char| !c.is_ascii_digit() && !":.".contains(c))?);
+        let seconds = if time.matches(':').count() == 1 { ":00" } else { "" };
+        let zone = match zone.trim() {
+            "Z" | "z" | "GMT" | "UTC" => "Z".to_string(),
+            zone if zone.len() == 5 && zone.is_ascii() => format!("{}:{}", &zone[..3], &zone[3..]),
+            zone => zone.to_string(),
+        };
+        return DateTime::parse_rfc3339(&format!("{date}T{time}{seconds}{zone}"));
+    }
+    // The time and the zone are the last two, so nothing such as `PM` is left unread.
+    let [.., time, zone] = &words[..] else {
+        return None;
+    };
+    let numeric = zone
+        .strip_prefix(['+', '-'])
+        .is_some_and(|zone| zone.len() == 4 && digits(zone));
+    let (hour, rest) = time.split_once(':')?;
+    let known = numeric || ZONES.contains(&zone.as_str());
+    if !known || !digits(hour) || !rest.split(':').all(|part| part.len() == 2 && digits(part)) {
+        return None;
+    }
+    let time_at = words.len() - 2;
+    if !rest.contains(':') {
+        words[time_at].push_str(":00");
+    }
+    for at in 1..time_at {
+        if digits(&words[at - 1]) && MONTHS.contains(&words[at].to_ascii_lowercase().as_str()) {
+            words[at].truncate(3);
+        }
+    }
+    DateTime::parse_rfc822(&words.join(" "))
 }
 
 fn charset_of(part: &MessagePart) -> Option<Charset> {
@@ -314,10 +463,6 @@ fn read(raw: &[u8]) -> Option<Parsed> {
     let charset = message.root().parts().find_map(|part| charset_of(&part));
     let again = readable(&raw[..root.offset_body() as usize], charset);
     let headers = again.as_ref().unwrap_or(&message).root().headers();
-    // With two of a header that must be there once, the first one counts. Most programs do the same.
-    let message_id = headers.all(HeaderName::MessageId).next();
-    let message_id = message_id.and_then(|header| header.value().as_text_list()?.iter().find_map(usable_id));
-    let mut references: Vec<String> = vec![];
     let people = [
         HeaderName::From,
         HeaderName::Sender,
@@ -331,6 +476,12 @@ fn read(raw: &[u8]) -> Option<Parsed> {
         .flat_map(|list| list.mailboxes())
         .filter_map(|person| Some(person.address()?.trim().to_lowercase()))
         .collect();
+    // With two of a header that must be there once, the first one counts. Most programs do the same.
+    let message_id = headers.all(HeaderName::MessageId).next();
+    let message_id = message_id.and_then(|header| header.value().as_text_list()?.iter().find_map(usable_id));
+    // Some programs send an address as the id, which would join all mail from or to that person.
+    let message_id = message_id.filter(|id| !people.contains(&id.to_lowercase()));
+    let mut references: Vec<String> = vec![];
     let named = headers
         .all(HeaderName::References)
         .chain(headers.all(HeaderName::InReplyTo));
@@ -345,19 +496,24 @@ fn read(raw: &[u8]) -> Option<Parsed> {
     let (sender_name, sender_address) = sender(&headers.all(HeaderName::From).chain(headers.all(HeaderName::Sender)));
     let subject = headers.all(HeaderName::Subject).next();
     let stored = cut(raw, &message, charset).unwrap_or_else(|| in_one_part(raw, root.offset_body() as usize));
+    let cut_off = message.root().parts().nth(MOST_PARTS).is_some();
     Some(Parsed {
         message_id,
         references,
         sent: headers
             .all(HeaderName::Date)
             .next()
-            .and_then(|header| header.value().as_datetime())
+            .and_then(|header| {
+                let read = header.value().as_datetime();
+                read.or_else(|| other_date(header.raw_value()))
+            })
             .filter(|date| date.is_valid())
             .map(|date| date.to_timestamp()),
         sender_name,
         sender_address,
         subject: tidy(subject.and_then(|header| header.value().as_text()), LONGEST_SUBJECT),
         preview: preview_of(&stored),
+        cut_off,
         stored,
     })
 }
@@ -422,11 +578,7 @@ fn ids(header: &Header, people: &HashSet<String>) -> Vec<String> {
     let mut value = String::from_utf8_lossy(header.raw_value());
     // Some programs encode a long id like the words of a subject.
     if value.contains("=?") {
-        let subject = format!("Subject: {}\r\n\r\n", value.trim());
-        if let Some(text) = MessageParser::new()
-            .parse(&subject)
-            .and_then(|message| Some(message.subject()?.to_string()))
-        {
+        if let Some(text) = decoded(&value) {
             value = text.into();
         }
     }
@@ -551,7 +703,18 @@ fn names_a_person(words: &[&str]) -> bool {
 /// Cuts where the parser found the parts. Each piece starts where the last one ends, so no byte is lost or repeated.
 fn cut(raw: &[u8], message: &Message, charset: Option<Charset>) -> Option<Stored> {
     // A message inside this one is an attachment, so its parts are not listed.
-    let parts: Vec<MessagePart> = message.root().parts().take(MOST_PARTS).collect();
+    let mut parts: Vec<MessagePart> = message.root().parts().take(MOST_PARTS).collect();
+    // Cut off from its parts, one that holds others would show what follows as it was sent.
+    if message.root().parts().nth(MOST_PARTS).is_some() {
+        while parts.len() > 1 && parts.last().is_some_and(|part| part.is_multipart()) {
+            parts.pop();
+        }
+    }
+    // Read once, because each part is compared with those before it, and one can be very long.
+    let forms: Vec<Form> = parts
+        .iter()
+        .map(|part| (type_of(part), !part.raw_body().trim_ascii().is_empty()))
+        .collect();
     let places: HashMap<_, _> = parts
         .iter()
         .enumerate()
@@ -584,7 +747,12 @@ fn cut(raw: &[u8], message: &Message, charset: Option<Charset>) -> Option<Stored
             headers.clear();
         }
         let kept = bytes(body, end)?;
-        let mut attachment = attachment(part, is_the_text(place, &parts), is_extra(place, &parts), charset);
+        let mut attachment = attachment(
+            part,
+            is_the_text(place, &parts, &forms),
+            is_extra(place, &parts, &forms),
+            charset,
+        );
         if let Some(about) = &mut attachment {
             let own = if place == 0 { &stored.headers } else { &headers };
             // The parser did not see what Heron reads here.
@@ -629,30 +797,33 @@ fn type_of(part: &MessagePart) -> (String, String) {
     )
 }
 
+/// The type of a part, and whether there is anything in it.
+type Form = ((String, String), bool);
+
 /// Whether an earlier form of the same alternative has the same type. Two of the same type are not two forms of one text, so the
 /// later one is a file. An empty one counts for neither.
-fn is_extra(place: usize, parts: &[MessagePart]) -> bool {
+fn is_extra(place: usize, parts: &[MessagePart], forms: &[Form]) -> bool {
     let Some(parent) = parts[place].parent() else {
         return false;
     };
     let kind = parent.content_type().and_then(|kind| kind.subtype()).unwrap_or("");
-    let says = |part: &MessagePart| !part.raw_body().trim_ascii().is_empty();
-    let own = type_of(&parts[place]);
+    let (own, says) = &forms[place];
     kind.eq_ignore_ascii_case("alternative")
-        && says(&parts[place])
+        && *says
         && parts[..place]
             .iter()
-            .any(|part| part.parent().map(|p| p.id()) == Some(parent.id()) && type_of(part) == own && says(part))
+            .zip(forms)
+            .any(|(part, (other, says))| part.parent().map(|p| p.id()) == Some(parent.id()) && other == own && *says)
 }
 
 /// Whether the place of a part says that it is the text of the message, whatever its name is.
-fn is_the_text(place: usize, parts: &[MessagePart]) -> bool {
+fn is_the_text(place: usize, parts: &[MessagePart], forms: &[Form]) -> bool {
     let Some(parent) = parts[place].parent() else {
         return false;
     };
     let kind = parent.content_type().and_then(|kind| kind.subtype()).unwrap_or("");
     // The first part of a related one is the text, and the others are its pictures.
-    (kind.eq_ignore_ascii_case("alternative") && !is_extra(place, parts))
+    (kind.eq_ignore_ascii_case("alternative") && !is_extra(place, parts, forms))
         || (kind.eq_ignore_ascii_case("related") && parts[place - 1].id() == parent.id())
 }
 
@@ -1074,6 +1245,82 @@ mod tests {
             same(b"Date: Tue, 1 Dec 2026 10:00:00 +0200\r\nDate: Tue, 1 Dec 2020 10:00:00 +0200\r\n\r\n").sent,
             Some(1_796_112_000)
         );
+    }
+
+    #[test]
+    fn encoded_words_that_belong_together_are_read_as_one() {
+        let name = |headers: &str| {
+            attached(&same(format!("{headers}\r\n\r\nx").as_bytes()))[0]
+                .0
+                .to_string()
+        };
+        // Without quotes, over two lines, with a character cut in two.
+        let two = "=?utf-8?q?Zo=C3?=\r\n =?utf-8?q?=AB_plan.pdf?=";
+        for headers in [
+            format!("Content-Type: application/pdf; name={two}"),
+            format!("Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"{two}\""),
+        ] {
+            assert_eq!(name(&headers), "Zo\u{eb} plan.pdf", "{headers}");
+        }
+        // What is in a word stays part of the name.
+        let signs = "Content-Type: application/pdf; name=\"=?utf-8?q?a=22=3B?= =?utf-8?q?_x=3D=3F=3D.pdf?=\"";
+        assert_eq!(name(signs), "a\"; x=?=.pdf");
+        let from = format!("From: \"{two}\" <z@example.com>\r\n\r\n");
+        assert_eq!(same(from.as_bytes()).sender_name, "Zo\u{eb} plan.pdf");
+        assert_eq!(rejoined("Subject: =?utf-8?q?a?= and =?utf-8?q?b?=\r\n=?x"), None);
+    }
+
+    #[test]
+    fn an_address_is_not_an_id() {
+        for headers in [
+            "From: Ana <ana@example.com>\r\nMessage-ID: <Ana@example.com>",
+            "To: bo@example.com\r\nMessage-ID: <bo@example.com>",
+        ] {
+            let message = parse(format!("{headers}\r\n\r\n").as_bytes());
+            assert_eq!(message.message_id, None, "{headers}");
+        }
+    }
+
+    #[test]
+    fn dates_in_other_forms_are_read_only_when_they_are_clear() {
+        let sent = |date: &str| parse(format!("Date: {date}\r\n\r\n").as_bytes()).sent;
+        for date in [
+            "Tue, 1 Dec 2026 08:00 GMT",
+            "Tuesday, 1 December 2026 10:00:00 +0200",
+            "1 December 2026 10:00 +0200 (CEST)",
+            "2026-12-01T08:00:00Z",
+            "2026-12-01 10:00 +0200",
+            "2026-12-01T10:00:00.5+02:00",
+        ] {
+            assert_eq!(sent(date), Some(1_796_112_000), "{date}");
+        }
+        for date in [
+            "1 December 2026 10:00",
+            "1 December 2026 10:00 PM",
+            "1 Dec 2026 10:00 CET",
+            "2026-12-01T10:00:00",
+            "2026-12-01",
+            "2026-13-01T10:00:00Z",
+        ] {
+            assert_eq!(sent(date), None, "{date}");
+        }
+    }
+
+    #[test]
+    fn a_part_past_the_last_one_never_shows_as_it_was_sent() {
+        let text = "--b\r\n\r\nx\r\n".repeat(MOST_PARTS - 2);
+        let raw = format!("Content-Type: multipart/mixed; boundary=b\r\n\r\n{text}--b\r\nContent-Type: multipart/mixed; boundary=c\r\n\r\n--c\r\n\r\nlast\r\n--c--\r\n--b--");
+        let message = same(raw.as_bytes());
+        assert!(message.cut_off);
+        assert_eq!(message.stored.parts.len(), MOST_PARTS - 1);
+        assert!(!message
+            .stored
+            .parts
+            .last()
+            .unwrap()
+            .headers
+            .starts_with(b"Content-Type"));
+        assert!(!parse(MIXED.as_bytes()).cut_off);
     }
 
     #[test]

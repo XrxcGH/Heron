@@ -22,6 +22,9 @@ const MOST_REPEATED: usize = 100_000;
 const MOST_BYTES: usize = 5_000_000;
 /// How many bytes the library may read again while it writes the text. This takes about a second.
 const MOST_REREAD: usize = 10_000_000_000;
+/// How many tags and attributes the texts of a message may have, all together. More take seconds to show. A large newsletter has
+/// a tenth of this.
+const MOST_NODES: usize = 500_000;
 /// How many bytes are read between two looks at the tree.
 const STEP: usize = 1024;
 
@@ -30,6 +33,7 @@ pub struct Growth {
     repeated: usize,
     pub bytes: usize,
     reread: usize,
+    nodes: usize,
 }
 
 impl Default for Growth {
@@ -38,6 +42,7 @@ impl Default for Growth {
             repeated: MOST_REPEATED,
             bytes: MOST_BYTES,
             reread: MOST_REREAD,
+            nodes: MOST_NODES,
         }
     }
 }
@@ -56,7 +61,8 @@ pub fn too_much(html: &str, growth: &mut Growth) -> bool {
         parser.process(StrTendril::from(now));
         let tree = &parser.tokenizer.sink.sink;
         let nodes = tree.nodes.borrow();
-        if tree.deepest() > DEEPEST {
+        // Without taking from the other texts, which can still be shown as they are.
+        if tree.deepest() > DEEPEST || nodes.len() + tree.attributes.get() > growth.nodes {
             return true;
         }
         if nodes.len() + tree.attributes.get() > honest + growth.repeated
@@ -67,6 +73,7 @@ pub fn too_much(html: &str, growth: &mut Growth) -> bool {
                 repeated: 0,
                 bytes: 0,
                 reread: 0,
+                ..*growth
             };
             return true;
         }
@@ -78,6 +85,7 @@ pub fn too_much(html: &str, growth: &mut Growth) -> bool {
     growth.repeated = growth.repeated.saturating_sub(made.saturating_sub(honest));
     growth.bytes -= tree.bytes.get().saturating_sub(html.len());
     growth.reread -= tree.reread.get().saturating_sub(ordinary);
+    growth.nodes = growth.nodes.saturating_sub(made);
     false
 }
 
@@ -367,11 +375,23 @@ mod tests {
     }
 
     #[test]
+    fn very_many_tags_are_too_much_without_taking_from_other_texts() {
+        let mut growth = Growth::default();
+        assert!(too_much(&"<b>x</b>".repeat(MOST_NODES + 10), &mut growth));
+        assert!(!too_much("<p>x</p>", &mut growth));
+        // All texts together count.
+        let half = "<br>".repeat(MOST_NODES / 2 + 10);
+        assert!(!too_much(&half, &mut growth));
+        assert!(too_much(&half, &mut growth));
+    }
+
+    #[test]
     fn an_empty_text_after_one_that_is_too_much_is_fine() {
         let mut growth = Growth {
             repeated: 0,
             bytes: 0,
             reread: 0,
+            nodes: 0,
         };
         assert!(!too_much("", &mut growth));
     }

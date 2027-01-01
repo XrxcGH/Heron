@@ -226,6 +226,7 @@ impl Frames {
                 .ok()
                 .flatten()
                 .and_then(heron_net::Picture::from_bytes),
+            Some((_, Picture::Data(bytes))) => heron_net::Picture::from_bytes(bytes),
             None => None,
         };
         picture.map_or_else(nothing, |picture| answer(picture.kind, picture.bytes, None))
