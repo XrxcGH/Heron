@@ -13,10 +13,11 @@ use std::{
 };
 use tokio::time::sleep;
 
-/// Far above what it takes, so that only a real change for the worse fails.
-const LONGEST_COPY: Duration = Duration::from_secs(30 * 60);
-const LONGEST_LOOK: Duration = Duration::from_secs(60);
-const MOST_MEMORY: u64 = 400 << 20;
+/// On GitHub on December 31, 2026: 180 s for the first copy, 118 s for the new numbers, 0.1 s without news, and 26 MB. So
+/// only a real change for the worse fails.
+const LONGEST_COPY: Duration = Duration::from_secs(15 * 60);
+const LONGEST_LOOK: Duration = Duration::from_secs(10);
+const MOST_MEMORY: u64 = 100 << 20;
 
 /// A line of the kernel's numbers for this process, in bytes. Only Linux has them.
 fn memory(name: &str) -> Option<u64> {
