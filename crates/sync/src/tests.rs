@@ -517,6 +517,25 @@ async fn a_reply_read_only_in_part_is_asked_for_again() {
 }
 
 #[tokio::test]
+async fn a_message_that_was_gone_before_it_arrived_holds_nothing_up() {
+    for (made, path) in [(Made::gmail(6), ALL_MAIL), (Made::plain(6), "INBOX")] {
+        let rig = Rig::new(made).await;
+        rig.sync().await.unwrap();
+        let new = rig.server.arrive(path);
+        rig.server.state().partial = [new].into();
+        rig.sync().await.unwrap();
+        rig.server.state().partial.clear();
+        rig.server.delete(path, new);
+        rig.server.delete(path, 6);
+        rig.sync().await.unwrap();
+        assert!(rig.host.message(6).is_none());
+        assert_eq!(rig.host.mail().len(), 5);
+        let folder = rig.host.folder(path);
+        assert_eq!(rig.host.store.borrow().refused(folder, 7).unwrap(), []);
+    }
+}
+
+#[tokio::test]
 async fn a_message_that_is_too_large_is_skipped() {
     let mut made = Made::gmail(4);
     made.folder(ALL_MAIL).mail.get_mut(&4).unwrap().size = Some(MOST_MESSAGE + 1);

@@ -228,7 +228,9 @@ async fn passes<H: Host>(
     // Third pass.
     let mut refused_in = vec![];
     for folder in &plan {
-        let refused = refused(host, folder)?;
+        let mut refused = refused(host, folder)?;
+        // One that has left the server never comes, so it holds nothing up.
+        refused.retain(|one| folder.server.binary_search(&one.server_uid).is_ok());
         hold |= refused.iter().any(|one| one.tries < PATIENT);
         refused_in.push(!refused.is_empty());
     }

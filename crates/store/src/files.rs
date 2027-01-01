@@ -115,11 +115,12 @@ const BY_MESSAGE_ID: &str =
 const PLACES: &str = "SELECT folder_id, uid_validity, server_uid FROM place CROSS JOIN folder ON folder.id = folder_id
     WHERE message_id = ?1 AND server_uid IS NOT NULL ORDER BY place.id";
 
-/// Messages that had this Message-ID, sender, and date before the folder was numbered again. Two are enough to know
-/// that the match is not clear.
+/// Messages that had this Message-ID, sender, date, and size before the folder was numbered again. Two are enough to know
+/// that the match is not clear. The copy of a message from a mailing list has more headers, and so another size.
 const RENUMBERED: &str = "SELECT message.id FROM message CROSS JOIN renumbered
     ON renumbered.folder_id = ?1 AND renumbered.message_id = message.id
-    WHERE message.account_id = ?2 AND message.message_id = ?3 AND sender_address = ?4 AND sent IS ?5 LIMIT 2";
+    WHERE message.account_id = ?2 AND message.message_id = ?3 AND sender_address = ?4 AND sent IS ?5
+      AND size = ?6 LIMIT 2";
 
 impl Store {
     /// Stores a message with its attachments, its place, and in Gmail its labels, and finds its conversation. Returns
@@ -231,7 +232,8 @@ impl Store {
                     arrived.account,
                     message_id,
                     message.sender_address,
-                    message.sent
+                    message.sent,
+                    size(&message.stored) as i64
                 ],
                 |row| row.get(0),
             )?

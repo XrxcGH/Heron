@@ -679,6 +679,24 @@ mod tests {
     }
 
     #[test]
+    fn a_renumbered_message_is_not_taken_for_another_copy_of_it() {
+        let (_dir, _keys, mut store) = store();
+        let direct = mail("a", "Date: Tue, 1 Dec 2026 10:00:00 +0200\r\n");
+        let listed = mail(
+            "a",
+            "Date: Tue, 1 Dec 2026 10:00:00 +0200\r\nList-Id: <list.example.com>\r\n",
+        );
+        let a = add(&mut store, &direct, 7, 1);
+        store.set_uid_validity(1, 8).unwrap();
+        // The copy from a mailing list came after the last sync, and the newest is asked for first.
+        let b = add(&mut store, &listed, 8, 12);
+        assert_ne!(b, a);
+        assert_eq!(add(&mut store, &direct, 8, 11), a);
+        assert_eq!(store.original(a).unwrap(), direct);
+        assert_eq!(store.original(b).unwrap(), listed);
+    }
+
+    #[test]
     fn a_renumbered_gmail_folder_is_matched_by_gmail_id() {
         let (_dir, _keys, mut store) = store();
         let old = store
