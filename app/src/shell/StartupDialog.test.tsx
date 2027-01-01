@@ -9,6 +9,13 @@ import { render, settle, unmount } from '../test/render';
 
 const native = vi.hoisted(() => ({
   quit: vi.fn(),
+  updates: {
+    choose: vi.fn<() => Promise<{ is: 'unknown' | 'unable' }>>(),
+    check: vi.fn(async () => true),
+    download: () => {},
+    restart: () => {},
+    onProgress: () => () => {},
+  },
   startup: { isOn: vi.fn<() => Promise<boolean>>(), set: vi.fn<(on: boolean) => Promise<void>>() },
   storage: {
     open: vi.fn<() => Promise<Stored>>(),
@@ -18,7 +25,7 @@ const native = vi.hoisted(() => ({
     onDamage: () => () => {},
   },
 }));
-vi.mock('../native', () => ({ accounts: null, frames: null, updates: null, tray: null, setUnread: () => {}, setWindowMode: () => {}, ...native }));
+vi.mock('../native', () => ({ accounts: null, frames: null, tray: null, setUnread: () => {}, setWindowMode: () => {}, ...native }));
 
 /** What Windows holds. */
 let on = false;
@@ -30,6 +37,7 @@ beforeEach(async () => {
   native.startup.isOn.mockImplementation(async () => on);
   native.startup.set.mockImplementation(async (next) => void (on = next));
   native.storage.open.mockResolvedValue({ is: 'ready' });
+  native.updates.choose.mockResolvedValue({ is: 'unknown' });
   await page.viewport(1280, 800);
 });
 afterEach(unmount);
@@ -66,6 +74,26 @@ it('offers once, with yes as the default', async () => {
   on = false;
   await start();
   expect(dialogs()).toEqual([]);
+});
+
+const words = () => document.querySelector('dialog')!.textContent;
+
+it('says that Heron keeps itself up to date, and says once where to change that', async () => {
+  await start();
+  expect(words()).toContain('opens no window.Heron also keeps itself up to date from its page on GitHub. You can change both in Settings.');
+  expect(words()).not.toContain('You can change this in Settings.');
+});
+
+it.each([
+  ['the person chose never', 'never', 'unknown'],
+  ['the person chose to be asked', 'ask', 'unknown'],
+  ['this build does not update itself', 'auto', 'unable'],
+] as const)('says nothing about updates when %s', async (_when, updates, is) => {
+  localStorage.setItem('heron.settings', JSON.stringify({ updates }));
+  native.updates.choose.mockResolvedValue({ is });
+  await start();
+  expect(words()).toContain('opens no window. You can change this in Settings.');
+  expect(words()).not.toContain('GitHub');
 });
 
 it.each(['Not now', 'Escape'])('writes nothing after %s, and does not ask again', async (answer) => {
