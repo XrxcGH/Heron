@@ -396,6 +396,17 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn headers(&self, id: i64) -> Result<Vec<u8>, MailError> {
+        self.readable(id)?;
+        let sql = "SELECT headers FROM head WHERE message_id = ?1 ORDER BY copy DESC LIMIT 1";
+        let found = self
+            .db
+            .prepare_cached(sql)
+            .and_then(|mut read| read.query_row([id], |row| row.get(0)).optional());
+        let found = found.and_then(|headers: Option<Vec<u8>>| intact(&self.db).map(|()| headers));
+        blame(&self.db, id, found.map_err(MailError::from))?.ok_or(MailError::Unknown)
+    }
+
     fn load(&self, id: i64, files: Option<&Path>) -> Result<Stored, MailError> {
         self.readable(id)?;
         blame(&self.db, id, self.pieces(id, files))

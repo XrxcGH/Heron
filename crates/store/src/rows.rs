@@ -1,0 +1,1017 @@
+//! The lists and conversations that the window shows. Nothing here writes.
+
+use crate::{files::intact, MailError, Store};
+use heron_core::parse;
+use rusqlite::{params, params_from_iter, OptionalExtension, ToSql};
+use std::collections::HashMap;
+
+/// How many of the page's conversations a list finds the place of.
+const MOST_KEPT: usize = 4;
+/// How many people a row names, and how many recipients of each kind a message does. More would not fit the window.
+const MOST_PEOPLE: usize = 10;
+const MOST_RECIPIENTS: usize = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Folder {
+    Inbox,
+    Drafts,
+    Sent,
+    Archive,
+    Spam,
+    Trash,
+    /// Another folder or a Gmail label, by its uid.
+    Other(String),
+}
+
+const FIXED: [Folder; 6] = [
+    Folder::Inbox,
+    Folder::Drafts,
+    Folder::Sent,
+    Folder::Archive,
+    Folder::Spam,
+    Folder::Trash,
+];
+
+/// A folder of one account by its uid, or of all accounts together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct View {
+    pub account: Option<String>,
+    pub folder: Folder,
+}
+
+// Nothing below prints itself, because debug output ends up in logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Person {
+    pub name: String,
+    pub address: String,
+}
+
+/// A conversation in a list.
+#[derive(Clone)]
+pub struct Row {
+    pub id: String,
+    pub account: String,
+    pub subject: String,
+    /// The sender of the newest message in the view, or in sent and drafts the people it goes to.
+    pub people: Vec<Person>,
+    /// Of the newest message in the view, as is `date`.
+    pub preview: String,
+    /// In seconds since 1970 in UTC.
+    pub date: i64,
+    pub count: usize,
+    pub unread: bool,
+    pub starred: bool,
+    pub attachment: bool,
+}
+
+#[derive(Clone)]
+pub struct Slice {
+    /// Of the whole view.
+    pub total: usize,
+    pub rows: Vec<Row>,
+    /// Where each conversation to keep is now, with 0 for the newest. `None` if the view does not have it.
+    pub kept: Vec<Option<usize>>,
+}
+
+/// A folder without a role, or a label that the person made.
+#[derive(Clone)]
+pub struct OtherFolder {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone)]
+pub struct Conversation {
+    pub id: String,
+    pub account: String,
+    pub subject: String,
+    pub starred: bool,
+    /// A message here is in Spam, so pictures wait.
+    pub spam: bool,
+    /// Oldest first.
+    pub messages: Vec<Message>,
+}
+
+/// A message without its text, which `Store::message` gives.
+#[derive(Clone)]
+pub struct Message {
+    pub id: String,
+    pub from: Person,
+    pub to: Vec<Person>,
+    pub cc: Vec<Person>,
+    /// When the server received it, in seconds since 1970 in UTC.
+    pub date: i64,
+    pub read: bool,
+    pub starred: bool,
+    pub preview: String,
+    /// Its text cannot be read until the server sends it again. Then it also names no recipients.
+    pub damaged: bool,
+    pub attachments: Vec<AttachmentInfo>,
+}
+
+#[derive(Clone)]
+pub struct AttachmentInfo {
+    pub name: String,
+    /// In bytes.
+    pub size: usize,
+    /// What `Store::attachment` takes.
+    pub position: usize,
+    /// Still on this computer.
+    pub kept: bool,
+}
+
+/// An account that shows its mail.
+struct Shown {
+    id: i64,
+    uid: String,
+    /// Gmail with All Mail, where labels say what is in inbox, sent, drafts, and archive.
+    labels: bool,
+}
+
+/// What a list and a conversation need of each message.
+struct Member {
+    id: i64,
+    uid: String,
+    from: Person,
+    subject: String,
+    preview: String,
+    received: i64,
+    unread: bool,
+    starred: bool,
+    /// A file, and not only a picture that the text shows.
+    attachment: bool,
+    spam: bool,
+    damaged: bool,
+}
+
+/// The name of a folder in the table `listing`. See `boxed` in rows.sql.
+fn box_of(folder: &Folder, labels: bool) -> &str {
+    match folder {
+        Folder::Inbox if labels => "\\Inbox",
+        Folder::Inbox => "inbox",
+        Folder::Drafts if labels => "\\Draft",
+        Folder::Drafts => "drafts",
+        Folder::Sent if labels => "\\Sent",
+        Folder::Sent => "sent",
+        Folder::Archive if labels => "\\Archive",
+        Folder::Archive => "archive",
+        Folder::Spam => "spam",
+        Folder::Trash => "trash",
+        Folder::Other(uid) => uid,
+    }
+}
+
+/// The role of the folder whose messages show only in its own view.
+fn junk(folder: &Folder) -> &'static str {
+    match folder {
+        Folder::Spam => "spam",
+        Folder::Trash => "trash",
+        _ => "",
+    }
+}
+
+/// Parameter 1 is how many rows, 2 how many to skip, and then the box of each account. SQLite merges the parts in
+/// order, and reads no more than it must.
+fn slice_sql(accounts: &[Shown]) -> String {
+    let parts: Vec<String> = accounts
+        .iter()
+        .enumerate()
+        .map(|(at, account)| {
+            format!(
+                "SELECT conversation_id, account_id, newest, message_id, unread FROM listing
+                 WHERE account_id = {} AND box = ?{}",
+                account.id,
+                at + 3
+            )
+        })
+        .collect();
+    format!(
+        "{} ORDER BY newest DESC, conversation_id DESC LIMIT ?1 OFFSET ?2",
+        parts.join(" UNION ALL ")
+    )
+}
+
+impl Store {
+    /// The conversations of a view from `from`, at most `count`, newest first, and the places of those to `keep`.
+    pub fn list(&self, view: &View, from: usize, count: usize, keep: &[String]) -> Result<Slice, MailError> {
+        // One transaction, so the places, the rows, and the total are of the same moment. It changes nothing.
+        let _read = self.db.unchecked_transaction()?;
+        let accounts = self.shown(view.account.as_deref())?;
+        let mut slice = Slice {
+            total: 0,
+            rows: vec![],
+            kept: vec![],
+        };
+        for id in keep.iter().take(MOST_KEPT) {
+            slice.kept.push(self.position(&accounts, &view.folder, id)?);
+        }
+        if accounts.is_empty() {
+            return Ok(slice);
+        }
+        let mut total = self
+            .db
+            .prepare_cached("SELECT count(*) FROM listing WHERE account_id = ?1 AND box = ?2")?;
+        for account in &accounts {
+            let name = box_of(&view.folder, account.labels);
+            slice.total += total.query_row(params![account.id, name], |row| row.get::<_, i64>(0))? as usize;
+        }
+        let (most, skip) = (
+            i64::try_from(count).unwrap_or(i64::MAX),
+            i64::try_from(from).unwrap_or(i64::MAX),
+        );
+        let boxes: Vec<&str> = accounts.iter().map(|one| box_of(&view.folder, one.labels)).collect();
+        let mut values: Vec<&dyn ToSql> = vec![&most, &skip];
+        values.extend(boxes.iter().map(|name| name as &dyn ToSql));
+        let found: Vec<(i64, i64, i64, i64, bool)> = self
+            .db
+            .prepare(&slice_sql(&accounts))?
+            .query_map(params_from_iter(values), |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        for (conversation, account, date, newest, unread) in found {
+            let Some(account) = accounts.iter().find(|one| one.id == account) else {
+                continue;
+            };
+            let id = self
+                .db
+                .prepare_cached("SELECT uid FROM conversation WHERE id = ?1")?
+                .query_row([conversation], |row| row.get(0))?;
+            let members = self.members(conversation, junk(&view.folder))?;
+            let newest = members.iter().find(|one| one.id == newest);
+            let people = match (&view.folder, newest) {
+                (Folder::Sent | Folder::Drafts, Some(newest)) if !newest.damaged => self.recipients(newest.id)?,
+                (_, newest) => newest.map(|one| one.from.clone()).into_iter().collect(),
+            };
+            slice.rows.push(Row {
+                id,
+                account: account.uid.clone(),
+                subject: members.first().map_or_else(String::new, |one| one.subject.clone()),
+                people,
+                preview: newest.map_or_else(String::new, |one| one.preview.clone()),
+                date,
+                count: members.len(),
+                unread,
+                starred: members.iter().any(|one| one.starred),
+                attachment: members.iter().any(|one| one.attachment),
+            });
+        }
+        intact(&self.db)?;
+        Ok(slice)
+    }
+
+    /// How many conversations have unread messages, in each folder that has any. The six folders also count for all
+    /// accounts.
+    pub fn unread_counts(&self) -> Result<Vec<(View, usize)>, MailError> {
+        let sql = "SELECT account_id, box, count(*) FROM listing INDEXED BY listing_unread WHERE unread
+             GROUP BY account_id, box";
+        let found: HashMap<(i64, String), i64> = self
+            .db
+            .prepare(sql)?
+            .query_map([], |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let accounts = self.shown(None)?;
+        let count = |account: &Shown, folder: &Folder| {
+            let name = box_of(folder, account.labels).to_string();
+            found.get(&(account.id, name)).map_or(0, |&count| count as usize)
+        };
+        let view = |account: Option<&Shown>, folder: &Folder| View {
+            account: account.map(|one| one.uid.clone()),
+            folder: folder.clone(),
+        };
+        let mut counts = vec![];
+        for folder in &FIXED {
+            let mut all = 0;
+            for account in &accounts {
+                let unread = count(account, folder);
+                all += unread;
+                if unread > 0 {
+                    counts.push((view(Some(account), folder), unread));
+                }
+            }
+            if all > 0 {
+                counts.push((view(None, folder), all));
+            }
+        }
+        for account in &accounts {
+            for other in self.other_folders(&account.uid)? {
+                let folder = Folder::Other(other.id);
+                let unread = count(account, &folder);
+                if unread > 0 {
+                    counts.push((view(Some(account), &folder), unread));
+                }
+            }
+        }
+        intact(&self.db)?;
+        Ok(counts)
+    }
+
+    /// The folders without a role of an account, or its own labels for Gmail, in the order of their names.
+    pub fn other_folders(&self, account: &str) -> Result<Vec<OtherFolder>, MailError> {
+        let Some(account) = self.shown(Some(account))?.pop() else {
+            return Ok(vec![]);
+        };
+        let sql = if account.labels {
+            "SELECT uid, name FROM label WHERE account_id = ?1 AND name NOT LIKE '\\%'"
+        } else {
+            "SELECT uid, path FROM folder WHERE account_id = ?1 AND role IS NULL"
+        };
+        let mut others: Vec<OtherFolder> = self
+            .db
+            .prepare(sql)?
+            .query_map([account.id], |row| {
+                Ok(OtherFolder {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        intact(&self.db)?;
+        others.sort_by_cached_key(|one| (one.name.to_lowercase(), one.name.clone()));
+        Ok(others)
+    }
+
+    /// A conversation by its uid, as seen from `folder`: messages that are only in Spam or Trash show only there.
+    /// `None` if nothing of it shows.
+    pub fn conversation(&self, id: &str, folder: &Folder) -> Result<Option<Conversation>, MailError> {
+        let sql = "SELECT conversation.id, account.uid FROM conversation JOIN account ON account.id = account_id
+             WHERE conversation.uid = ?1 AND NOT removing";
+        let found: Option<(i64, String)> = self
+            .db
+            .query_row(sql, [id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((conversation, account)) = found else {
+            intact(&self.db)?;
+            return Ok(None);
+        };
+        let members = self.members(conversation, junk(folder))?;
+        let subject = members.first().map(|one| one.subject.clone());
+        let starred = members.iter().any(|one| one.starred);
+        let spam = members.iter().any(|one| one.spam);
+        let mut files = self.db.prepare(
+            "SELECT name, size, position, file IS NOT NULL FROM part JOIN attachment ON part_id = part.id
+             WHERE message_id = ?1 ORDER BY position",
+        )?;
+        let mut messages = vec![];
+        for member in members {
+            let headers = match member.damaged {
+                true => vec![],
+                false => self.headers(member.id)?,
+            };
+            let attachments = files
+                .query_map([member.id], |row| {
+                    Ok(AttachmentInfo {
+                        name: row.get(0)?,
+                        size: row.get::<_, i64>(1)? as usize,
+                        position: row.get::<_, i64>(2)? as usize,
+                        kept: row.get(3)?,
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
+            messages.push(Message {
+                id: member.uid,
+                from: member.from,
+                to: addresses(&headers, "to", MOST_RECIPIENTS),
+                cc: addresses(&headers, "cc", MOST_RECIPIENTS),
+                date: member.received,
+                read: !member.unread,
+                starred: member.starred,
+                preview: member.preview,
+                damaged: member.damaged,
+                attachments,
+            });
+        }
+        intact(&self.db)?;
+        Ok(subject.map(|subject| Conversation {
+            id: id.to_string(),
+            account,
+            subject,
+            starred,
+            spam,
+            messages,
+        }))
+    }
+
+    /// The id that `message` and `attachment` take, from the uid that the window has.
+    pub fn message_id(&self, uid: &str) -> Result<i64, MailError> {
+        let sql = "SELECT message.id FROM message JOIN account ON account.id = account_id
+             WHERE message.uid = ?1 AND NOT removing";
+        let id = self.db.query_row(sql, [uid], |row| row.get(0)).optional()?;
+        intact(&self.db)?;
+        id.ok_or(MailError::Unknown)
+    }
+
+    /// The accounts of a view, without those that are being removed.
+    fn shown(&self, only: Option<&str>) -> Result<Vec<Shown>, MailError> {
+        let sql = "SELECT id, uid, kind = 'gmail'
+               AND EXISTS (SELECT 1 FROM folder WHERE account_id = account.id AND role = 'all')
+             FROM account WHERE NOT removing AND (?1 IS NULL OR uid = ?1) ORDER BY position, id";
+        let accounts = self
+            .db
+            .prepare_cached(sql)?
+            .query_map([only], |row| {
+                Ok(Shown {
+                    id: row.get(0)?,
+                    uid: row.get(1)?,
+                    labels: row.get(2)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        intact(&self.db)?;
+        Ok(accounts)
+    }
+
+    /// The messages of a conversation that show, oldest first.
+    fn members(&self, conversation: i64, junk: &str) -> Result<Vec<Member>, MailError> {
+        let sql = "SELECT id, uid, sender_name, sender_address, subject, preview, received,
+               EXISTS (SELECT 1 FROM place WHERE message_id = message.id AND seen = 0),
+               EXISTS (SELECT 1 FROM place WHERE message_id = message.id AND flagged = 1),
+               EXISTS (SELECT 1 FROM part JOIN attachment ON part_id = part.id WHERE part.message_id = message.id
+                 AND (content_id IS NULL OR type NOT LIKE 'image/%')),
+               EXISTS (SELECT 1 FROM place JOIN folder ON folder.id = folder_id
+                 WHERE message_id = message.id AND role = 'spam'),
+               EXISTS (SELECT 1 FROM damaged WHERE damaged.message_id = message.id)
+             FROM message WHERE conversation_id = ?1
+               AND EXISTS (SELECT 1 FROM place JOIN folder ON folder.id = folder_id WHERE message_id = message.id
+                 AND (coalesce(role, '') NOT IN ('spam', 'trash') OR role = ?2))
+             ORDER BY received, id";
+        // shortcut: a picture with a Content-ID that the text does not show counts as no file. Save at arrival what the
+        // text shows when people miss the sign.
+        let members = self
+            .db
+            .prepare_cached(sql)?
+            .query_map(params![conversation, junk], |row| {
+                Ok(Member {
+                    id: row.get(0)?,
+                    uid: row.get(1)?,
+                    from: Person {
+                        name: row.get(2)?,
+                        address: row.get(3)?,
+                    },
+                    subject: row.get(4)?,
+                    preview: row.get(5)?,
+                    received: row.get(6)?,
+                    unread: row.get(7)?,
+                    starred: row.get(8)?,
+                    attachment: row.get(9)?,
+                    spam: row.get(10)?,
+                    damaged: row.get(11)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(members)
+    }
+
+    /// To whom a message goes.
+    fn recipients(&self, message: i64) -> Result<Vec<Person>, MailError> {
+        let headers = self.headers(message)?;
+        let mut people = addresses(&headers, "to", MOST_PEOPLE);
+        people.extend(addresses(&headers, "cc", MOST_PEOPLE - people.len()));
+        Ok(people)
+    }
+
+    /// How many conversations of the view come before this one, in the order of `slice_sql`.
+    fn position(&self, accounts: &[Shown], folder: &Folder, id: &str) -> Result<Option<usize>, MailError> {
+        let found: Option<(i64, i64)> = self
+            .db
+            .prepare_cached("SELECT id, account_id FROM conversation WHERE uid = ?1")?
+            .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((conversation, owner)) = found else {
+            return Ok(None);
+        };
+        let Some(owner) = accounts.iter().find(|one| one.id == owner) else {
+            return Ok(None);
+        };
+        let newest: Option<i64> = self
+            .db
+            .prepare_cached("SELECT newest FROM listing WHERE conversation_id = ?1 AND box = ?2")?
+            .query_row(params![conversation, box_of(folder, owner.labels)], |row| row.get(0))
+            .optional()?;
+        let Some(newest) = newest else {
+            return Ok(None);
+        };
+        // Counted in the index alone, which is fast also at the far end.
+        let mut before = self.db.prepare_cached(
+            "SELECT count(*) FROM listing WHERE account_id = ?1 AND box = ?2 AND (newest, conversation_id) > (?3, ?4)",
+        )?;
+        let mut position = 0;
+        for account in accounts {
+            let values = params![account.id, box_of(folder, account.labels), newest, conversation];
+            position += before.query_row(values, |row| row.get::<_, i64>(0))? as usize;
+        }
+        Ok(Some(position))
+    }
+}
+
+/// The people in the headers of one name, such as `to`.
+fn addresses(headers: &[u8], field: &str, most: usize) -> Vec<Person> {
+    let mut values: Vec<Vec<u8>> = vec![];
+    let mut wanted = false;
+    for line in headers.split(|&byte| byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        if matches!(line[0], b' ' | b'\t') {
+            if let Some(value) = values.last_mut().filter(|_| wanted) {
+                value.extend_from_slice(line);
+            }
+            continue;
+        }
+        let colon = line.iter().position(|&byte| byte == b':');
+        wanted = colon.is_some_and(|colon| line[..colon].trim_ascii_end().eq_ignore_ascii_case(field.as_bytes()));
+        if let Some(colon) = colon.filter(|_| wanted) {
+            values.push(line[colon + 1..].to_vec());
+        }
+    }
+    let mut people = vec![];
+    for value in values {
+        let (mut start, mut comment) = (0, 0);
+        let (mut quoted, mut angle, mut escaped) = (false, false, false);
+        for at in 0..=value.len() {
+            if people.len() == most {
+                return people;
+            }
+            let end = at == value.len();
+            let byte = if end { b',' } else { value[at] };
+            let plain = !quoted && !angle && comment == 0;
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' if quoted || comment > 0 => escaped = true,
+                b'"' if comment == 0 => quoted = !quoted,
+                b'(' if !quoted => comment += 1,
+                b')' if !quoted && comment > 0 => comment -= 1,
+                b'<' | b'>' if !quoted && comment == 0 => angle = byte == b'<',
+                // What stands before it names a group.
+                b':' if plain => start = at + 1,
+                _ => {}
+            }
+            // A piece without an address is the first half of a name such as `Park, Zoe` without quotes.
+            if end || (matches!(byte, b',' | b';') && plain) {
+                let piece = value[start.min(at)..at].trim_ascii();
+                if piece.contains(&b'@') {
+                    // Read as a sender, so names and addresses are decoded and made safe in the same way.
+                    let read = parse(&[b"From: ", piece, b"\r\n\r\n"].concat());
+                    if !read.sender_address.is_empty() {
+                        people.push(Person {
+                            name: read.sender_name,
+                            address: read.sender_address,
+                        });
+                    }
+                    start = at + 1;
+                }
+            }
+        }
+    }
+    people
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Arrived, MemoryKeys, Place, UPGRADES};
+    use std::time::{Duration, Instant};
+
+    /// `work` has a server with folders, `home` is Gmail with All Mail, and `hidden` is Gmail without it.
+    const SETUP: &str = r"
+        INSERT INTO account (id, uid, position, name, address, kind, servers) VALUES
+          (1, 'work', 1, 'Work', 'sam@example.com', 'imap', '{}'),
+          (2, 'home', 2, 'Home', 'sam@example.net', 'gmail', '{}'),
+          (3, 'hidden', 3, 'Hidden', 'sam@example.org', 'gmail', '{}');
+        INSERT INTO folder (id, uid, account_id, path, role) VALUES
+          (1, 'f1', 1, 'INBOX', 'inbox'), (2, 'f2', 1, 'Sent', 'sent'), (3, 'f3', 1, 'Junk', 'spam'),
+          (4, 'f4', 1, 'Trash', 'trash'), (5, 'projects', 1, 'Projects', NULL), (6, 'zoo', 1, 'Zoo', NULL),
+          (7, 'apple', 1, 'apple', NULL),
+          (11, 'f11', 2, 'All Mail', 'all'), (12, 'f12', 2, 'Spam', 'spam'), (13, 'f13', 2, 'Trash', 'trash'),
+          (21, 'f21', 3, 'INBOX', 'inbox'), (22, 'own', 3, 'Own', NULL);
+        INSERT INTO label (id, uid, account_id, name) VALUES
+          (1, 'l1', 2, '\Inbox'), (2, 'l2', 2, '\Sent'), (3, 'l3', 2, '\Draft'), (4, 'travel', 2, 'Travel');";
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), &MemoryKeys::default()).unwrap();
+        store.db.execute_batch(SETUP).unwrap();
+        (dir, store)
+    }
+
+    /// `thread` is Gmail's conversation, which other servers do not have.
+    fn add(store: &mut Store, folder: i64, thread: u64, raw: &str, received: i64, seen: bool) -> i64 {
+        let account = match folder {
+            ..10 => 1,
+            10..20 => 2,
+            _ => 3,
+        };
+        let next: u32 = store
+            .db
+            .query_row("SELECT count(*) + 1 FROM place", [], |row| row.get(0))
+            .unwrap();
+        let place = Place {
+            folder,
+            server_uid: Some(next),
+            seen,
+            flagged: false,
+            answered: false,
+        };
+        let arrived = Arrived {
+            account,
+            received,
+            gmail: (account > 1).then_some((u64::from(next), thread)),
+            uid_validity: None,
+            place,
+        };
+        store.add_message(&parse(raw.as_bytes()), arrived, &[]).unwrap()
+    }
+
+    /// A message with the id `<id@example.com>`, whose text is `Hello id`.
+    fn raw(id: &str, headers: &str) -> String {
+        format!("Message-ID: <{id}@example.com>\r\n{headers}\r\nHello {id}")
+    }
+
+    fn label(store: &Store, message: i64, label: i64) {
+        let sql = "INSERT INTO message_label SELECT account_id, ?2, id, received FROM message WHERE id = ?1";
+        store.db.execute(sql, [message, label]).unwrap();
+    }
+
+    fn view(account: Option<&str>, folder: Folder) -> View {
+        View {
+            account: account.map(String::from),
+            folder,
+        }
+    }
+
+    fn rows(store: &Store, account: Option<&str>, folder: Folder) -> Vec<Row> {
+        store.list(&view(account, folder), 0, 100, &[]).unwrap().rows
+    }
+
+    fn subjects(store: &Store, account: Option<&str>, folder: Folder) -> Vec<String> {
+        rows(store, account, folder)
+            .into_iter()
+            .map(|row| row.subject)
+            .collect()
+    }
+
+    fn names(people: &[Person]) -> Vec<&str> {
+        people.iter().map(|person| person.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_list_has_each_conversation_once_newest_first() {
+        let (_dir, mut store) = store();
+        let first = raw("a", "From: Ana <ana@example.com>\r\nSubject: Plan\r\n");
+        add(&mut store, 1, 0, &first, 10, true);
+        let reply = raw("b", "From: Ben <ben@example.com>\r\nIn-Reply-To: <a@example.com>\r\n");
+        add(&mut store, 1, 0, &reply, 30, false);
+        add(&mut store, 1, 0, &raw("c", "Subject: Earlier\r\n"), 20, true);
+        add(&mut store, 1, 0, &raw("d", "Subject: Later\r\n"), 20, true);
+        let answer = "From: Sam <sam@example.com>\r\nTo: Ben <ben@example.com>\r\nIn-Reply-To: <b@example.com>\r\n";
+        add(&mut store, 2, 0, &raw("s", answer), 40, true);
+
+        let inbox = view(Some("work"), Folder::Inbox);
+        let slice = store.list(&inbox, 0, 100, &[]).unwrap();
+        assert_eq!(slice.total, 3);
+        let seen: Vec<_> = slice.rows.iter().map(|row| row.subject.as_str()).collect();
+        assert_eq!(seen, ["Plan", "Later", "Earlier"]);
+        let plan = &slice.rows[0];
+        assert_eq!((plan.preview.as_str(), plan.date, plan.count), ("Hello b", 30, 3));
+        assert_eq!((plan.unread, plan.starred, plan.attachment), (true, false, false));
+        assert_eq!(names(&plan.people), ["Ben"]);
+        assert_eq!(plan.account, "work");
+
+        let one = store.list(&inbox, 1, 1, &[]).unwrap();
+        assert_eq!(
+            (one.total, one.rows.len(), one.rows[0].subject.as_str()),
+            (3, 1, "Later")
+        );
+        let past = store.list(&inbox, 5, usize::MAX, &[]).unwrap();
+        assert_eq!((past.total, past.rows.len()), (3, 0));
+
+        let keep = [slice.rows[2].id.clone(), "no such".into(), slice.rows[0].id.clone()];
+        for account in [Some("work"), None] {
+            let found = store.list(&view(account, Folder::Inbox), 1, 1, &keep).unwrap();
+            assert_eq!(found.kept, [Some(2), None, Some(0)]);
+        }
+        let drafts = store.list(&view(Some("work"), Folder::Drafts), 0, 100, &keep).unwrap();
+        assert_eq!(drafts.kept, [None, None, None]);
+
+        let sent = rows(&store, Some("work"), Folder::Sent);
+        assert_eq!((sent.len(), sent[0].preview.as_str(), sent[0].date), (1, "Hello s", 40));
+        assert_eq!(names(&sent[0].people), ["Ben"]);
+        assert_eq!(subjects(&store, None, Folder::Inbox), ["Plan", "Later", "Earlier"]);
+    }
+
+    #[test]
+    fn spam_and_trash_show_only_in_their_own_views() {
+        let (_dir, mut store) = store();
+        add(&mut store, 1, 0, &raw("a", "Subject: Kept\r\n"), 10, true);
+        add(
+            &mut store,
+            3,
+            0,
+            &raw("b", "In-Reply-To: <a@example.com>\r\n"),
+            50,
+            false,
+        );
+        add(&mut store, 4, 0, &raw("c", "Subject: Gone\r\n"), 20, true);
+
+        let inbox = rows(&store, Some("work"), Folder::Inbox);
+        assert_eq!(
+            (inbox.len(), inbox[0].count, inbox[0].date, inbox[0].unread),
+            (1, 1, 10, false)
+        );
+        let spam = rows(&store, Some("work"), Folder::Spam);
+        assert_eq!(
+            (spam.len(), spam[0].count, spam[0].date, spam[0].unread),
+            (1, 2, 50, true)
+        );
+        let trash = rows(&store, Some("work"), Folder::Trash);
+        assert_eq!((trash.len(), trash[0].subject.as_str()), (1, "Gone"));
+
+        let shown = |id: &str, folder: Folder| {
+            let found = store.conversation(id, &folder).unwrap();
+            found.map_or(0, |conversation| conversation.messages.len())
+        };
+        assert_eq!(
+            (shown(&inbox[0].id, Folder::Inbox), shown(&inbox[0].id, Folder::Spam)),
+            (1, 2)
+        );
+        assert_eq!(
+            (shown(&trash[0].id, Folder::Inbox), shown(&trash[0].id, Folder::Trash)),
+            (0, 1)
+        );
+        assert_eq!(shown("no such", Folder::Inbox), 0);
+        let spam = |folder: Folder| store.conversation(&inbox[0].id, &folder).unwrap().unwrap().spam;
+        assert_eq!((spam(Folder::Inbox), spam(Folder::Spam)), (false, true));
+    }
+
+    #[test]
+    fn gmail_uses_labels_only_when_it_has_all_mail() {
+        let (_dir, mut store) = store();
+        let mail = |store: &mut Store, folder, thread: u64, received| {
+            let text = raw(&format!("g{received}"), &format!("Subject: T{thread}\r\n"));
+            add(store, folder, thread, &text, received, true)
+        };
+        let inbox = mail(&mut store, 11, 1, 10);
+        label(&store, inbox, 1);
+        let sent = mail(&mut store, 11, 1, 20);
+        label(&store, sent, 2);
+        mail(&mut store, 11, 2, 30);
+        let draft = mail(&mut store, 11, 3, 40);
+        label(&store, draft, 3);
+        let travel = mail(&mut store, 11, 4, 50);
+        label(&store, travel, 4);
+        let spam = mail(&mut store, 12, 5, 60);
+        label(&store, spam, 1);
+        mail(&mut store, 21, 6, 70);
+        mail(&mut store, 22, 7, 80);
+
+        let home = |folder| subjects(&store, Some("home"), folder);
+        assert_eq!(home(Folder::Inbox), ["T1"]);
+        assert_eq!(home(Folder::Sent), ["T1"]);
+        assert_eq!(home(Folder::Drafts), ["T3"]);
+        assert_eq!(home(Folder::Archive), ["T4", "T2"]);
+        assert_eq!(home(Folder::Other("travel".into())), ["T4"]);
+        assert_eq!(home(Folder::Spam), ["T5"]);
+        assert_eq!(subjects(&store, Some("hidden"), Folder::Inbox), ["T6"]);
+        assert_eq!(subjects(&store, Some("hidden"), Folder::Other("own".into())), ["T7"]);
+        assert_eq!(subjects(&store, None, Folder::Inbox), ["T6", "T1"]);
+
+        let others = |account| {
+            let others = store.other_folders(account).unwrap();
+            others.into_iter().map(|one| one.name).collect::<Vec<_>>()
+        };
+        assert_eq!(others("work"), ["apple", "Projects", "Zoo"]);
+        assert_eq!(others("home"), ["Travel"]);
+        assert_eq!(others("hidden"), ["Own"]);
+    }
+
+    #[test]
+    fn unread_conversations_are_counted_and_a_removed_account_shows_nothing() {
+        let (_dir, mut store) = store();
+        add(&mut store, 1, 0, &raw("a", ""), 10, false);
+        add(
+            &mut store,
+            1,
+            0,
+            &raw("b", "In-Reply-To: <a@example.com>\r\n"),
+            20,
+            false,
+        );
+        add(&mut store, 5, 0, &raw("c", ""), 30, false);
+        let gmail = add(&mut store, 11, 1, &raw("g", ""), 40, false);
+        label(&store, gmail, 1);
+        label(&store, gmail, 4);
+
+        let (projects, travel) = (Folder::Other("projects".into()), Folder::Other("travel".into()));
+        let counts = [
+            (view(Some("work"), Folder::Inbox), 1),
+            (view(Some("home"), Folder::Inbox), 1),
+            (view(None, Folder::Inbox), 2),
+            (view(Some("work"), projects), 1),
+            (view(Some("home"), travel), 1),
+        ];
+        assert_eq!(store.unread_counts().unwrap(), counts);
+
+        let row = rows(&store, Some("work"), Folder::Inbox).remove(0);
+        let shown = store.conversation(&row.id, &Folder::Inbox).unwrap().unwrap();
+        let message = shown.messages[0].id.clone();
+        assert!(store.message_id(&message).is_ok());
+        store.begin_removing("work").unwrap();
+        let inbox = store.list(&view(Some("work"), Folder::Inbox), 0, 100, &[]).unwrap();
+        assert_eq!((inbox.total, inbox.rows.len()), (0, 0));
+        assert_eq!(rows(&store, None, Folder::Inbox).len(), 1);
+        assert!(store.other_folders("work").unwrap().is_empty());
+        assert!(store.conversation(&row.id, &Folder::Inbox).unwrap().is_none());
+        assert!(matches!(store.message_id(&message), Err(MailError::Unknown)));
+        assert_eq!(store.unread_counts().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_conversation_has_its_people_and_files() {
+        let (_dir, mut store) = store();
+        let head = "From: Ana <ana@example.com>\r\nTo: =?utf-8?q?Zo=C3=AB?= <zoe@example.com>,\r\n\
+                    \x20Park, Lee <lee@example.net>\r\n\
+                    Cc: team: bo@example.org;\r\nSubject: Report\r\nContent-Type: multipart/mixed; boundary=b\r\n";
+        let parts = "--b\r\n\r\nSee below\r\n--b\r\nContent-Type: application/pdf; name=a.pdf\r\n\r\nPDF\r\n--b--\r\n";
+        let id = add(&mut store, 1, 0, &format!("{head}\r\n{parts}"), 10, true);
+        // The same message in a second folder.
+        let sql = "INSERT INTO place (account_id, folder_id, message_id, received, seen, flagged, answered)
+             VALUES (1, 5, ?1, 10, 1, 1, 0)";
+        store.db.execute(sql, [id]).unwrap();
+        let picture = "Content-Type: multipart/related; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n\
+                       <img src=cid:p@x>\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <p@x>\r\n\r\nx\r\n--b--\r\n";
+        add(&mut store, 1, 0, &format!("Subject: Picture\r\n{picture}"), 5, true);
+
+        let list = rows(&store, Some("work"), Folder::Inbox);
+        assert_eq!(list.iter().map(|row| row.attachment).collect::<Vec<_>>(), [true, false]);
+        assert!(list[0].starred);
+        let found = store.conversation(&list[0].id, &Folder::Inbox).unwrap().unwrap();
+        assert_eq!(
+            (found.subject.as_str(), found.account.as_str(), found.starred),
+            ("Report", "work", true)
+        );
+        assert_eq!(found.messages.len(), 1);
+        let message = &found.messages[0];
+        assert_eq!(
+            (message.from.name.as_str(), message.date, message.read),
+            ("Ana", 10, true)
+        );
+        assert_eq!(names(&message.to), ["Zo\u{eb}", "Park, Lee"]);
+        assert_eq!(message.cc[0].address, "bo@example.org");
+        let file = &message.attachments[0];
+        assert_eq!((file.name.as_str(), file.size, file.kept), ("a.pdf", 3, true));
+        assert_eq!(store.message_id(&message.id).unwrap(), id);
+        assert_eq!(store.attachment(id, file.position).unwrap(), b"PDF");
+        assert!(!message.damaged);
+
+        // A message whose text cannot be read still shows in its place.
+        assert!(store.mark_damaged(id).unwrap());
+        let found = store.conversation(&list[0].id, &Folder::Inbox).unwrap().unwrap();
+        let message = &found.messages[0];
+        assert_eq!(
+            (message.damaged, message.to.len(), message.attachments.len()),
+            (true, 0, 1)
+        );
+        assert_eq!(rows(&store, Some("work"), Folder::Inbox).len(), 2);
+    }
+
+    #[test]
+    fn recipients_are_split_where_one_ends() {
+        let headers = b"Subject: x\r\nto: \"a, b@x\" <a@example.com>, c@example.com (x, y);\r\n\
+            TO: undisclosed-recipients:;\r\n\r\nTo: not@example.com\r\n";
+        let found: Vec<_> = addresses(headers, "to", 10)
+            .into_iter()
+            .map(|one| one.address)
+            .collect();
+        assert_eq!(found, ["a@example.com", "c@example.com"]);
+        assert_eq!(addresses(headers, "to", 1).len(), 1);
+        assert!(addresses(headers, "cc", 10).is_empty());
+    }
+
+    #[test]
+    fn the_lists_follow_every_change() {
+        let (_dir, mut store) = store();
+        // What the triggers kept, and what is there when all is listed again.
+        let check = |store: &Store| {
+            let read = |sql: &str| -> Vec<String> {
+                let mut found = store.db.prepare(sql).unwrap();
+                let rows = found.query_map([], |row| row.get(0)).unwrap();
+                rows.collect::<Result<_, _>>().unwrap()
+            };
+            let kept =
+                read("SELECT concat_ws(' ', account_id, box, conversation_id, newest, unread) FROM listing ORDER BY 1");
+            let fresh = read(
+                "SELECT concat_ws(' ', account_id, box, conversation_id, max(received), sum(unread) > 0) FROM boxed
+                 GROUP BY conversation_id, box ORDER BY 1",
+            );
+            assert_eq!(kept, fresh);
+            kept.len()
+        };
+        let a = add(&mut store, 1, 0, &raw("a", ""), 10, false);
+        add(&mut store, 1, 0, &raw("b", ""), 20, true);
+        assert_eq!(check(&store), 2);
+        // It links the two conversations, which become one.
+        let late = raw("c", "References: <a@example.com> <b@example.com>\r\n");
+        add(&mut store, 1, 0, &late, 30, true);
+        assert_eq!(check(&store), 1);
+        let gmail = add(&mut store, 11, 1, &raw("g", ""), 40, false);
+        assert_eq!(check(&store), 3);
+        label(&store, gmail, 1);
+        assert_eq!(check(&store), 3);
+        for sql in [
+            "UPDATE place SET seen = 1",
+            "UPDATE place SET folder_id = 5 WHERE folder_id = 1",
+            "UPDATE folder SET role = 'archive' WHERE id = 5",
+            "DELETE FROM message_label",
+            "DELETE FROM folder WHERE id = 11",
+        ] {
+            store.db.execute(sql, []).unwrap();
+            check(&store);
+        }
+        store.db.execute("DELETE FROM message WHERE id = ?1", [a]).unwrap();
+        assert_eq!(check(&store), 1);
+        store.remove_messages("work", 10).unwrap();
+        assert_eq!(check(&store), 0);
+    }
+
+    #[test]
+    fn mail_from_before_the_lists_is_listed() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let mut store = crate::open(dir.path(), &keys, &UPGRADES[..UPGRADES.len() - 1]).unwrap();
+        store.db.execute_batch(SETUP).unwrap();
+        add(&mut store, 1, 0, &raw("a", "Subject: Old\r\n"), 10, true);
+        drop(store);
+        let store = Store::open(dir.path(), &keys).unwrap();
+        assert_eq!(subjects(&store, Some("work"), Folder::Inbox), ["Old"]);
+    }
+
+    /// The limits are far above what a fast computer needs, and far below what reading every message for each row would
+    /// take.
+    #[test]
+    fn a_large_inbox_is_listed_fast() {
+        let (_dir, store) = store();
+        // Listed in one step at the end, which fills the database much faster.
+        store
+            .db
+            .execute_batch(
+                "BEGIN;
+                 DROP TRIGGER place_listed;
+                 CREATE TEMP TABLE n AS
+                   WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000) SELECT i FROM n;
+                 INSERT INTO conversation (id, account_id) SELECT i, 1 FROM n;
+                 INSERT INTO message (id, account_id, conversation_id, received, sender_name, sender_address, subject,
+                   preview, size, headers) SELECT i, 1, i, i, 'Ana', 'ana@example.com', 's' || i, 'p', 1, x'' FROM n;
+                 INSERT INTO place (account_id, folder_id, server_uid, message_id, received, seen, flagged, answered)
+                   SELECT 1, 1, i, i, i, i % 10 != 0, 0, 0 FROM n;
+                 INSERT INTO listing SELECT account_id, box, conversation_id, max(received), message_id, sum(unread) > 0
+                   FROM boxed GROUP BY conversation_id, box;
+                 COMMIT;",
+            )
+            .unwrap();
+
+        for account in [Some("work"), None] {
+            let accounts = store.shown(account).unwrap();
+            let explain = format!("EXPLAIN QUERY PLAN {}", slice_sql(&accounts));
+            let mut values: Vec<&dyn ToSql> = vec![&200, &0];
+            values.extend(accounts.iter().map(|_| &"inbox" as &dyn ToSql));
+            let plan: Vec<String> = store
+                .db
+                .prepare(&explain)
+                .unwrap()
+                .query_map(params_from_iter(values), |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let plan = plan.join("\n");
+            assert!(
+                plan.contains("listing_newest") && !plan.contains("TEMP B-TREE"),
+                "{plan}"
+            );
+
+            let inbox = view(account, Folder::Inbox);
+            let oldest: Vec<String> = store
+                .db
+                .prepare("SELECT uid FROM conversation WHERE id <= 4 ORDER BY id")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let start = Instant::now();
+            let slice = store.list(&inbox, 0, 1, &oldest).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+            assert_eq!(slice.kept, [Some(99_999), Some(99_998), Some(99_997), Some(99_996)]);
+            for from in [0, 99_800] {
+                let start = Instant::now();
+                let slice = store.list(&inbox, from, 200, &[]).unwrap();
+                assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+                assert_eq!((slice.total, slice.rows.len()), (100_000, 200));
+                assert_eq!(slice.rows[0].subject, format!("s{}", 100_000 - from));
+            }
+        }
+        let start = Instant::now();
+        let counts = store.unread_counts().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        assert_eq!(counts[0], (view(Some("work"), Folder::Inbox), 10_000));
+    }
+}

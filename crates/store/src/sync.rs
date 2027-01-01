@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 const MOST_DAMAGED: i64 = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Folder {
+pub struct ServerFolder {
     pub id: i64,
     pub uid: String,
     pub path: String,
@@ -117,14 +117,14 @@ fn remove_if_nowhere(db: &Connection, message: i64, files: &mut Vec<String>) -> 
 }
 
 impl Store {
-    pub fn folders(&self, account: i64) -> Result<Vec<Folder>, MailError> {
+    pub fn folders(&self, account: i64) -> Result<Vec<ServerFolder>, MailError> {
         let folders = self
             .db
             .prepare(
                 "SELECT id, uid, path, role, uid_validity, mod_seq FROM folder WHERE account_id = ?1 ORDER BY path",
             )?
             .query_map([account], |row| {
-                Ok(Folder {
+                Ok(ServerFolder {
                     id: row.get(0)?,
                     uid: row.get(1)?,
                     path: row.get(2)?,

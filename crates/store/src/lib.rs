@@ -3,6 +3,7 @@
 mod accounts;
 mod files;
 mod keys;
+mod rows;
 mod sync;
 
 // SQLCipher calls this crate by name, so it only has to be in the program.
@@ -27,7 +28,8 @@ pub use files::{Arrived, MailError, OldAttachments, Place, ServerPlace};
 #[cfg(windows)]
 pub use keys::WindowsKeys;
 pub use keys::{KeyError, KeyStore, MemoryKeys, Secret};
-pub use sync::{Damaged, Flags, Folder, Refused};
+pub use rows::{AttachmentInfo, Conversation, Folder, Message, OtherFolder, Person, Row, Slice, View};
+pub use sync::{Damaged, Flags, Refused, ServerFolder};
 
 const FILE: &str = "heron.db";
 /// A copy made before an upgrade, and used if the database is gone at the next start.
@@ -49,6 +51,7 @@ const UPGRADES: &[&str] = &[
     include_str!("schema.sql"),
     include_str!("sign-ins.sql"),
     include_str!("sync.sql"),
+    include_str!("rows.sql"),
 ];
 
 #[derive(Debug, thiserror::Error)]
