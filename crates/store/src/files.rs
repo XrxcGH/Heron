@@ -115,15 +115,14 @@ const BY_MESSAGE_ID: &str =
 const PLACES: &str = "SELECT folder_id, uid_validity, server_uid FROM place CROSS JOIN folder ON folder.id = folder_id
     WHERE message_id = ?1 AND server_uid IS NOT NULL ORDER BY place.id";
 
-/// Messages that had this Message-ID, sender, date, size, and subject before the folder was numbered again. Two are
-/// enough to know that the match is not clear. The copy of a message from a mailing list has more headers, and so another
-/// size.
-// shortcut: a message with all five the same and other text is still taken for the old one, and its text is not stored.
-// Compare a digest of the content when a server sends such messages.
+/// Messages that wait to be found after a renumbering, and have the Message-ID or none, sender, date, size, and subject
+/// of this one. Without a Message-ID, also the time of arrival. The copy of a message from a mailing list has more
+/// headers, and so another size. With a Gmail id (?8), it can be in any folder, as long as it has no other Gmail id.
 const RENUMBERED: &str = "SELECT message.id FROM message CROSS JOIN renumbered
-    ON renumbered.folder_id = ?1 AND renumbered.message_id = message.id
-    WHERE message.account_id = ?2 AND message.message_id = ?3 AND sender_address = ?4 AND sent IS ?5
-      AND size = ?6 AND subject = ?7 LIMIT 2";
+    ON renumbered.message_id = message.id AND (?8 OR renumbered.folder_id = ?1)
+    WHERE message.account_id = ?2 AND message.message_id IS ?3 AND sender_address = ?4 AND sent IS ?5
+      AND size = ?6 AND subject = ?7 AND (?3 IS NOT NULL OR received = ?9) AND (NOT ?8 OR gmail_id IS NULL)
+    ORDER BY received = ?9 DESC, message.id";
 
 impl Store {
     /// Stores a message with its attachments, its place, and in Gmail its labels, and finds its conversation. Returns
@@ -164,9 +163,23 @@ impl Store {
             if !matches!(known, Some((_, true))) {
                 insert_place(&work, id, arrived)?;
             }
+            // One that was found without its Gmail id gets it now, and so does its conversation.
+            if let (Some(_), Some((gmail_id, thread))) = (known, arrived.gmail) {
+                work.execute(
+                    "UPDATE message SET gmail_id = ?2 WHERE id = ?1 AND gmail_id IS NULL",
+                    [id, gmail_id as i64],
+                )?;
+                work.execute(
+                    "UPDATE OR IGNORE conversation SET gmail_id = ?2
+                     WHERE id = (SELECT conversation_id FROM message WHERE id = ?1) AND gmail_id IS NULL",
+                    [id, thread as i64],
+                )?;
+            }
+            // All Mail, Spam, and Trash of Gmail say all about where a message is, so no old place counts any more.
+            let everywhere = gmail && keeps_labels(&work, place.folder)?;
             work.execute(
-                "DELETE FROM renumbered WHERE folder_id = ?1 AND message_id = ?2",
-                [place.folder, id],
+                "DELETE FROM renumbered WHERE message_id = ?2 AND (folder_id = ?1 OR ?3)",
+                params![place.folder, id, everywhere],
             )?;
             work.execute(
                 "DELETE FROM refused WHERE folder_id = ?1 AND server_uid = ?2",
@@ -222,31 +235,53 @@ impl Store {
                 params![arrived.account, gmail_id as i64, place.server_uid, place.folder],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             );
-            return Ok(same.optional()?);
+            if let Some(found) = same.optional()? {
+                return Ok(Some(found));
+            }
         }
-        let (Some(_), Some(message_id)) = (place.server_uid, &message.message_id) else {
+        if place.server_uid.is_none() {
             return Ok(None);
-        };
-        let found: Vec<i64> = self
+        }
+        let waiting: Vec<i64> = self
             .db
             .prepare_cached(RENUMBERED)?
             .query_map(
                 params![
                     place.folder,
                     arrived.account,
-                    message_id,
+                    message.message_id,
                     message.sender_address,
                     message.sent,
                     size(&message.stored) as i64,
-                    message.subject
+                    message.subject,
+                    arrived.gmail.is_some(),
+                    arrived.received
                 ],
                 |row| row.get(0),
             )?
             .collect::<Result<_, _>>()?;
-        Ok(match found[..] {
-            [id] => Some((id, false)),
-            _ => None,
-        })
+        // Messages that are alike are taken one to one: one that is found no longer waits.
+        for id in waiting {
+            // The text of a damaged one cannot be compared, and this is how it comes back.
+            if self.marked(id)? || self.has_text(id, &message.stored)? {
+                return Ok(Some((id, false)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the stored message is this one, byte for byte apart from what is in its attachments.
+    // shortcut: attachments are compared by name, type, and size. Compare a digest of each when a server sends messages
+    // that differ only inside one.
+    fn has_text(&self, id: i64, new: &Stored) -> Result<bool, MailError> {
+        let old = self.load(id, None)?;
+        Ok(old.headers == new.headers
+            && old.parts.len() == new.parts.len()
+            && old.parts.iter().zip(&new.parts).all(|(old, new)| {
+                (old.parent, &old.headers, &old.after) == (new.parent, &new.headers, &new.after)
+                    && old.attachment == new.attachment
+                    && (new.attachment.is_some() || old.body == new.body)
+            }))
     }
 
     /// Whether the message waits for the server to send it again.

@@ -113,7 +113,8 @@ fn forget_numbers(db: &Connection, folder: i64, uid_validity: Option<u32>) -> ru
     Ok(old)
 }
 
-/// For an account that reads from another server now. Nothing that the old one numbered or labeled counts there.
+/// For an account that reads from another server now. Nothing that the old one numbered counts there. Its labels stay:
+/// Gmail gives them again, and until the new mail is there they say where the old mail shows.
 pub(crate) fn forget_server(db: &Connection, account: i64) -> rusqlite::Result<()> {
     let folders: Vec<i64> = db
         .prepare("SELECT id FROM folder WHERE account_id = ?1")?
@@ -123,12 +124,8 @@ pub(crate) fn forget_server(db: &Connection, account: i64) -> rusqlite::Result<(
         for folder in folders {
             forget_numbers(db, folder, None)?;
         }
-        Ok::<_, rusqlite::Error>(())
-    })?;
-    // Gmail gives the labels again, and until then they say where the mail shows. Another server has none.
-    let sql = "DELETE FROM label WHERE account_id = ?1 AND (SELECT kind FROM account WHERE id = ?1) != 'gmail'";
-    db.execute(sql, [account])?;
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Gives a message these labels and no others. Returns whether they changed.
@@ -250,7 +247,7 @@ impl Store {
         if folder_now(&work, folder)?.1 == Some(uid_validity) {
             return Ok(false);
         }
-        let old = forget_numbers(&work, folder, Some(uid_validity))?;
+        let old = listed_once(&work, || forget_numbers(&work, folder, Some(uid_validity)))?;
         intact(&work)?;
         work.commit()?;
         Ok(old > 0)
@@ -714,8 +711,9 @@ mod tests {
 
         assert_eq!(add(&mut store, &first, 8, 11), a);
         assert_eq!(add(&mut store, &reply, 8, 12), b);
+        // Two that are alike are taken one to one, so one is found and the other one goes.
         let twin = add(&mut store, &mail("e", ""), 8, 13);
-        assert!(!twins.contains(&twin));
+        assert!(twins.contains(&twin));
         assert_eq!(one::<i64>(&store, &conversation), before);
         assert_eq!(one::<i64>(&store, "SELECT message_id FROM history"), a);
 
@@ -754,6 +752,52 @@ mod tests {
         assert!(c != a && c != b);
         assert_eq!(store.original(c).unwrap(), other.as_bytes());
         assert_eq!(add(&mut store, &direct, 9, 22), a);
+    }
+
+    #[test]
+    fn a_renumbered_message_without_an_id_is_found_again() {
+        let (_dir, _keys, mut store) = store();
+        let text = |end: &str| format!("Subject: Log\r\n\r\n{}{end}", "word ".repeat(300)).into_bytes();
+        let put = |store: &mut Store, raw: &[u8], uid_validity, number, received| {
+            let mut arrived = arrived(1, 1, uid_validity, number);
+            arrived.received = received;
+            store.add_message(&parse(raw), arrived, &[]).unwrap()
+        };
+        let twins = [1, 2].map(|number| put(&mut store, &text("1"), 7, number, 50));
+        store.set_uid_validity(1, 8).unwrap();
+        // The same preview and length with other text, or another time of arrival, is another message.
+        let other = put(&mut store, &text("2"), 8, 11, 50);
+        let later = put(&mut store, &text("1"), 8, 12, 60);
+        assert!(!twins.contains(&other) && !twins.contains(&later));
+        let found = [13, 14].map(|number| put(&mut store, &text("1"), 8, number, 50));
+        assert!(found[0] != found[1] && found.iter().all(|id| twins.contains(id)));
+        assert!(!twins.contains(&put(&mut store, &text("1"), 8, 15, 50)));
+    }
+
+    #[test]
+    fn mail_of_an_account_that_moved_to_gmail_is_not_stored_twice() {
+        for (path, role) in [("INBOX", "inbox"), ("All Mail", "all")] {
+            let (_dir, _keys, mut store) = store();
+            let old = add(&mut store, &mail("a", ""), 7, 1);
+            store
+                .db
+                .execute("UPDATE account SET kind = 'gmail' WHERE id = 1", [])
+                .unwrap();
+            forget_server(&store.db, 1).unwrap();
+            store
+                .set_folders(1, &[("INBOX", Some("inbox")), (path, Some(role))])
+                .unwrap();
+            let folders = store.folders(1).unwrap();
+            let folder = folders.iter().find(|one| one.path == path).unwrap().id;
+            store.set_uid_validity(folder, 3).unwrap();
+            let mut again = arrived(1, folder, 3, 10);
+            again.gmail = Some((5, 6));
+            assert_eq!(store.add_message(&parse(&mail("a", "")), again, &[]).unwrap(), old);
+            assert_eq!(messages(&store), [old]);
+            assert_eq!(one::<i64>(&store, "SELECT gmail_id FROM message"), 5);
+            assert_eq!(one::<i64>(&store, "SELECT gmail_id FROM conversation"), 6);
+            assert_eq!(one::<i64>(&store, "SELECT count(*) FROM renumbered"), 0);
+        }
     }
 
     #[test]

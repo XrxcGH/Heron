@@ -129,7 +129,9 @@ struct Shown {
     id: i64,
     uid: String,
     /// Gmail with All Mail, where labels say what is in inbox, sent, drafts, and archive.
-    labels: bool,
+    all: bool,
+    /// It has folders of its own. With `all`, that is while All Mail is hidden or shown again.
+    folders: bool,
 }
 
 /// What a list and a conversation need of each message.
@@ -150,15 +152,15 @@ struct Member {
 }
 
 /// The name of a folder in the table `listing`. See `boxed` in rows.sql.
-fn box_of(folder: &Folder, labels: bool) -> &str {
+fn box_of(folder: &Folder, all: bool) -> &str {
     match folder {
-        Folder::Inbox if labels => "\\Inbox",
+        Folder::Inbox if all => "\\Inbox",
         Folder::Inbox => "inbox",
-        Folder::Drafts if labels => "\\Draft",
+        Folder::Drafts if all => "\\Draft",
         Folder::Drafts => "drafts",
-        Folder::Sent if labels => "\\Sent",
+        Folder::Sent if all => "\\Sent",
         Folder::Sent => "sent",
-        Folder::Archive if labels => "\\Archive",
+        Folder::Archive if all => "\\Archive",
         Folder::Archive => "archive",
         Folder::Spam => "spam",
         Folder::Trash => "trash",
@@ -236,7 +238,7 @@ impl Store {
             i64::try_from(count).unwrap_or(i64::MAX),
             i64::try_from(from).unwrap_or(i64::MAX),
         );
-        let boxes: Vec<&str> = accounts.iter().map(|one| box_of(&view.folder, one.labels)).collect();
+        let boxes: Vec<&str> = accounts.iter().map(|one| box_of(&view.folder, one.all)).collect();
         let mut values: Vec<&dyn ToSql> = vec![&most, &skip];
         values.extend(boxes.iter().map(|name| name as &dyn ToSql));
         // One pass over the view counts it and, for each conversation to keep, what comes before it.
@@ -295,7 +297,7 @@ impl Store {
                     "SELECT conversation_id, unread FROM listing WHERE account_id = ?1 AND box = ?2 AND copy = ?3",
                 )?;
                 for other in accounts.iter().filter(|other| other.id != account.id) {
-                    let values = params![other.id, box_of(&view.folder, other.labels), copy];
+                    let values = params![other.id, box_of(&view.folder, other.all), copy];
                     let found: Option<(i64, bool)> = twin
                         .query_row(values, |row| Ok((row.get(0)?, row.get(1)?)))
                         .optional()?;
@@ -337,7 +339,7 @@ impl Store {
             .collect::<Result<_, _>>()?;
         let accounts = self.shown(None)?;
         let count = |account: &Shown, folder: &Folder| {
-            let name = box_of(folder, account.labels).to_string();
+            let name = box_of(folder, account.all).to_string();
             found.get(&(account.id, name)).map_or(0, |&count| count as usize)
         };
         let view = |account: Option<&Shown>, folder: &Folder| View {
@@ -378,16 +380,18 @@ impl Store {
         let Some(account) = self.shown(Some(account))?.pop() else {
             return Ok(vec![]);
         };
-        let sql = if account.labels {
-            // Only those that show something.
-            "SELECT uid, name FROM label WHERE account_id = ?1 AND name NOT LIKE '\\%'
-               AND EXISTS (SELECT 1 FROM listing WHERE account_id = ?1 AND box = label.uid)"
-        } else {
-            "SELECT uid, path FROM folder WHERE account_id = ?1 AND role IS NULL"
+        // Only the labels that show something.
+        let labels = "SELECT uid, name FROM label WHERE account_id = ?1 AND name NOT LIKE '\\%'
+             AND EXISTS (SELECT 1 FROM listing WHERE account_id = ?1 AND box = label.uid)";
+        let folders = "SELECT uid, path FROM folder WHERE account_id = ?1 AND role IS NULL";
+        let sql = match (account.all, account.folders) {
+            (true, false) => labels.to_string(),
+            (true, true) => format!("{labels} UNION ALL {folders}"),
+            (false, _) => folders.to_string(),
         };
         let mut others: Vec<OtherFolder> = self
             .db
-            .prepare(sql)?
+            .prepare(&sql)?
             .query_map([account.id], |row| {
                 Ok(OtherFolder {
                     id: row.get(0)?,
@@ -473,11 +477,14 @@ impl Store {
 
     /// The accounts of a view, without those that are being removed.
     fn shown(&self, only: Option<&str>) -> Result<Vec<Shown>, MailError> {
-        // While All Mail is hidden or shown again, there is also an inbox until that sync ends. The one that was there
-        // first has all the mail.
-        let sql = "SELECT id, uid, kind = 'gmail'
-               AND EXISTS (SELECT 1 FROM folder AS every WHERE account_id = account.id AND role = 'all'
-                 AND NOT EXISTS (SELECT 1 FROM folder WHERE account_id = account.id AND role = 'inbox' AND id < every.id))
+        // An account that left Gmail goes by its labels while mail of All Mail waits to be found at the new server. The
+        // view `boxed` puts the folders of all these with the labels.
+        let sql = "SELECT id, uid,
+               EXISTS (SELECT 1 FROM folder WHERE account_id = account.id AND role = 'all') AND (kind = 'gmail'
+                 OR EXISTS (SELECT 1 FROM label WHERE account_id = account.id)
+                   AND EXISTS (SELECT 1 FROM folder JOIN renumbered ON folder_id = folder.id
+                     WHERE folder.account_id = account.id AND role = 'all')),
+               EXISTS (SELECT 1 FROM folder WHERE account_id = account.id AND role = 'inbox')
              FROM account WHERE NOT removing AND (?1 IS NULL OR uid = ?1) ORDER BY position, id";
         let accounts = self
             .db
@@ -486,7 +493,8 @@ impl Store {
                 Ok(Shown {
                     id: row.get(0)?,
                     uid: row.get(1)?,
-                    labels: row.get(2)?,
+                    all: row.get(2)?,
+                    folders: row.get(3)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -594,8 +602,8 @@ impl Store {
             account.id,
             copies.join(" OR ")
         );
-        let mut boxes = vec![box_of(folder, account.labels)];
-        boxes.extend(earlier.iter().map(|one| box_of(folder, one.labels)));
+        let mut boxes = vec![box_of(folder, account.all)];
+        boxes.extend(earlier.iter().map(|one| box_of(folder, one.all)));
         let count: i64 = self
             .db
             .prepare(&sql)?
@@ -1364,7 +1372,7 @@ mod tests {
         assert_eq!(subjects(&store, Some("home"), Folder::Inbox), ["Both"]);
         assert!(subjects(&store, Some("home"), Folder::Archive).is_empty());
 
-        // The other way around, the inbox was there first and has all the mail.
+        // The other way around. A message in either shows once.
         let sql = "UPDATE folder SET id = 10 WHERE id = 30";
         store
             .db
@@ -1372,7 +1380,263 @@ mod tests {
             .unwrap();
         store.db.execute(sql, []).unwrap();
         add(&mut store, 10, 2, &raw("b", "Subject: Folder\r\n"), 20, true);
-        assert_eq!(subjects(&store, Some("home"), Folder::Inbox), ["Folder"]);
+        assert_eq!(subjects(&store, Some("home"), Folder::Inbox), ["Folder", "Both"]);
+        check(&store);
+    }
+
+    /// Adds the folders that Gmail has when All Mail is hidden, beside those of `home`.
+    fn hide_all_mail(store: &mut Store) -> [i64; 3] {
+        let all: [(&str, Option<&str>); 3] = [
+            ("All Mail", Some("all")),
+            ("Spam", Some("spam")),
+            ("Trash", Some("trash")),
+        ];
+        let more = [("INBOX", Some("inbox")), ("Sent", Some("sent")), ("Own", None)];
+        store.set_folders(2, &[all, more].concat()).unwrap();
+        let folders = store.folders(2).unwrap();
+        ["INBOX", "Sent", "Own"].map(|path| folders.iter().find(|one| one.path == path).unwrap().id)
+    }
+
+    /// Stores a message of `home` that came from a folder with this id, which `add` cannot tell.
+    fn add_home(store: &mut Store, folder: i64, id: u64, text: &str, labels: &[&str]) -> i64 {
+        let labels: Vec<String> = labels.iter().map(|name| name.to_string()).collect();
+        let sql = "SELECT count(*) + 100 FROM message";
+        let number: u32 = store.db.query_row(sql, [], |row| row.get(0)).unwrap();
+        let place = Place {
+            folder,
+            server_uid: Some(number),
+            seen: false,
+            flagged: false,
+            answered: false,
+        };
+        let arrived = Arrived {
+            account: 2,
+            received: id as i64,
+            gmail: Some((id, id)),
+            uid_validity: None,
+            place,
+        };
+        store.add_message(&parse(text.as_bytes()), arrived, &labels).unwrap()
+    }
+
+    #[test]
+    fn new_mail_shows_while_there_is_an_inbox_and_all_mail() {
+        let (_dir, mut store) = store();
+        let old = add_home(&mut store, 11, 1, &raw("a", "Subject: Old\r\n"), &["\\Inbox"]);
+        let [inbox, sent, own] = hide_all_mail(&mut store);
+        add_home(&mut store, inbox, 2, &raw("b", "Subject: New\r\n"), &[]);
+        add_home(&mut store, sent, 3, &raw("c", "Subject: Answer\r\n"), &[]);
+        add_home(&mut store, own, 4, &raw("d", "Subject: Filed\r\n"), &[]);
+        // Also there with its label, and once.
+        assert_eq!(add_home(&mut store, inbox, 1, &raw("a", "Subject: Old\r\n"), &[]), old);
+        check(&store);
+        assert_eq!(subjects(&store, Some("home"), Folder::Inbox), ["New", "Old"]);
+        assert_eq!(subjects(&store, Some("home"), Folder::Sent), ["Answer"]);
+        let others = store.other_folders("home").unwrap();
+        assert_eq!(others.iter().map(|one| one.name.as_str()).collect::<Vec<_>>(), ["Own"]);
+        let unread = store.unread_counts().unwrap();
+        assert!(unread.contains(&(view(Some("home"), Folder::Inbox), 2)));
+    }
+
+    #[test]
+    fn old_mail_shows_while_an_account_moves_to_or_from_gmail() {
+        let (_dir, mut store) = store();
+        add_home(&mut store, 11, 1, &raw("a", "Subject: In\r\n"), &["\\Inbox"]);
+        add_home(&mut store, 11, 2, &raw("b", "Subject: Filed\r\n"), &[]);
+        add(&mut store, 1, 0, &raw("w", "Subject: Work\r\n"), 10, false);
+        let kind = |store: &Store, account: i64, kind: &str| {
+            let sql = "UPDATE account SET kind = ?2 WHERE id = ?1";
+            store.db.execute(sql, params![account, kind]).unwrap();
+            crate::sync::forget_server(&store.db, account).unwrap();
+        };
+        kind(&store, 2, "imap");
+        check(&store);
+        assert_eq!(subjects(&store, Some("home"), Folder::Inbox), ["In"]);
+        assert_eq!(subjects(&store, Some("home"), Folder::Archive), ["Filed"]);
+
+        // The other way around: All Mail of Gmail is listed beside the old inbox.
+        kind(&store, 1, "gmail");
+        store
+            .set_folders(1, &[("INBOX", Some("inbox")), ("All Mail", Some("all"))])
+            .unwrap();
+        check(&store);
+        assert_eq!(subjects(&store, Some("work"), Folder::Inbox), ["Work"]);
+    }
+
+    #[test]
+    fn copies_with_other_text_are_two_rows() {
+        let (_dir, mut store) = store();
+        let mail = dated("a", "Code", "");
+        add(&mut store, 1, 0, &mail, 10, true);
+        add(&mut store, 21, 1, &mail.replace("Hello a", "Hello b"), 10, true);
+        assert_eq!(rows(&store, None, Folder::Inbox).len(), 2);
+        check(&store);
+    }
+
+    /// Lists the conversation once for each message would be as many writes as it has messages.
+    #[test]
+    fn a_renumbered_folder_lists_a_conversation_once() {
+        let (_dir, mut store) = store();
+        for number in 1..=50 {
+            let reply = raw(&format!("n{number}"), "In-Reply-To: <x@example.com>\r\n");
+            add(&mut store, 1, 0, &reply, number, true);
+        }
+        store
+            .db
+            .execute_batch(
+                "CREATE TEMP TABLE written (n);
+                 CREATE TEMP TRIGGER counted AFTER INSERT ON listing BEGIN INSERT INTO written VALUES (1); END;",
+            )
+            .unwrap();
+        assert!(store.set_uid_validity(1, 5).unwrap());
+        let sql = "SELECT count(*) FROM written";
+        assert_eq!(store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        check(&store);
+    }
+
+    /// Each message that is somewhere outside Spam and Trash shows in a list of its account, in the Inbox when a place
+    /// or label says so, and the unread count of the Inbox is that of its rows.
+    fn nothing_is_missing(store: &Store, step: usize) {
+        for (account, uid) in [(1, "work"), (2, "home")] {
+            let ids = |folder: Folder| -> Vec<String> {
+                rows(store, Some(uid), folder).into_iter().map(|row| row.id).collect()
+            };
+            let inbox = ids(Folder::Inbox);
+            let mut listed = inbox.clone();
+            for folder in [Folder::Sent, Folder::Drafts, Folder::Archive] {
+                listed.extend(ids(folder));
+            }
+            for other in store.other_folders(uid).unwrap() {
+                listed.extend(ids(Folder::Other(other.id)));
+            }
+            let mut once = inbox.clone();
+            once.sort();
+            once.dedup();
+            assert_eq!(once.len(), inbox.len(), "twice, step {step}");
+
+            let sql = "SELECT conversation.uid, max(coalesce(folder.role, '') = 'inbox'
+                   OR (EXISTS (SELECT 1 FROM folder AS every WHERE every.account_id = ?1 AND every.role = 'all')
+                     AND EXISTS (SELECT 1 FROM message_label JOIN label ON label.id = label_id
+                       WHERE message_id = message.id AND name = '\\Inbox')))
+                 FROM message JOIN conversation ON conversation.id = conversation_id
+                   JOIN held ON held.message_id = message.id JOIN folder ON folder.id = held.folder_id
+                 WHERE message.account_id = ?1 AND coalesce(folder.role, '') NOT IN ('spam', 'trash')
+                 GROUP BY conversation.uid";
+            let mut read = store.db.prepare(sql).unwrap();
+            let held = read.query_map([account], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)));
+            for (conversation, in_inbox) in held.unwrap().map(Result::unwrap) {
+                assert!(listed.contains(&conversation), "missing, step {step}");
+                assert!(
+                    !in_inbox || inbox.contains(&conversation),
+                    "not in the inbox, step {step}"
+                );
+            }
+
+            let unread = rows(store, Some(uid), Folder::Inbox)
+                .iter()
+                .filter(|row| row.unread)
+                .count();
+            let counts = store.unread_counts().unwrap();
+            let wanted = view(Some(uid), Folder::Inbox);
+            let counted = counts.iter().find(|(found, _)| *found == wanted).map_or(0, |one| one.1);
+            assert_eq!(counted, unread, "unread, step {step}");
+        }
+    }
+
+    #[test]
+    fn random_changes_keep_the_lists_right_after_every_step() {
+        let (_dir, mut store) = store();
+        // The same steps each time.
+        let mut seed = 1_u64;
+        let mut random = move |most: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % most
+        };
+        let pure = [
+            ("All Mail", Some("all")),
+            ("Spam", Some("spam")),
+            ("Trash", Some("trash")),
+        ];
+        let folders_too = [("INBOX", Some("inbox")), ("Sent", Some("sent")), ("Own", None)];
+        let sets = [
+            pure.to_vec(),
+            [pure, folders_too].concat(),
+            [&pure[1..], &folders_too[..]].concat(),
+        ];
+        for step in 0..600 {
+            let account = 1 + random(2) as i64;
+            let folders = store.folders(account).unwrap();
+            let folder = folders[random(folders.len())].clone();
+            let uid_validity = folder.uid_validity.unwrap_or(1);
+            store.set_uid_validity(folder.id, uid_validity).unwrap();
+            let numbers = store.known_numbers(folder.id, uid_validity).unwrap();
+            let some = numbers.get(random(numbers.len().max(1))).copied();
+            let labels: Vec<String> = ["\\Inbox", "\\Sent", "Travel"]
+                .iter()
+                .filter(|_| random(2) == 0)
+                .map(|name| name.to_string())
+                .collect();
+            match random(8) {
+                0..=2 => {
+                    let id = random(8) as u64 + 1;
+                    let head = match id {
+                        1 => String::new(),
+                        _ => format!("Message-ID: <{id}@example.com>\r\n"),
+                    };
+                    let text = format!("{head}Subject: S{id}\r\n\r\nText {id}");
+                    let arrived = Arrived {
+                        account,
+                        received: id as i64,
+                        gmail: (account == 2).then_some((id, id % 3 + 1)),
+                        uid_validity: Some(uid_validity),
+                        place: Place {
+                            folder: folder.id,
+                            // Gmail has a message in a folder once, so its number there goes with it.
+                            server_uid: Some(if account == 2 { id as u32 } else { 1000 + step as u32 }),
+                            seen: random(2) == 0,
+                            flagged: false,
+                            answered: false,
+                        },
+                    };
+                    let all = folder.role.as_deref() == Some("all");
+                    let labels = if all { &labels[..] } else { &[] };
+                    store.add_message(&parse(text.as_bytes()), arrived, labels).unwrap();
+                }
+                3 => {
+                    let flags = Flags {
+                        seen: random(2) == 0,
+                        flagged: false,
+                        answered: false,
+                    };
+                    let flags: Vec<(u32, Flags)> = some.map(|number| (number, flags)).into_iter().collect();
+                    store.set_flags(folder.id, uid_validity, &flags).unwrap();
+                }
+                4 if folder.role.as_deref() == Some("all") => {
+                    let labels: Vec<(u32, Vec<String>)> = some.map(|number| (number, labels)).into_iter().collect();
+                    store.set_labels(folder.id, uid_validity, &labels).unwrap();
+                }
+                4 | 5 => {
+                    let gone: Vec<u32> = some.into_iter().collect();
+                    store.remove_numbers(folder.id, uid_validity, &gone).unwrap();
+                }
+                // A renumbering alone changes nothing that shows.
+                6 if random(2) == 0 => {
+                    let seen = |store: &Store| {
+                        let lists = [Folder::Inbox, Folder::Archive].map(|one| subjects(store, None, one));
+                        (lists, store.unread_counts().unwrap())
+                    };
+                    let before = seen(&store);
+                    store.set_uid_validity(folder.id, uid_validity + 1).unwrap();
+                    assert!(seen(&store) == before, "renumbered, step {step}");
+                }
+                6 => {
+                    store.finish_renumbering(folder.id, 1 + random(3)).unwrap();
+                }
+                _ => store.set_folders(2, &sets[random(sets.len())]).unwrap(),
+            }
+            check(&store);
+            nothing_is_missing(&store, step);
+        }
     }
 
     #[test]
