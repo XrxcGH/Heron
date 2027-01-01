@@ -2,7 +2,7 @@
 //!
 //! Every lookup sends only the domain. The person sees the servers before a password goes to them.
 
-mod check;
+pub(crate) mod check;
 mod known;
 mod published;
 

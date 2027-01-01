@@ -56,7 +56,7 @@ pub enum CheckError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Imap,
     Smtp,
 }
@@ -91,14 +91,14 @@ async fn one(server: &Server, kind: Kind, name: &str, password: &str, tls: &TlsC
     timeout(LONGEST, work).await.map_err(|_| CheckError::TooSlow)?
 }
 
-pub(super) type Secure = Wire<TlsStream<TcpStream>>;
+pub(crate) type Secure = Wire<TlsStream<TcpStream>>;
 
 /// Connects with a verified certificate. No name and no password was sent when this returns.
 pub(super) async fn connect(server: &Server, kind: Kind) -> Result<Secure, CheckError> {
     connect_with(server, kind, &TlsConnector::from(web::tls())).await
 }
 
-async fn connect_with(server: &Server, kind: Kind, tls: &TlsConnector) -> Result<Secure, CheckError> {
+pub(crate) async fn connect_with(server: &Server, kind: Kind, tls: &TlsConnector) -> Result<Secure, CheckError> {
     let addresses = tokio::net::lookup_host((server.host.as_str(), server.port))
         .await
         .map_err(|_| CheckError::Unreachable)?;
@@ -179,6 +179,24 @@ fn why(error: io::Error) -> CheckError {
 }
 
 async fn imap_sign_in(wire: &mut Secure, name: &str, password: &str) -> Result<(), CheckError> {
+    let (status, lines) = imap_password(wire, name, password).await?;
+    match status {
+        Status::Ok => {
+            let _ = wire.send("a LOGOUT").await;
+            Ok(())
+        }
+        Status::No if busy(&lines) => Err(CheckError::Busy),
+        Status::No => Err(CheckError::Refused),
+        Status::GoOn | Status::Bad => Err(CheckError::Unexpected),
+    }
+}
+
+/// Sends the password, and gives the answer of the server to it.
+pub(crate) async fn imap_password(
+    wire: &mut Secure,
+    name: &str,
+    password: &str,
+) -> Result<(Status, Vec<String>), CheckError> {
     let (_, lines) = wire.imap("CAPABILITY").await?;
     let offered = |what: &str| {
         lines
@@ -186,17 +204,17 @@ async fn imap_sign_in(wire: &mut Secure, name: &str, password: &str) -> Result<(
             .flat_map(|line| line.split_whitespace())
             .any(|word| word.eq_ignore_ascii_case(what))
     };
-    let (status, lines) = if offered("AUTH=PLAIN") {
+    if offered("AUTH=PLAIN") {
         match wire.imap("AUTHENTICATE PLAIN").await? {
             (Status::GoOn, _) => {
                 wire.send(&plain(name, password)).await?;
-                wire.imap_answer().await?
+                wire.imap_answer().await
             }
-            (_, lines) if busy(&lines) => return Err(CheckError::Busy),
-            _ => return Err(CheckError::NoPasswords),
+            (_, lines) if busy(&lines) => Err(CheckError::Busy),
+            _ => Err(CheckError::NoPasswords),
         }
     } else if offered("LOGINDISABLED") {
-        return Err(CheckError::NoPasswords);
+        Err(CheckError::NoPasswords)
     } else if name.is_ascii() && password.is_ascii() {
         // All the space at once, here and below, because a text that grows leaves copies of the password behind.
         let longest = "a LOGIN \"\" \"\"".len() + 2 * (name.len() + password.len());
@@ -213,18 +231,9 @@ async fn imap_sign_in(wire: &mut Secure, name: &str, password: &str) -> Result<(
             command.push('"');
         }
         wire.send(&command).await?;
-        wire.imap_answer().await?
+        wire.imap_answer().await
     } else {
-        return Err(CheckError::Characters);
-    };
-    match status {
-        Status::Ok => {
-            let _ = wire.send("a LOGOUT").await;
-            Ok(())
-        }
-        Status::No if busy(&lines) => Err(CheckError::Busy),
-        Status::No => Err(CheckError::Refused),
-        Status::GoOn | Status::Bad => Err(CheckError::Unexpected),
+        Err(CheckError::Characters)
     }
 }
 
@@ -289,7 +298,7 @@ fn plain(name: &str, password: &str) -> Zeroizing<String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Status {
+pub(crate) enum Status {
     /// The server waits for more.
     GoOn,
     Ok,
@@ -298,14 +307,19 @@ enum Status {
 }
 
 /// A connection that talks in lines.
-pub(super) struct Wire<S>(BufReader<S>);
+pub(crate) struct Wire<S>(BufReader<S>);
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     fn new(stream: S) -> Self {
         Wire(BufReader::new(stream))
     }
 
-    async fn send(&mut self, line: &str) -> Result<(), CheckError> {
+    /// The stream, with what was already read from it.
+    pub(crate) fn into_stream(self) -> BufReader<S> {
+        self.0
+    }
+
+    pub(crate) async fn send(&mut self, line: &str) -> Result<(), CheckError> {
         let mut all = Zeroizing::new(String::with_capacity(line.len() + 2));
         all.push_str(line);
         all.push_str("\r\n");
@@ -346,7 +360,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     }
 
     /// For what comes before the password. A server that leaves then says nothing about the password.
-    async fn imap(&mut self, command: &str) -> Result<(Status, Vec<String>), CheckError> {
+    pub(crate) async fn imap(&mut self, command: &str) -> Result<(Status, Vec<String>), CheckError> {
         self.send(&format!("a {command}")).await?;
         let (status, lines) = self.imap_answer().await?;
         match lines.iter().any(|line| leaves(line)) {
@@ -356,7 +370,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     }
 
     /// The status of a command, and every line up to it.
-    async fn imap_answer(&mut self) -> Result<(Status, Vec<String>), CheckError> {
+    pub(crate) async fn imap_answer(&mut self) -> Result<(Status, Vec<String>), CheckError> {
         let mut lines: Vec<String> = vec![];
         let mut end = None;
         while lines.len() < MOST_LINES {
