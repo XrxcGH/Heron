@@ -18,10 +18,11 @@ use tokio::time::sleep;
 
 const TRASH: &str = "[Gmail]/Trash";
 
-struct TestHost {
-    _dir: tempfile::TempDir,
-    store: RefCell<Store>,
-    events: RefCell<Vec<Event>>,
+pub(crate) struct TestHost {
+    dir: tempfile::TempDir,
+    keys: MemoryKeys,
+    pub store: RefCell<Store>,
+    pub events: RefCell<Vec<Event>>,
     /// After this many more calls, the disk is full.
     room: Cell<Option<usize>>,
     /// Signs in as with Google, with a token that is too old at first.
@@ -81,12 +82,22 @@ impl TestHost {
         let secret = Secret::new(b"made-up".to_vec());
         store.add_account("Studio", NAME, kind, "{}", &keys, &secret).unwrap();
         TestHost {
-            _dir: dir,
+            dir,
+            keys,
             store: RefCell::new(store),
             events: RefCell::default(),
             room: Cell::new(None),
             token: false,
             sign_ins: Cell::new(0),
+        }
+    }
+
+    /// As after a new start of Heron.
+    pub fn reopened(self) -> TestHost {
+        drop(self.store);
+        TestHost {
+            store: RefCell::new(Store::open(self.dir.path(), &self.keys).unwrap()),
+            ..self
         }
     }
 
@@ -149,15 +160,15 @@ impl TestHost {
     }
 }
 
-struct Rig {
-    server: MadeUp,
-    host: TestHost,
+pub(crate) struct Rig {
+    pub server: MadeUp,
+    pub host: TestHost,
     connector: Connector,
     account: Account,
 }
 
 impl Rig {
-    async fn new(made: Made) -> Rig {
+    pub async fn new(made: Made) -> Rig {
         let host = TestHost::new(made.gmail);
         let server = MadeUp::start(made).await;
         let account = Account {
@@ -173,7 +184,7 @@ impl Rig {
         }
     }
 
-    async fn sync(&self) -> Result<(), SyncError> {
+    pub async fn sync(&self) -> Result<(), SyncError> {
         sync_once(&self.host, &self.connector, &self.account).await
     }
 
@@ -190,7 +201,7 @@ impl Rig {
     }
 
     /// The commands that loaded texts since the last call.
-    fn loaded(&self) -> Vec<String> {
+    pub fn loaded(&self) -> Vec<String> {
         let commands = std::mem::take(&mut self.server.state().commands);
         commands.into_iter().filter(|one| one.contains("BODY")).collect()
     }

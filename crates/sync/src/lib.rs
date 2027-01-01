@@ -12,6 +12,8 @@
 
 mod engine;
 #[cfg(test)]
+mod large;
+#[cfg(test)]
 mod tests;
 
 pub use engine::sync_once;
