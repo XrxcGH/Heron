@@ -175,8 +175,17 @@
   background: var(--panel-2);
   font-size: var(--t-body);
 }
-.attachment span {
+.attachment span:not(.attachment-name) {
+  flex: none;
   color: var(--muted);
+}
+.attachment {
+  max-width: 100%;
+  margin-right: var(--space-2);
+}
+.attachment-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .message-body .btn {
   display: flex;

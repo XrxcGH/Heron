@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type UIEvent } from 'react';
 import { fullDate } from '../list/dates';
 import type { AccountMark } from '../mail/marks';
-import type { Conversation, Message } from '../mail/types';
+import type { MailConversation, StoredMessage } from '../mail/source';
+import type { Message } from '../mail/types';
 import { Icon } from '../shell/Icon';
 import type { Frames } from './frames';
 import { MessageFrame } from './MessageFrame';
@@ -11,13 +12,22 @@ const ACTIONS = ['Reply', 'Reply all', 'Forward', 'Archive'];
 
 type Props = {
   account: AccountMark;
-  conversation: Conversation;
+  conversation: MailConversation;
   /** The messages to open, decided when the conversation was opened. */
   unreadIds: string[];
   /** Shows messages that have their own look. Without it, only their text shows. */
   frames: Frames | null;
   askPictures: boolean;
 };
+
+/** The start of a message, for when it is closed. */
+const peek = (message: Message | StoredMessage) => ('body' in message ? message.body.join(' ') : message.preview);
+
+function fileSize(bytes: number): string {
+  if (bytes < 1024) return bytes === 1 ? '1 byte' : `${bytes} bytes`;
+  const [size, unit] = bytes < 1024 * 1024 ? [bytes / 1024, 'KB'] : [bytes / 1024 / 1024, 'MB'];
+  return `${size.toLocaleString('en-US', { maximumFractionDigits: size < 10 ? 1 : 0 })} ${unit}`;
+}
 
 /** One conversation, newest at the bottom. Give it a `key` of the conversation id. */
 export function ReadingPane({ account, conversation, unreadIds, frames, askPictures }: Props) {
@@ -80,7 +90,7 @@ export function ReadingPane({ account, conversation, unreadIds, frames, askPictu
             <h4>
               <button type="button" className="message-head" aria-expanded={open.has(message.id)} onClick={() => toggle(message.id)}>
                 <span className="message-from cut" dir="auto" title={message.from.name || message.from.address}>{message.from.name || message.from.address}</span>
-                {!open.has(message.id) && <span className="message-peek cut" dir="auto" title={message.body.join(' ')}>{message.body.join(' ')}</span>}
+                {!open.has(message.id) && <span className="message-peek cut" dir="auto" title={peek(message)}>{peek(message)}</span>}
                 <time className="message-date" dateTime={new Date(message.date).toISOString()}>
                   {fullDate(message.date)}
                 </time>
@@ -135,39 +145,46 @@ function Subject({ subject }: { subject: string }) {
   );
 }
 
-type BodyProps = Pick<Props, 'frames' | 'askPictures'> & { message: Message; onSize(): void };
+type BodyProps = Pick<Props, 'frames' | 'askPictures'> & { message: Message | StoredMessage; onSize(): void };
 
 function Body({ message, frames, askPictures, onSize }: BodyProps) {
   const [quoted, setQuoted] = useState(false);
+  const title = `Message from ${message.from.name || message.from.address}`;
+  const sample = 'body' in message ? message : null;
+  const files = 'body' in message ? (message.attachment ? [message.attachment] : []) : message.attachments.map(({ name, size }) => ({ name, size: fileSize(size) }));
   return (
     <div className="message-body">
       <p className="message-to">
         {message.from.address} to {message.to.map((person) => person.name || person.address).join(', ')}
       </p>
-      {frames && message.raw ? (
-        <MessageFrame frames={frames} raw={message.raw} title={`Message from ${message.from.name || message.from.address}`} askPictures={askPictures} onSize={onSize} />
+      {!sample && (message as StoredMessage).damaged ? (
+        <p>This message is damaged on this computer. Heron is getting it from the server again. Open it again in a few minutes.</p>
+      ) : frames && (!sample || sample.raw) ? (
+        <MessageFrame frames={frames} {...(sample ? { raw: sample.raw } : { id: message.id })} title={title} askPictures={askPictures} onSize={onSize} />
       ) : (
-        message.body.map((paragraph) => (
+        (sample?.body ?? [peek(message)]).map((paragraph) => (
           <p key={paragraph} dir="auto">
             {paragraph}
           </p>
         ))
       )}
-      {message.attachment && (
-        <p className="attachment">
+      {files.map((file, index) => (
+        <p key={index} className="attachment">
           <Icon name="clip" />
-          {message.attachment.name}
-          <span>{message.attachment.size}</span>
+          <span className="attachment-name" dir="auto">
+            {file.name}
+          </span>
+          <span>{file.size}</span>
         </p>
-      )}
-      {message.quoted && (
+      ))}
+      {sample?.quoted && (
         <>
           <button type="button" className="btn ghost" aria-expanded={quoted} onClick={() => setQuoted(!quoted)}>
             {quoted ? 'Hide quoted text' : 'Show quoted text'}
           </button>
           {quoted && (
             <blockquote>
-              {message.quoted.map((paragraph) => (
+              {sample.quoted.map((paragraph) => (
                 <p key={paragraph} dir="auto">
                   {paragraph}
                 </p>

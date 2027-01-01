@@ -3,6 +3,8 @@
   min-height: 0;
   overflow: hidden auto;
   contain: strict;
+  /* The list keeps its own place when rows arrive above. */
+  overflow-anchor: none;
   container: message-list / inline-size;
   font-size: var(--t-body);
 }
@@ -116,6 +118,23 @@
 .no-preview .row-snippet {
   display: none;
 }
+/* The quiet stand-in for a row that is not here yet. */
+.row-waiting {
+  grid-column: 1 / -1;
+  width: 40%;
+  height: 0.5em;
+  margin: var(--space-1) 0;
+  border-radius: var(--radius-pill);
+  background: var(--panel-hover);
+}
+.row-waiting + .row-waiting {
+  width: 70%;
+}
+@media (forced-colors: active) {
+  .row-waiting {
+    background: GrayText;
+  }
+}
 
 /* Just enough for all the marks on the top line. They stand closer, so that text with wide spacing has room too. */
 @container message-list (21.5em <= width < 23em) {
@@ -200,4 +219,10 @@
 }
 .wide .row-date {
   grid-column: 6;
+}
+.wide .row-waiting {
+  grid-area: 1 / 1;
+}
+.wide .row-waiting + .row-waiting {
+  grid-area: 1 / 3 / auto / -1;
 }

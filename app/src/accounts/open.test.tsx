@@ -5,7 +5,7 @@ import { render, settle, unmount } from '../test/render';
 
 vi.mock('../native', async () => {
   const { account, made } = await import('./made');
-  return { accounts: made([account()]), frames: null, quit: null, setUnread: () => {}, setWindowMode: () => {}, startup: null, storage: null, tray: null, updates: null };
+  return { accounts: made([account()]), frames: null, mail: null, quit: null, setUnread: () => {}, setWindowMode: () => {}, startup: null, storage: null, tray: null, updates: null };
 });
 
 beforeEach(async () => {

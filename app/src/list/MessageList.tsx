@@ -1,11 +1,12 @@
 import { useVirtualizer, defaultRangeExtractor } from '@tanstack/react-virtual';
 import { memo, useEffect, useId, useLayoutEffect, useRef, type KeyboardEvent } from 'react';
 import type { AccountMark, AccountMarks } from '../mail/marks';
-import type { Conversation } from '../mail/types';
+import type { Row as Conversation } from '../mail/source';
 import type { Density, Settings } from '../settings/settings';
 import { Icon, type IconName } from '../shell/Icon';
 import { shortDate } from './dates';
 import './list.css';
+import type { Rows } from './rows';
 
 const LINE = 21;
 /** Space above and below the text of a row. */
@@ -18,7 +19,10 @@ export function rowHeight(density: Density, lines: number, textSize: number): nu
 
 type Props = {
   label: string;
-  conversations: Conversation[];
+  /** The conversations, newest first, of which only a part is here. */
+  list: Rows;
+  /** In Sent and Drafts, rows name whom the mail is to. */
+  outgoing: boolean;
   selectedId: string | null;
   density: Density;
   textSize: number;
@@ -28,7 +32,6 @@ type Props = {
   now: number;
   /** Shows which account each row belongs to, by account id. Null in a single account's folder. */
   accounts: AccountMarks | null;
-  isUnread(conversation: Conversation): boolean;
   /** The conversation on screen, when it was unread until it was opened. A screen reader still says so. */
   justRead: string | null;
   onSelect(id: string): void;
@@ -36,17 +39,20 @@ type Props = {
 };
 
 export function MessageList(props: Props) {
-  const { label, conversations, selectedId, density, textSize, wide, show, now, accounts, isUnread, justRead, onSelect, onOpen } = props;
+  const { label, list, outgoing, selectedId, density, textSize, wide, show, now, accounts, justRead, onSelect, onOpen } = props;
+  const total = list.total ?? 0;
+  /** A row that the keyboard went to before it was here. */
+  const wanted = useRef<number | null>(null);
   const listId = useId();
   const scroller = useRef<HTMLDivElement>(null);
   const height = rowHeight(density, wide ? 1 : show.preview ? 3 : 2, textSize);
-  const selected = selectedId === null ? -1 : conversations.findIndex((c) => c.id === selectedId);
+  const selected = selectedId === null ? -1 : list.indexOf(selectedId);
 
   const virtual = useVirtualizer({
-    count: conversations.length,
+    count: total,
     getScrollElement: () => scroller.current,
     estimateSize: () => height,
-    getItemKey: (index) => conversations[index]!.id,
+    getItemKey: (index) => list.at(index)?.id ?? index,
     overscan: 8,
     // The selected row stays in the page, so a screen reader can always find it.
     rangeExtractor: (range) => {
@@ -57,10 +63,11 @@ export function MessageList(props: Props) {
 
   // Another folder or tab starts at the top, unless the selected conversation is in it.
   useLayoutEffect(() => {
+    if (list.total === null) return;
     if (selected >= 0) virtual.scrollToIndex(selected, { align: 'auto' });
     else scroller.current?.scrollTo({ top: 0 });
     // Selecting a row scrolls on its own, below.
-  }, [conversations]);
+  }, [list, list.total === null]);
 
   const lastHeight = useRef(height);
   useLayoutEffect(() => {
@@ -74,30 +81,54 @@ export function MessageList(props: Props) {
   }, [height]);
 
   useEffect(() => {
+    wanted.current = null;
     if (selected >= 0) virtual.scrollToIndex(selected, { align: 'auto' });
   }, [selectedId]);
 
+  useEffect(() => {
+    const row = wanted.current === null ? undefined : list.at(wanted.current);
+    if (row) onSelect(row.id);
+  });
+
+  // After the effects above, which can scroll. Mail that arrived above the rows on screen moves them down, and the list
+  // follows, so that nothing on screen moves.
+  useLayoutEffect(() => {
+    const element = scroller.current!;
+    list.anchored = () => element.scrollTop > 0 || element.matches(':hover');
+    if (list.shift) {
+      element.scrollTop += list.shift * height;
+      list.shift = 0;
+    }
+    if (element.clientHeight) list.need(Math.floor(element.scrollTop / height), Math.ceil((element.scrollTop + element.clientHeight) / height) - 1);
+  });
+
   function onKeyDown(event: KeyboardEvent) {
     if (event.ctrlKey || event.altKey || event.metaKey) return;
-    const last = conversations.length - 1;
+    const last = total - 1;
     if (last < 0) return;
     if (event.key === 'Enter') {
-      if (selected >= 0) onOpen(conversations[selected]!.id);
+      if (selected >= 0) onOpen(selectedId!);
       event.preventDefault();
       return;
     }
     const page = Math.max(1, Math.floor((scroller.current?.clientHeight ?? height) / height) - 1);
+    const from = wanted.current ?? selected;
     const target = {
-      ArrowDown: selected + 1,
-      ArrowUp: selected < 0 ? 0 : selected - 1,
-      PageDown: Math.max(selected, 0) + page,
-      PageUp: selected - page,
+      ArrowDown: from + 1,
+      ArrowUp: from < 0 ? 0 : from - 1,
+      PageDown: Math.max(from, 0) + page,
+      PageUp: from - page,
       Home: 0,
       End: last,
     }[event.key];
     if (target === undefined) return;
     event.preventDefault();
-    onSelect(conversations[Math.min(Math.max(target, 0), last)]!.id);
+    const index = Math.min(Math.max(target, 0), last);
+    virtual.scrollToIndex(index, { align: 'auto' });
+    list.need(index, index);
+    const row = list.at(index);
+    wanted.current = row ? null : index;
+    if (row) onSelect(row.id);
   }
 
   return (
@@ -107,24 +138,26 @@ export function MessageList(props: Props) {
       role="listbox"
       aria-label={label}
       tabIndex={0}
-      aria-activedescendant={selected >= 0 ? `${listId}-${conversations[selected]!.id}` : undefined}
+      aria-activedescendant={selected >= 0 ? `${listId}-${selectedId}` : undefined}
+      aria-busy={list.total === null || undefined}
       onKeyDown={onKeyDown}
     >
       <div role="presentation" className="message-list-space" style={{ height: virtual.getTotalSize() }}>
         {virtual.getVirtualItems().map((item) => {
-          const conversation = conversations[item.index]!;
+          const conversation = list.at(item.index);
+          if (!conversation) return <Waiting key={item.key} position={item.index + 1} total={total} top={item.start} height={height} />;
           return (
             <Row
               key={item.key}
               id={`${listId}-${conversation.id}`}
               conversation={conversation}
               position={item.index + 1}
-              total={conversations.length}
+              total={total}
               top={item.start}
               height={height}
               now={now}
               selected={item.index === selected}
-              unread={isUnread(conversation)}
+              outgoing={outgoing}
               justRead={conversation.id === justRead}
               account={accounts?.[conversation.accountId] ?? null}
               show={show}
@@ -147,7 +180,7 @@ type RowProps = {
   height: number;
   now: number;
   selected: boolean;
-  unread: boolean;
+  outgoing: boolean;
   justRead: boolean;
   account: AccountMark | null;
   show: Settings['list'];
@@ -155,14 +188,22 @@ type RowProps = {
   onOpen(id: string): void;
 };
 
+/** A row that is not here yet. It has its height and its place, so nothing moves when it arrives. */
+function Waiting({ position, total, top, height }: Pick<RowProps, 'position' | 'total' | 'top' | 'height'>) {
+  return (
+    <div role="option" aria-selected={false} aria-setsize={total} aria-posinset={position} className="row" style={{ height, transform: `translateY(${top}px)` }}>
+      <span className="sr-only">Not loaded yet</span>
+      <span className="row-waiting" aria-hidden="true" />
+      <span className="row-waiting" aria-hidden="true" />
+    </div>
+  );
+}
+
 const Row = memo(function Row(props: RowProps) {
-  const { id, conversation, position, total, top, height, now, selected, unread, justRead, account, show, onSelect, onOpen } = props;
-  const { messages, subject, starred, folder } = conversation;
-  const latest = messages.at(-1)!;
-  // In Sent and Drafts, every message is from the same person: whoever is reading.
-  const outgoing = folder === 'sent' || folder === 'drafts';
-  const who = outgoing ? `To ${latest.to.map((person) => person.name || person.address).join(', ')}` : latest.from.name || latest.from.address;
-  const attached = messages.some((message) => message.attachment);
+  const { id, conversation, position, total, top, height, now, selected, outgoing, justRead, account, show, onSelect, onOpen } = props;
+  const { subject, starred, unread, count, people } = conversation;
+  const names = people.map((person) => person.name || person.address).join(', ');
+  const who = outgoing ? `To ${names}` : names;
   return (
     <div
       id={id}
@@ -182,9 +223,9 @@ const Row = memo(function Row(props: RowProps) {
       {(unread || justRead) && <span className="sr-only">Unread, </span>}
       <span className="row-top">
         <span className="row-from cut" dir="auto">{who}</span>
-        {messages.length > 1 && (
+        {count > 1 && (
           <span className="row-count">
-            {messages.length}
+            {count}
             <span className="sr-only"> messages, </span>
           </span>
         )}
@@ -194,7 +235,7 @@ const Row = memo(function Row(props: RowProps) {
               <Mark icon="star" words="Starred, " />
             </span>
           )}
-          {attached && <Mark icon="clip" words="Has attachment, " />}
+          {conversation.attachment && <Mark icon="clip" words="Has attachment, " />}
           {account && show.edges && (
             <span className="tile" style={account.style} aria-hidden="true">
               {account.letter}
@@ -202,10 +243,10 @@ const Row = memo(function Row(props: RowProps) {
           )}
           {account && <span className={show.accountName ? 'row-account cut' : 'sr-only'}>{account.name} </span>}
         </span>
-        <span className="row-date">{shortDate(latest.date, now)}</span>
+        <span className="row-date">{shortDate(conversation.date, now)}</span>
       </span>
       <span className="row-subject cut" dir="auto">{subject || 'No subject'}</span>
-      <span className="row-snippet cut" dir="auto">{latest.body.join(' ')}</span>
+      <span className="row-snippet cut" dir="auto">{conversation.preview}</span>
     </div>
   );
 });

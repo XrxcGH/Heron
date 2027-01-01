@@ -49,6 +49,32 @@ function standIn(document_) {
       if (wanted[command] === 'fails') throw new Error('made up');
       if (command in wanted) return wanted[command];
       if (command === 'list_accounts') return accounts;
+      // Real mail, only for the states that ask for it. Without it there is no account, so the sample mail shows.
+      const mail = JSON.parse(sessionStorage.getItem('ui-audit-mail') ?? 'null');
+      if (command === 'mail_accounts') {
+        if (mail?.accounts === 'fails') throw new Error('made up');
+        if (!mail) return [];
+        const others = [{ id: 'long', name: 'Receipts'.repeat(20) }, ...Array.from({ length: 200 }, (_, n) => ({ id: `f${n}`, name: `Folder ${n}` }))];
+        const state = mail.state ?? { is: 'ready' };
+        return [
+          { id: '1', name: 'Studio', address: 'ana@example.com', others, state, lastSync: null },
+          { id: '2', name: 'Home and the garden club of the north side', address: 'ana@example.net', others: [], state, lastSync: null },
+        ];
+      }
+      if (command === 'mail_unread') return { 'all/inbox': 1200, '1/inbox': 1200, '1/other/f1': 3 };
+      const row = (n) => ({ id: `r${n}`, accountId: n % 2 ? '2' : '1', subject: `Plans for week ${n}`, people: [{ name: 'Lee Park', address: 'lee@example.net' }], preview: 'Here is the plan.', date: Date.UTC(2026, 0, 5, 12) - n * 60_000, count: 2, unread: n < 3, starred: n % 5 === 0, attachment: n % 4 === 0 });
+      if (command === 'list_mail') {
+        if (mail.list === 'fails') throw new Error('made up');
+        if (mail.list === 'waits') return new Promise(() => {});
+        return { total: 5000, rows: Array.from({ length: values.count }, (_, n) => row(values.from + n)), at: values.keep.map((id) => Number(id.slice(1))) };
+      }
+      if (command === 'read_conversation') {
+        if (mail.conversation === 'fails') throw new Error('made up');
+        if (mail.conversation === 'gone') return null;
+        const { accountId, subject, people } = row(Number(values.id.slice(1)));
+        const message = (id, more) => ({ id, from: people[0], to: [{ name: 'Ana', address: 'ana@example.com' }], date: Date.UTC(2026, 0, 5, 12), read: false, preview: 'Here is the plan.', damaged: false, attachments: [], ...more });
+        return { id: values.id, accountId, subject, spam: false, messages: [message('1', { damaged: true }), message('2', { attachments: [{ name: `${'plan'.repeat(30)}.pdf`, size: 123_456 }] })] };
+      }
       if (command === 'account_details') return values.id === '2' ? { signIn: 'google' } : { signIn: 'password', servers, reading: 'ana@example.com', sending: 'ana@example.com', appPassword: false };
       if (command === 'find_servers') return [{ ...servers, signIn: 'password', source: 'dns', confirm: true }];
       if (command === 'check_sign_in') return { side: 'reading', error: 'refused' };
@@ -235,6 +261,7 @@ async function frameStates(page, open, state) {
   await page.getByRole('radiogroup', { name: 'Start with Windows' }).scrollIntoViewIfNeeded();
   await state('settings: start with Windows');
   await accountStates(page, open, state);
+  await mailStates(page, open, state);
   await open();
   const view = page.getByRole('button', { name: 'Gmail-style view', exact: true });
   if ((await view.getAttribute('aria-disabled')) === 'true') {
@@ -267,6 +294,47 @@ async function frameStates(page, open, state) {
   const root = await page.evaluate(() => ['data-theme', 'style'].map((name) => `${name}="${(document.documentElement.getAttribute(name) ?? '').replaceAll('"', "'")}"`).join(' '));
   await page.goto(messageText(root));
   await state('text of a message');
+}
+
+/** The mail of real accounts. `wanted` says what differs from the usual answers. */
+async function mailStates(page, open, state) {
+  const openMail = async (wanted) => {
+    await page.evaluate(([text, key]) => {
+      sessionStorage.setItem('ui-audit-mail', text);
+      // So that the note about unread mail shows again.
+      localStorage.setItem(key, JSON.stringify({ ...JSON.parse(localStorage.getItem(key)), readNoticeSeen: false }));
+    }, [JSON.stringify(wanted), SETTINGS_KEY]);
+    await open();
+  };
+  const message = () => page.getByRole('option', { name: /Plans for week 1\b/ }).click();
+  await openMail({});
+  await page.getByText('All accounts are up to date.').waitFor();
+  await state('mail: up to date, with other folders');
+  await message();
+  await page.getByRole('button', { name: 'Close this note' }).waitFor();
+  await state('mail: damaged message, and the note about unread mail');
+  await openMail({ state: { is: 'syncing', done: 12_000, total: 50_000 } });
+  await page.getByText('Getting mail').waitFor();
+  await state('mail: getting mail');
+  await openMail({ state: { is: 'problem', problem: { from: 'check', side: 'reading', error: 'refused' } } });
+  await page.getByRole('button', { name: 'Manage accounts' }).waitFor();
+  await state('mail: an account with a problem');
+  await openMail({ list: 'waits' });
+  await page.getByText('Loading this folder').waitFor();
+  await state('mail: loading');
+  await openMail({ list: 'fails' });
+  await page.getByText('Heron could not read this folder.').waitFor();
+  await state('mail: folder not read');
+  for (const [conversation, words] of [['gone', 'no longer here'], ['fails', 'could not read this conversation']]) {
+    await openMail({ conversation });
+    await message();
+    await page.getByText(words).waitFor();
+    await state(`mail: conversation ${conversation}`);
+  }
+  await openMail({ accounts: 'fails' });
+  await page.getByText('Heron could not read your accounts').waitFor();
+  await state('mail: accounts not read');
+  await page.evaluate(() => sessionStorage.removeItem('ui-audit-mail'));
 }
 
 /** The page of the accounts, and each step of its dialogs. */

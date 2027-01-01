@@ -347,8 +347,8 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
                 type="button"
                 className="btn"
                 onClick={() => {
-                  const { trayExplained, startupOffered, closedAccounts } = settings;
-                  onChange({ ...DEFAULT_SETTINGS, trayExplained, startupOffered, closedAccounts });
+                  const { trayExplained, startupOffered, readNoticeSeen, closedAccounts } = settings;
+                  onChange({ ...DEFAULT_SETTINGS, trayExplained, startupOffered, readNoticeSeen, closedAccounts });
                   ask(false);
                 }}
               >

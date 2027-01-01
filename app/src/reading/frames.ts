@@ -25,7 +25,8 @@ export type LinkQuestion = {
 
 /** The part of the app that cleans messages. A plain browser, as in tests, does not have it. */
 export interface Frames {
-  show(raw: string, look: Look, pictures: boolean): Promise<Shown>;
+  /** A message as it was sent, or a stored one by its id. */
+  show(message: string | { id: string }, look: Look, pictures: boolean): Promise<Shown>;
   hide(id: number): void;
   open(address: string): void;
   /** Calls back when a link was used that needs an answer. Returns how to stop. */

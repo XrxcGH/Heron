@@ -19,20 +19,24 @@ import {
 } from './layout/layout';
 import { readTimeZone } from './list/dates';
 import { MessageList } from './list/MessageList';
-import { accountMarks } from './mail/marks';
-import { conversationsIn, sampleMail, tabOf } from './mail/sample';
-import { FOLDERS, TABS, type Conversation, type FolderRef, type Tab } from './mail/types';
-import { folderKey, folderTitle, Navigation } from './nav/Navigation';
+import { useRows, type Load } from './list/rows';
+import { asker } from './mail/ask';
+import { accountMarks, type AccountMark } from './mail/marks';
+import { sampleMail } from './mail/sample';
+import { sampleSource, type MailAccount, type MailConversation, type MailSource, type Row } from './mail/source';
+import { FOLDERS, folderKey, TABS, type FolderRef, type Tab } from './mail/types';
+import { folderTitle, Navigation } from './nav/Navigation';
 import type { LinkQuestion } from './reading/frames';
 import { LinkDialog } from './reading/LinkDialog';
 import { ReadingPane } from './reading/ReadingPane';
 import { useUpdates } from './updates/updates';
-import { accounts, frames, quit, setUnread, setWindowMode, startup, storage, tray, type Stored } from './native';
+import { accounts, frames, mail, quit, setUnread, setWindowMode, startup, storage, tray, type Stored } from './native';
 import { ROWS, type RowId } from './settings/rows';
 import { DENSITIES, keepSame, loadSettings, MODES, saveSettings, watchSettings, type Settings } from './settings/settings';
 import { SettingsPage } from './settings/SettingsPage';
 import { HelpDialog, type HelpTopic } from './shell/HelpDialog';
 import { Icon } from './shell/Icon';
+import { Later } from './shell/Later';
 import { Menu, type MenuItem } from './shell/Menu';
 import { PANE_NAMES, PaneFrame } from './shell/PaneFrame';
 import { SearchBox } from './shell/SearchBox';
@@ -48,6 +52,10 @@ const LATER = 'Stage 3';
 const capital = (text: string) => text[0]!.toUpperCase() + text.slice(1);
 /** Hiding the reading pane is the Gmail-style view, and every way into it brings the list back. */
 const singleView = (layout: Layout) => (layout.view === 'single' ? layout : togglePane(layout, 'reading'));
+const ALL_INBOXES: FolderRef = { account: 'all', folder: 'inbox' };
+/** For a conversation whose account is not in the list yet. */
+const NO_MARK: AccountMark = { name: '', letter: '?', className: 'pattern-1', style: {} };
+const allOf = new Intl.ListFormat('en-US');
 
 const darkQuery = matchMedia('(prefers-color-scheme: dark)');
 
@@ -97,6 +105,88 @@ function useNow(): number {
   return now;
 }
 
+/**
+ * The accounts of real mail. `accounts` is `null` until the app has answered once, so that sample mail does not flash
+ * before real mail. Without an app to ask, there are none.
+ */
+function useAccounts(source: MailSource | null, stored: Stored['is'] | undefined) {
+  const [accounts, setAccounts] = useState<MailAccount[] | null>(source ? null : []);
+  const [failed, setFailed] = useState(false);
+  const again = useRef(() => {});
+  // Also after the stored mail opens, because there are no accounts to read before that.
+  useEffect(() => {
+    if (!source) return;
+    const asking = asker(
+      () => source.accounts(),
+      (next) => {
+        setAccounts(next);
+        setFailed(false);
+      },
+      () => setFailed(true),
+    );
+    again.current = asking.ask;
+    const stop = source.onChange(asking.ask);
+    asking.ask();
+    return () => {
+      stop();
+      asking.stop();
+    };
+  }, [source, stored]);
+  return { accounts, failed, retry: () => again.current() };
+}
+
+/** The unread counts by folder. Empty until they are read. */
+function useUnread(source: MailSource | null): { counts: Map<string, number>; known: boolean } {
+  const [read, setRead] = useState<{ source: MailSource; counts: Map<string, number> } | null>(null);
+  useLayoutEffect(() => {
+    if (!source) return;
+    const asking = asker(
+      () => source.unread(),
+      (counts) => setRead({ source, counts: new Map(Object.entries(counts)) }),
+      // The counts stay as they were until the next change.
+      () => {},
+    );
+    const stop = source.onChange((change) => change.lists && asking.ask());
+    asking.ask();
+    return () => {
+      stop();
+      asking.stop();
+    };
+  }, [source]);
+  const known = read !== null && read.source === source;
+  return { counts: known ? read.counts : new Map(), known };
+}
+
+/** One conversation, read again when it changes. `value` is `undefined` while it is read, and `null` when it is gone. */
+function useConversation(source: MailSource, id: string | null) {
+  const [read, setRead] = useState<{ source: MailSource; id: string; value?: MailConversation | null } | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  useLayoutEffect(() => {
+    if (id === null) return;
+    const asking = asker(
+      () => source.conversation(id),
+      (value) => setRead({ source, id, value }),
+      // What is on screen stays, if it was read before.
+      () => setRead((old) => (old?.source === source && old.id === id && old.value !== undefined ? old : { source, id })),
+    );
+    const stop = source.onChange((change) => change.conversations.includes(id) && asking.ask());
+    asking.ask();
+    return () => {
+      stop();
+      asking.stop();
+    };
+  }, [source, id, attempt]);
+  const here = read !== null && read.source === source && read.id === id ? read : null;
+  return {
+    value: here?.value,
+    failed: here !== null && here.value === undefined,
+    retry: () => {
+      setRead(null);
+      setAttempt(attempt + 1);
+    },
+  };
+}
+
 /** Focuses the message list, or what shows in its place, once it is drawn. */
 function focusContent() {
   requestAnimationFrame(() => {
@@ -108,12 +198,13 @@ function focusContent() {
 
 export function App() {
   const [settings, setSettings] = useState(loadSettings);
-  const [folder, setFolder] = useState<FolderRef>({ account: 'all', folder: 'inbox' });
+  const [folder, setFolder] = useState<FolderRef>(ALL_INBOXES);
   const [chosenTab, setTab] = useState<Tab>('people');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   /** In Gmail-style view, whether the message is showing in place of the list. */
   const [messageOpen, setMessageOpen] = useState(false);
-  const [readIds, setReadIds] = useState<ReadonlySet<string>>(new Set());
+  /** The sample conversations that were opened. */
+  const [readIds] = useState(() => new Set<string>());
   const [page, setPage] = useState<'mail' | 'settings' | 'accounts'>('mail');
   const [help, setHelp] = useState<HelpTopic | null>(null);
   const [question, setQuestion] = useState<LinkQuestion | null>(null);
@@ -168,33 +259,52 @@ export function App() {
 
   const box = useMemo(() => sampleMail(settings.sampleSize, started), [settings.sampleSize, started]);
   const { hiddenTabs } = settings;
+  const sample = useMemo(() => sampleSource(box, readIds, hiddenTabs), [box, readIds, hiddenTabs]);
+  const real = useAccounts(mail, stored?.is);
+  /** With an account, there is real mail only. Without one, there is the sample mail only. */
+  const isReal = mail !== null && real.accounts !== null && real.accounts.length > 0;
+  /** Before the app has answered, neither shows. */
+  const pending = real.accounts === null && !real.failed;
+  const source: MailSource = isReal ? mail! : sample;
+  const sampleAccounts = useMemo(() => box.accounts.map((a) => ({ ...a, others: [], state: { is: 'ready' }, lastSync: null }) satisfies MailAccount), [box]);
+  const mailAccounts = isReal ? real.accounts! : pending ? [] : sampleAccounts;
   const tabs = TABS.filter((id) => !hiddenTabs.includes(id));
   const tab = hiddenTabs.includes(chosenTab) ? 'people' : chosenTab;
-  const tabbed = folder.folder === 'inbox';
-  const conversations = useMemo(() => conversationsIn(box, folder, tabbed ? tab : null, hiddenTabs), [box, folder, tab, tabbed, hiddenTabs]);
-  const isUnread = useCallback((c: Conversation) => !readIds.has(c.id) && c.messages.some((m) => !m.read), [readIds]);
-  const counts = useMemo(() => {
-    const found = new Map<string, number>();
-    const add = (key: string) => found.set(key, (found.get(key) ?? 0) + 1);
-    for (const c of box.conversations) {
-      if (!isUnread(c)) continue;
-      add(folderKey({ account: 'all', folder: c.folder }));
-      add(folderKey({ account: c.accountId, folder: c.folder }));
-      if (c.folder === 'inbox') {
-        const shown = tabOf(c, hiddenTabs);
-        add(`all:${shown}`);
-        add(`${c.accountId}:${shown}`);
-      }
-    }
-    return found;
-  }, [box, isUnread, hiddenTabs]);
-  const unreadCount = counts.get(folderKey({ account: 'all', folder: 'inbox' })) ?? 0;
-  useEffect(() => setUnread(unreadCount), [unreadCount]);
+  // Real mail is not sorted into tabs yet.
+  const tabbed = folder.folder === 'inbox' && !isReal && !pending;
+  const { counts, known } = useUnread(pending ? null : source);
+  const unreadCount = counts.get(folderKey(ALL_INBOXES)) ?? 0;
+  useEffect(() => {
+    if (known) setUnread(unreadCount);
+  }, [known, unreadCount]);
   const marks = useMemo(
-    () => accountMarks(box.accounts, settings.accounts, MODE_COLORS[modeOf(settings.mode, systemDark)]),
-    [box, settings.accounts, settings.mode, systemDark],
+    () => accountMarks(mailAccounts, settings.accounts, MODE_COLORS[modeOf(settings.mode, systemDark)]),
+    [mailAccounts, settings.accounts, settings.mode, systemDark],
   );
-  const selected = conversations.find((c) => c.id === selectedId) ?? null;
+
+  // Another source, or an account that is gone, starts again at All inboxes.
+  const [shownReal, setShownReal] = useState(isReal);
+  const gone = isReal && folder.account !== 'all' && !mailAccounts.some((a) => a.id === folder.account);
+  if (shownReal !== isReal || gone) {
+    setShownReal(isReal);
+    setFolder(ALL_INBOXES);
+    setMessageOpen(false);
+    if (shownReal !== isReal) setSelectedId(null);
+  }
+
+  const viewTab = tabbed ? tab : null;
+  const view = `${folderKey(folder)} ${viewTab}`;
+  const load: Load = (from, count, keep) => (pending ? new Promise<never>(() => {}) : source.list(folder, viewTab, from, count, keep));
+  const rows = useRows(load, [source, pending, view], selectedId);
+  useLayoutEffect(() => source.onChange((change) => change.lists && rows.read()), [source, rows]);
+
+  // The selected conversation shows in the views that have it. Where it was selected, it also stays after it leaves the
+  // list, so that the reading pane can say what became of it.
+  const index = selectedId === null ? -1 : rows.indexOf(selectedId);
+  const held = useRef<{ row: Row; view: string; source: MailSource } | null>(null);
+  if (index >= 0) held.current = { row: rows.at(index)!, view, source };
+  const kept = held.current;
+  const selected = index >= 0 ? rows.at(index)! : kept && kept.row.id === selectedId && kept.view === view && kept.source === source && rows.total !== null ? kept.row : null;
 
   // Panes
 
@@ -237,14 +347,24 @@ export function App() {
     if (opener.current !== document.body) opener.current?.focus();
     if (document.activeElement === document.body) focusContent();
   }
-  // Reading a message marks it read, whichever way it was reached.
   const visible = page === 'mail' && selected !== null && (!single || messageOpen) ? selected.id : null;
-  const [opened, setOpened] = useState<{ id: string; unreadIds: string[]; justRead: boolean } | null>(null);
-  if (visible !== null && opened?.id !== visible) {
-    const unread = readIds.has(visible) ? [] : selected!.messages.filter((m) => !m.read).map((m) => m.id);
-    setOpened({ id: visible, unreadIds: unread, justRead: unread.length > 0 });
-    if (unread.length) setReadIds(new Set(readIds).add(visible));
+  const conversation = useConversation(source, selected !== null && (!single || messageOpen) ? selected.id : null);
+  /** Reading a message marks it read, whichever way it was reached. */
+  const [opened, setOpened] = useState<{ source: MailSource; id: string; unreadIds: string[]; justRead: boolean } | null>(null);
+  if (visible !== null && (opened?.id !== visible || opened.source !== source) && conversation.value) {
+    const unread = conversation.value.messages.filter((m) => !m.read).map((m) => m.id);
+    setOpened({ source, id: visible, unreadIds: unread, justRead: !isReal && unread.length > 0 });
   } else if (visible === null && opened?.justRead) setOpened({ ...opened, justRead: false });
+  useEffect(() => {
+    if (opened?.justRead) source.markRead?.(opened.id);
+  }, [opened?.id]);
+
+  // Real mail stays unread when it is opened. Heron says so once, and remembers that it did.
+  const [telling, setTelling] = useState(false);
+  if (isReal && visible !== null && conversation.value && !settings.readNoticeSeen && !telling) setTelling(true);
+  useEffect(() => {
+    if (telling) change({ readNoticeSeen: true });
+  }, [telling]);
 
   function backToList() {
     setMessageOpen(false);
@@ -368,22 +488,22 @@ export function App() {
       ...(Object.keys(ROWS) as RowId[]).filter((id) => (startup || id !== 'startup') && (accounts || id !== 'manage')).map((id): Command => ({ id: `row-${id}`, title: ROWS[id].title, group: 'Setting', keywords: ROWS[id].words, run: () => (id === 'manage' ? openAccounts() : openSettings(id)) })),
       ...MODES.map((mode): Command => ({ id: mode, title: `Mode: ${capital(mode)}`, group: 'Setting', keywords: 'theme appearance', run: () => change({ mode }) })),
       ...DENSITIES.map((density): Command => ({ id: density, title: `Density: ${capital(density)}`, group: 'Setting', keywords: 'spacing rows', run: () => change({ density }) })),
-      ...['all', ...box.accounts.map((a) => a.id)].flatMap((account) =>
-        FOLDERS.filter((f) => account !== 'all' || (f !== 'spam' && f !== 'trash')).map((f): Command => {
-          const ref = { account, folder: f };
-          return {
-            id: folderKey(ref),
-            title: folderTitle(ref, box.accounts),
-            group: 'Folder',
-            run: () => {
-              goTo(ref);
-              focusContent();
-            },
-          };
-        }),
-      ),
+      ...[
+        ...['all', ...mailAccounts.map((a) => a.id)].flatMap((account) =>
+          FOLDERS.filter((f) => account !== 'all' || (f !== 'spam' && f !== 'trash')).map((f): FolderRef => ({ account, folder: f })),
+        ),
+        ...mailAccounts.flatMap((a) => a.others.map(({ id, name }): FolderRef => ({ account: a.id, folder: 'other', id, name }))),
+      ].map((ref): Command => ({
+        id: folderKey(ref),
+        title: folderTitle(ref, mailAccounts),
+        group: 'Folder',
+        run: () => {
+          goTo(ref);
+          focusContent();
+        },
+      })),
     ];
-  }, [box, change, cramped, fit.tight, goTo, openAccounts, openSettings, roomRight, roomBottom, setLayout, single]);
+  }, [mailAccounts, change, cramped, fit.tight, goTo, openAccounts, openSettings, roomRight, roomBottom, setLayout, single]);
 
   function paneMenu(id: PaneId): MenuItem[] {
     const [before, after] = drawn.stacked && id !== 'nav' ? ['Move up', 'Move down'] : ['Move left', 'Move right'];
@@ -420,7 +540,7 @@ export function App() {
     pane(
       'nav',
       'Folders',
-      <Navigation accounts={box.accounts} marks={marks} current={folder} unread={counts} closed={settings.closedAccounts} onClosedChange={(closedAccounts) => change({ closedAccounts })} onSelect={chooseFolder} />,
+      <Navigation accounts={mailAccounts} marks={marks} current={folder} unread={counts} closed={settings.closedAccounts} onClosedChange={(closedAccounts) => change({ closedAccounts })} onSelect={chooseFolder} />,
     );
 
   function chooseFolder(next: FolderRef) {
@@ -447,7 +567,7 @@ export function App() {
   const wide = single && size.width - (drawn.panes.includes('nav') ? fit.sizes.nav : 0) >= 760 * textScale;
   const list = () => pane(
     'list',
-    folderTitle(folder, box.accounts),
+    folderTitle(folder, mailAccounts),
     <div className="column">
       {tabbed && (
         <div className="tabs" role="tablist" aria-label="Inbox tabs" onKeyDown={onTabKeys}>
@@ -465,24 +585,46 @@ export function App() {
           ))}
         </div>
       )}
-      {conversations.length ? (
-        <MessageList
-          label={tabbed ? `${folderTitle(folder, box.accounts)}, ${TAB_NAMES[tab]}` : folderTitle(folder, box.accounts)}
-          conversations={conversations}
-          selectedId={selectedId}
-          density={settings.density}
-          textSize={settings.textSize}
-          show={settings.list}
-          wide={wide}
-          now={now}
-          accounts={folder.account === 'all' ? marks : null}
-          isUnread={isUnread}
-          justRead={opened?.justRead ? opened.id : null}
-          onSelect={setSelectedId}
-          onOpen={openMessage}
-        />
+      {rows.failed && (
+        <div className="list-failed" role="alert">
+          <p>Heron could not read this folder. Try again, or close Heron and open it again.</p>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              rows.read();
+              focusContent();
+            }}
+          >
+            Try again
+          </button>
+        </div>
+      )}
+      {rows.total === 0 ? (
+        <p className="pane-empty">{isReal && mailAccounts.some((a) => a.state.is === 'syncing') ? 'Nothing here yet. Heron is getting your mail.' : 'Nothing here.'}</p>
       ) : (
-        <p className="pane-empty">Nothing here.</p>
+        <>
+          <MessageList
+            label={tabbed ? `${folderTitle(folder, mailAccounts)}, ${TAB_NAMES[tab]}` : folderTitle(folder, mailAccounts)}
+            list={rows}
+            outgoing={folder.folder === 'sent' || folder.folder === 'drafts'}
+            selectedId={selectedId}
+            density={settings.density}
+            textSize={settings.textSize}
+            show={settings.list}
+            wide={wide}
+            now={now}
+            accounts={folder.account === 'all' ? marks : null}
+            justRead={opened?.justRead ? opened.id : null}
+            onSelect={setSelectedId}
+            onOpen={openMessage}
+          />
+          {rows.total === null && !rows.failed && (
+            <Later>
+              <p className="pane-empty">Loading this folder</p>
+            </Later>
+          )}
+        </>
       )}
     </div>,
     showFolders,
@@ -507,13 +649,9 @@ export function App() {
     event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')[next]?.focus();
   }
 
-  const message = () =>
-    pane(
-      'reading',
-      'Reading pane',
-      selected ? (
-        <ReadingPane key={selected.id} account={marks[selected.accountId]!} conversation={selected} unreadIds={opened?.id === selected.id ? opened.unreadIds : []} frames={frames} askPictures={settings.pictures === 'ask' || selected.folder === 'spam'} />
-      ) : (
+  function content() {
+    if (!selected) {
+      return (
         <div className="pane-empty">
           <p>Choose a conversation to read it here.</p>
           {layout.hidden.includes('list') && (
@@ -529,7 +667,61 @@ export function App() {
             </button>
           )}
         </div>
-      ),
+      );
+    }
+    const { value } = conversation;
+    if (value) {
+      const unreadIds = opened?.id === selected.id ? opened.unreadIds : [];
+      return <ReadingPane key={value.id} account={marks[value.accountId] ?? NO_MARK} conversation={value} unreadIds={unreadIds} frames={frames} askPictures={settings.pictures === 'ask' || value.spam === true} />;
+    }
+    // Where the messages will be, so that focus has a place to wait.
+    return (
+      <div className="pane-empty reading-scroll" tabIndex={0} role="region" aria-label="Conversation">
+        {value === null ? (
+          <p role="status">This conversation is no longer here. It was moved or deleted. Choose another conversation.</p>
+        ) : conversation.failed ? (
+          <>
+            <p role="alert">Heron could not read this conversation. Try again, or close Heron and open it again.</p>
+            <button type="button" className="btn" onClick={conversation.retry}>
+              Try again
+            </button>
+          </>
+        ) : (
+          <Later>
+            <p role="status">Opening the conversation</p>
+          </Later>
+        )}
+      </div>
+    );
+  }
+
+  const message = () =>
+    pane(
+      'reading',
+      'Reading pane',
+      <>
+        {content()}
+        {isReal && (
+          <div className="reading-note" role="status">
+            {telling && selected && (
+              <div>
+                <p>Heron does not mark mail as read when you open it. It stays unread here and on your other devices.</p>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    // The button is about to go away.
+                    document.querySelector<HTMLElement>('.reading-scroll')?.focus({ preventScroll: true });
+                    setTelling(false);
+                  }}
+                >
+                  Close this note
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </>,
       single && (
         <button type="button" className="btn ghost" onClick={backToList}>
           <Icon name="back" />
@@ -568,6 +760,37 @@ export function App() {
     shows('list') && shows('reading') && divider('reading'),
     shows('reading') && message(),
   ];
+
+  /** What the status bar says about real mail. Progress is not read aloud, so it stands beside the words that are. */
+  function mailStatus() {
+    const broken = mailAccounts.filter((a) => a.state.is === 'problem');
+    const syncing = mailAccounts.flatMap((a) => (a.state.is === 'syncing' ? [a.state] : []));
+    const total = syncing.reduce((sum, state) => sum + state.total, 0);
+    const done = syncing.reduce((sum, state) => sum + state.done, 0);
+    const words = real.failed
+      ? `Heron could not read your accounts${isReal ? '' : ', so this is sample mail'}. Try again, or close Heron and open it again.`
+      : broken.length
+        ? `Heron cannot get mail for ${allOf.format(broken.map((a) => a.name))}.`
+        : syncing.length
+          ? 'Getting mail'
+          : 'All accounts are up to date.';
+    const action = real.failed ? { label: 'Try again', run: real.retry } : broken.length ? { label: 'Manage accounts', run: openAccounts } : null;
+    // An update takes the place of good news only.
+    if (updates?.shows && !action) return null;
+    return (
+      <>
+        <span>
+          <span role="status">{words}</span>
+          {!action && total > 0 && `, ${done.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} messages`}
+        </span>
+        {action && (
+          <button type="button" className="btn ghost" onClick={action.run}>
+            {action.label}
+          </button>
+        )}
+      </>
+    );
+  }
 
   return (
     <div className="app">
@@ -629,7 +852,7 @@ export function App() {
       </header>
       <div className="column" ref={pageRef}>
         {page === 'settings' && (
-          <SettingsPage settings={settings} accounts={box.accounts} marks={marks} tabNames={TAB_NAMES} updates={updates} onChange={change} onClose={closeSettings} onAccounts={accounts && openAccounts} goTo={row} />
+          <SettingsPage settings={settings} accounts={mailAccounts} marks={marks} tabNames={TAB_NAMES} updates={updates} onChange={change} onClose={closeSettings} onAccounts={accounts && openAccounts} goTo={row} />
         )}
         {page === 'accounts' && accounts && <AccountsPage accounts={accounts} onClose={() => openSettings('manage')} />}
         {/* Stays behind the other pages, so the list keeps its place and the messages stay open. */}
@@ -642,14 +865,15 @@ export function App() {
         <span>
           {/* Only updates are read aloud, and not the ordinary text that comes back after them. */}
           <span role="status">{updates?.shows && updates.words}</span>
-          {!updates?.shows && 'Sample mail. Heron is not connected to any account.'}
+          {!updates?.shows && !isReal && !pending && !real.failed && 'Sample mail. Heron is not connected to any account.'}
         </span>
         {updates?.shows && (updates.action || updates.busy) && (
           <button type="button" className="btn ghost" aria-disabled={updates.busy || undefined} onClick={updates.action?.run}>
             {updates.action?.label ?? 'Working'}
           </button>
         )}
-        <span>{conversations.length.toLocaleString('en-US')} conversations</span>
+        {(isReal || real.failed) && mailStatus()}
+        <span>{rows.total !== null && `${rows.total.toLocaleString('en-US')} ${rows.total === 1 ? 'conversation' : 'conversations'}`}</span>
       </footer>
       {question && frames && <LinkDialog question={question} onOpen={frames.open} onClose={() => setQuestion(null)} />}
       {stored && stored.is !== 'ready' && <StorageDialog stored={stored} updates={updates} onChange={setStored} />}
@@ -672,7 +896,7 @@ export function App() {
           onCancel={() => setClosing(false)}
         />
       )}
-      {help && <HelpDialog topic={help} onClose={() => setHelp(null)} />}
+      {help && <HelpDialog topic={help} sample={!isReal} onClose={() => setHelp(null)} />}
     </div>
   );
 }

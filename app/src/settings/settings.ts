@@ -41,6 +41,8 @@ export type Settings = {
   trayExplained: boolean;
   /** Whether the person answered the offer to start Heron with Windows. Windows itself knows the answer. */
   startupOffered: boolean;
+  /** Whether Heron said that opening real mail does not mark it read. Not a row in Settings. */
+  readNoticeSeen: boolean;
   /** The ids of the accounts whose folders are put away. Not a row in Settings. */
   closedAccounts: string[];
 };
@@ -61,6 +63,7 @@ export const DEFAULT_SETTINGS: Settings = {
   sampleSize: 2_000,
   trayExplained: false,
   startupOffered: false,
+  readNoticeSeen: false,
   closedAccounts: [],
 };
 
@@ -111,6 +114,7 @@ export function parseSettings(raw: string | null): Settings {
     sampleSize: oneOf(SAMPLE_SIZES, v.sampleSize, d.sampleSize),
     trayExplained: v.trayExplained === true,
     startupOffered: v.startupOffered === true,
+    readNoticeSeen: v.readNoticeSeen === true,
     closedAccounts: Array.isArray(v.closedAccounts) ? v.closedAccounts.filter((id) => typeof id === 'string') : d.closedAccounts,
   };
 }
