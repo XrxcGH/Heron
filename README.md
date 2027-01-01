@@ -17,6 +17,16 @@ An open-source desktop email app for people with several accounts from different
 
 Heron keeps running after its window closes, so that mail from your accounts can keep arriving. Its icon is in the tray beside the clock, or behind the small arrow there. Click the icon to open the window again. To stop Heron, right-click the icon and choose Quit, or use the File menu.
 
+## Uninstalling
+
+Uninstalling removes the app and stops it from starting with Windows. Your mail, your settings, and your accounts stay on this computer, so that installing Heron again brings them back.
+
+To delete them too, tick "Delete the application data" while you uninstall. That removes the stored mail and settings, and the entries in Windows Credential Manager whose names begin with "Heron: ". It does not delete mail on your mail server.
+
+Installing a newer version keeps all of it, and Start with Windows stays as you set it. If the installer removes the old version first, do not tick the box there, because it deletes the stored mail.
+
+If you choose to uninstall from within the installer, the entries in Credential Manager stay. Uninstall from the Settings app of Windows to delete them.
+
 ## Build it
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
