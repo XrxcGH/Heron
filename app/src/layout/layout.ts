@@ -54,8 +54,8 @@ export function parseLayout(value: unknown): Layout {
     hidden,
     reading: v.reading === 'bottom' ? 'bottom' : 'right',
     sizes: { nav: size('nav'), reading: size('reading'), readingHeight: size('readingHeight') },
-    // An older build stored a hidden reading pane instead.
-    view: v.view === 'single' || (Array.isArray(v.hidden) && v.hidden.includes('reading')) ? 'single' : 'panes',
+    // An older build stored a hidden reading pane instead. A view that is stored since then wins.
+    view: v.view === 'single' || (v.view === undefined && Array.isArray(v.hidden) && v.hidden.includes('reading')) ? 'single' : 'panes',
   };
 }
 

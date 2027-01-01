@@ -15,6 +15,9 @@ CREATE TABLE head (
 INSERT INTO head SELECT id, 0, headers FROM message;
 UPDATE message SET headers = x'';
 
+-- It has more parts than Heron reads, so some of it does not show.
+ALTER TABLE message ADD COLUMN cut_off INTEGER NOT NULL DEFAULT 0 CHECK (cut_off IN (0, 1));
+
 -- Without a reference to `message`, because deleting a message would then read its damaged parts. The trigger below
 -- deletes the rest.
 CREATE TABLE new_part (
@@ -50,11 +53,13 @@ BEGIN
 END;
 
 -- Messages that were in a folder before the server numbered it again, until they are found under their new numbers or
--- removed.
+-- removed. Until then they show as before, with the flags that they had.
 CREATE TABLE renumbered (
   account_id INTEGER NOT NULL,
   folder_id INTEGER NOT NULL,
   message_id INTEGER NOT NULL,
+  seen INTEGER NOT NULL CHECK (seen IN (0, 1)),
+  flagged INTEGER NOT NULL CHECK (flagged IN (0, 1)),
   PRIMARY KEY (folder_id, message_id),
   FOREIGN KEY (folder_id, account_id) REFERENCES folder (id, account_id) ON DELETE CASCADE,
   FOREIGN KEY (message_id, account_id) REFERENCES message (id, account_id) ON DELETE CASCADE

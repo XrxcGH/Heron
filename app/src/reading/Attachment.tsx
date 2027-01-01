@@ -46,8 +46,16 @@ export function Attachment({ files, id, file: { name, position, kept }, size }: 
   const [note, setNote] = useState<keyof typeof NOTES | null>(kept ? null : 'gone');
   const [risk, setRisk] = useState<Extract<Answer, { kind: string }> | null>(null);
   const gone = note === 'gone' || note === 'noDownload';
+  const line = useRef<HTMLDivElement>(null);
+  /** Whether the focus was here when the answer came. */
+  const focused = useRef(false);
+  // Open and Save as turn into Download, and back. The focus must not go away with them.
+  useLayoutEffect(() => {
+    if (focused.current && document.activeElement === document.body) line.current!.querySelector('button')!.focus();
+  }, [gone]);
 
   function heard(answer: Answer) {
+    focused.current = line.current!.contains(document.activeElement);
     if (answer.is === 'ask' || answer.is === 'blocked') setRisk(answer);
     else setNote(answer.is === 'opened' || answer.is === 'canceled' ? null : answer.is);
   }
@@ -61,7 +69,7 @@ export function Attachment({ files, id, file: { name, position, kept }, size }: 
   };
 
   return (
-    <div className="attachment-line">
+    <div ref={line} className="attachment-line">
       <Chip name={name} size={size} />
       {gone ? (
         <button type="button" className="btn" aria-label={`Download ${name}`} onClick={() => open(false, true)}>

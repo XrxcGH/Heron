@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { useState } from 'react';
+import { mailRow } from '../mail/made';
 import { sampleMail } from '../mail/sample';
 import type { AccountMarks } from '../mail/marks';
 import type { Conversation } from '../mail/types';
@@ -8,7 +9,7 @@ import { rowOf } from '../mail/source';
 import type { Density } from '../settings/settings';
 import { render, settle, unmount } from '../test/render';
 import { MessageList } from './MessageList';
-import { useRows } from './rows';
+import { Rows, useRows } from './rows';
 
 const NOW = Date.UTC(2026, 11, 28, 15);
 let mail: Conversation[];
@@ -271,4 +272,14 @@ describe('what a row shows', () => {
     expect(rows()[0]!.querySelector('.row-subject')!.textContent).toBe('No subject');
     expect(rows()[0]!.querySelector('.row-from')!.textContent).toBe('ana@example.com');
   });
+});
+
+it('reads enough rows for a window that shows more than are usually kept', () => {
+  const all = Array.from({ length: 1000 }, (_, number) => mailRow(number));
+  const rows = new Rows((from, count) => ({ total: all.length, rows: all.slice(from, from + count), at: [] }), () => {});
+  rows.open();
+  for (const [first, last] of [[0, 250], [120, 370]] as const) {
+    rows.need(first, last);
+    for (let index = first; index <= last; index++) expect(rows.at(index)?.id).toBe(`m${index}`);
+  }
 });

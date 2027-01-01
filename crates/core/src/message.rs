@@ -859,13 +859,18 @@ fn attachment(part: &MessagePart, is_the_text: bool, extra: bool, charset: Optio
     if part.is_multipart() || (!extra && is_body) {
         return None;
     }
+    let kind = match (part.is_message() && kind.is_none(), sub.is_empty()) {
+        (true, _) => "message/rfc822".to_string(),
+        (_, true) => tidy(Some(&main), LONGEST_NAME),
+        _ => tidy(Some(&format!("{main}/{sub}")), LONGEST_NAME),
+    };
+    let mut name = file_name(name);
+    if name.is_empty() {
+        name = unnamed(&kind);
+    }
     Some(Attachment {
-        name: file_name(name),
-        kind: match (part.is_message() && kind.is_none(), sub.is_empty()) {
-            (true, _) => "message/rfc822".to_string(),
-            (_, true) => tidy(Some(&main), LONGEST_NAME),
-            _ => tidy(Some(&format!("{main}/{sub}")), LONGEST_NAME),
-        },
+        name,
+        kind,
         content_id: part
             .content_id()
             .map(str::trim)
@@ -873,6 +878,43 @@ fn attachment(part: &MessagePart, is_the_text: bool, extra: bool, charset: Optio
             .map(str::to_string),
         size: part.decoded_len(),
     })
+}
+
+/// A name for an attachment that came without one. The sender chooses the type, so only harmless kinds get their ending:
+/// with that of a web page or a program, a file without a name could do what it could not do before.
+fn unnamed(kind: &str) -> String {
+    let (name, ending) = match kind {
+        "message/rfc822" | "message/global" => ("Message", "eml"),
+        "application/pdf" => ("Attachment", "pdf"),
+        "application/zip" => ("Attachment", "zip"),
+        "text/plain" => ("Attachment", "txt"),
+        "text/csv" => ("Attachment", "csv"),
+        "text/calendar" => ("Attachment", "ics"),
+        "text/vcard" => ("Attachment", "vcf"),
+        "image/jpeg" => ("Attachment", "jpg"),
+        "image/png" => ("Attachment", "png"),
+        "image/gif" => ("Attachment", "gif"),
+        "image/bmp" => ("Attachment", "bmp"),
+        "image/tiff" => ("Attachment", "tif"),
+        "image/webp" => ("Attachment", "webp"),
+        "image/heic" => ("Attachment", "heic"),
+        "image/avif" => ("Attachment", "avif"),
+        "audio/mpeg" => ("Attachment", "mp3"),
+        "audio/wav" | "audio/x-wav" => ("Attachment", "wav"),
+        "audio/mp4" => ("Attachment", "m4a"),
+        "audio/ogg" => ("Attachment", "ogg"),
+        "video/mp4" => ("Attachment", "mp4"),
+        "video/quicktime" => ("Attachment", "mov"),
+        "video/webm" => ("Attachment", "webm"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => ("Attachment", "docx"),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => ("Attachment", "xlsx"),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => ("Attachment", "pptx"),
+        "application/vnd.oasis.opendocument.text" => ("Attachment", "odt"),
+        "application/vnd.oasis.opendocument.spreadsheet" => ("Attachment", "ods"),
+        "application/vnd.oasis.opendocument.presentation" => ("Attachment", "odp"),
+        _ => return "Attachment".into(),
+    };
+    format!("{name}.{ending}")
 }
 
 fn file_name(name: &str) -> String {
@@ -1005,7 +1047,7 @@ mod tests {
         assert_eq!(parents, [None, Some(0), Some(1), Some(1), Some(0), Some(0)]);
         assert_eq!(
             attached(&message),
-            [("café.png", "image/png", 8), ("", "message/rfc822", 86)]
+            [("café.png", "image/png", 8), ("Message.eml", "message/rfc822", 86)]
         );
         let image = &message.stored.parts[4];
         assert_eq!(image.attachment.as_ref().unwrap().content_id.as_deref(), Some("pic@x"));
@@ -1178,7 +1220,7 @@ mod tests {
             .replace("=b", "=c");
         assert_eq!(
             attached(&same(two("\r\nHi", &related).as_bytes())),
-            [("", "image/png", 1)]
+            [("Attachment.png", "image/png", 1)]
         );
         let asked = named.replace("inline", "attachment");
         assert_eq!(
@@ -1187,7 +1229,7 @@ mod tests {
         );
         let digest =
             same(b"Content-Type: multipart/digest; boundary=b\r\n\r\n--b\r\n\r\nSubject: Inside\r\n\r\nx\r\n--b--");
-        assert_eq!(attached(&digest), [("", "message/rfc822", 20)]);
+        assert_eq!(attached(&digest), [("Message.eml", "message/rfc822", 20)]);
     }
 
     #[test]
@@ -1397,7 +1439,7 @@ mod tests {
     fn a_second_text_of_the_same_type_is_listed() {
         let two = "Content-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nFirst\r\n--b\r\nContent-Type: text/plain\r\n\r\nSecond\r\n--b--";
         let message = same(two.as_bytes());
-        assert_eq!(attached(&message), [("", "text/plain", 6)]);
+        assert_eq!(attached(&message), [("Attachment.txt", "text/plain", 6)]);
         assert_eq!(message.preview, "First");
     }
 
@@ -1406,11 +1448,35 @@ mod tests {
         for label in ["base64;", "\"base64\"", "Base64 ; a=b"] {
             let raw = format!("Content-Type: application/pdf\r\nContent-Transfer-Encoding: {label}\r\n\r\nJVBERg==");
             let message = same(raw.as_bytes());
-            assert_eq!(attached(&message), [("", "application/pdf", 4)], "{label}");
+            assert_eq!(
+                attached(&message),
+                [("Attachment.pdf", "application/pdf", 4)],
+                "{label}"
+            );
             let body = message.stored.parts[0].body.as_ref().unwrap();
             assert_eq!(content(&message.stored.headers, body), b"%PDF", "{label}");
         }
         assert!(text(b"Content-Transfer-Encoding: base64;\r\n\r\n", b"SGk=") == Text::Plain("Hi".into()));
+    }
+
+    #[test]
+    fn an_attachment_without_a_name_gets_one_from_its_type() {
+        let named = |kind: &str| {
+            let raw = format!("Content-Type: {kind}\r\nContent-Disposition: attachment\r\n\r\nx");
+            attached(&same(raw.as_bytes()))[0].0.to_string()
+        };
+        assert_eq!(named("Application/PDF"), "Attachment.pdf");
+        assert_eq!(named("message/rfc822"), "Message.eml");
+        assert_eq!(named("application/pdf; name=\"\u{200b}\""), "Attachment.pdf");
+        // No ending that could run or open something.
+        for kind in [
+            "text/html",
+            "image/svg+xml",
+            "application/x-msdownload",
+            "application/octet-stream",
+        ] {
+            assert_eq!(named(kind), "Attachment", "{kind}");
+        }
     }
 
     #[test]

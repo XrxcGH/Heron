@@ -62,6 +62,39 @@ fn set(user: &Key, name: &str, exe: &Path, on: bool) -> Result<()> {
     remove(user, APPROVED, name)
 }
 
+/// After a second install in another folder, the entry can still start the old copy. Only an entry that Heron wrote
+/// for a program with this name changes, and what Task Manager noted stays.
+fn follow(user: &Key, name: &str, exe: &Path) -> Result<()> {
+    let Ok(written) = user.open(RUN).and_then(|run| run.get_string(name)) else {
+        return Ok(());
+    };
+    let end = format!("\" {HIDDEN}");
+    let Some(other) = written.strip_prefix('"').and_then(|rest| rest.strip_suffix(&end)) else {
+        return Ok(());
+    };
+    let other = Path::new(other);
+    let heron = other
+        .file_name()
+        .zip(exe.file_name())
+        .is_some_and(|(theirs, ours)| theirs.eq_ignore_ascii_case(ours));
+    if !heron || other.as_os_str().eq_ignore_ascii_case(exe.as_os_str()) {
+        return Ok(());
+    }
+    user.create(RUN)?
+        .set_string(name, format!("\"{}\" {HIDDEN}", exe.display()))
+}
+
+/// Makes the entry start this copy. Never in development, whose program must not start with Windows.
+pub fn follow_this_copy() {
+    if cfg!(debug_assertions) || tauri::is_dev() {
+        return;
+    }
+    if let Ok(exe) = env::current_exe() {
+        // The next start tries again.
+        let _ = follow(CURRENT_USER, storage::name(), &exe);
+    }
+}
+
 /// A value or a key that is not there is fine.
 fn remove(user: &Key, path: &str, name: &str) -> Result<()> {
     // ERROR_FILE_NOT_FOUND, as an HRESULT.
@@ -147,6 +180,34 @@ mod tests {
         set(&user.key, "Heron", Path::new(EXE), true).unwrap();
         assert!(is_on(&user.key, "Heron"));
         assert!(approved.get_value("Heron").is_err());
+    }
+
+    #[test]
+    fn only_an_own_entry_for_another_copy_follows_this_one() {
+        let user = User::new("follow");
+        let here = Path::new(r"C:\Users\Public\Heron new\heron.exe");
+        let read = || user.key.open(RUN).unwrap().get_string("Heron").unwrap();
+        // No entry stays no entry.
+        follow(&user.key, "Heron", here).unwrap();
+        assert!(!is_on(&user.key, "Heron"));
+        set(&user.key, "Heron", Path::new(EXE), true).unwrap();
+        let approved = user.key.create(APPROVED).unwrap();
+        approved
+            .set_bytes("Heron", windows_registry::Type::Bytes, &[3, 0, 0, 0])
+            .unwrap();
+        follow(&user.key, "Heron", here).unwrap();
+        assert_eq!(read(), format!("\"{}\" --hidden", here.display()));
+        assert!(!is_on(&user.key, "Heron"), "what Task Manager turned off stays off");
+        // Not what Heron writes, and not a program of Heron.
+        for other in [
+            format!("\"{EXE}\""),
+            format!("{EXE} --hidden"),
+            r#""C:\Users\Public\other.exe" --hidden"#.to_string(),
+        ] {
+            user.key.create(RUN).unwrap().set_string("Heron", &other).unwrap();
+            follow(&user.key, "Heron", here).unwrap();
+            assert_eq!(read(), other);
+        }
     }
 
     #[test]

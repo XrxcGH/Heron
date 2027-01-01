@@ -32,7 +32,7 @@ const STYLE: &str = include_str!("frame.css");
 /// Escape, Ctrl+F, and zoom. When the page asks, it makes the message larger, and finds words in it.
 const SCRIPT: &str = include_str!("frame.js");
 /// The policy allows the script by this. A test prints the right one when the script changes.
-const SCRIPT_HASH: &str = "sha256-n6dn+J9N0jH4pdZjA9NtHfGawgMBrZvkd35c5kCycKo=";
+const SCRIPT_HASH: &str = "sha256-OJyNdwQLx5NeGLYqqXB/HhVOa2s4sMxtxQ3Q6RiyW+A=";
 /// The oldest one goes away when there are more, if the page forgot to say so.
 const MOST: usize = 1000;
 

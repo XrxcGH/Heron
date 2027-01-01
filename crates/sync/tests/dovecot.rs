@@ -730,6 +730,132 @@ async fn a_full_disk_says_so_and_loses_nothing() {
     assert!(before.iter().all(|(body, id)| after[body] == *id));
 }
 
+/// The files in the inbox of `user`.
+#[cfg(unix)]
+fn inbox_files(user: &str) -> Vec<PathBuf> {
+    let maildir = server_dir().unwrap().join("mail").join(user).join("Maildir");
+    ["new", "cur"]
+        .into_iter()
+        .flat_map(|part| fs::read_dir(maildir.join(part)).unwrap())
+        .map(|one| one.unwrap().path())
+        .collect()
+}
+
+/// A file name without its flags, which stays when Dovecot moves the file.
+#[cfg(unix)]
+fn base(file: &Path) -> String {
+    let name = file.file_name().unwrap().to_string_lossy();
+    name.split(':').next().unwrap().to_string()
+}
+
+/// Syncs while Dovecot cannot read one file of the inbox, and makes it readable again.
+#[cfg(unix)]
+async fn sync_without(rig: &Rig, name: &str) -> Result<(), SyncError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |mode: u32| {
+        let files = inbox_files(&rig.account.name);
+        let file = files.into_iter().find(|file| base(file) == name);
+        let file = file.unwrap_or_else(|| panic!("the file {name} is gone"));
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        file
+    };
+    let file = mode(0);
+    assert!(
+        fs::read(file).is_err(),
+        "the file can still be read, so this runs as root"
+    );
+    let result = sync_once(&rig.host, &rig.connector, &rig.account).await;
+    mode(0o600);
+    result
+}
+
+/// A file that its user may not read is a failure inside Dovecot 2.3 (`do_open` in maildir-mail.c), and for any such
+/// failure of a FETCH it says `* BYE FETCH failed` and hangs up (`cmd_fetch_finish` in cmd-fetch.c, with
+/// `imap_fetch_failure` as it comes).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_message_that_dovecot_cannot_read_holds_nothing_else_up() {
+    let user = "unreadable";
+    let Some(rig) = Rig::new(user, FULL) else { return };
+    let users = fs::read_to_string(server_dir().unwrap().join("users")).unwrap();
+    assert!(
+        users.lines().any(|line| line.starts_with("unreadable:")),
+        "add \"unreadable\" to the users in scripts/dovecot/start.sh"
+    );
+    for tag in ["one", "two", "bad", "four", "five", "six"] {
+        deliver(user, "INBOX", &message(tag, 0));
+    }
+    deliver(user, "Sent", &message("sent", 0));
+    // While every file can be read, which is also how the server is looked at.
+    let mut server = Own::snapshot(user);
+    let holds = |file: &PathBuf| String::from_utf8_lossy(&fs::read(file).unwrap()).contains("Message bad.");
+    let bad: Vec<String> = inbox_files(user)
+        .iter()
+        .filter(|file| holds(file))
+        .map(|file| base(file))
+        .collect();
+    assert_eq!(bad.len(), 1, "the files of the message: {bad:?}");
+    let bad = &bad[0];
+    let numbers = || -> Vec<u32> {
+        let stored = stored(&rig.host, &rig.account);
+        stored["INBOX"].iter().map(|one| one.uid).collect()
+    };
+    let lost = |result: Result<(), SyncError>, when: &str| match result {
+        Err(SyncError::Imap(ImapError::Lost)) => {}
+        other => panic!("{when}: Dovecot should have hung up at the message, and the sync gave {other:?}"),
+    };
+
+    lost(sync_without(&rig, bad).await, "the first sync");
+    assert_eq!(Own::snapshot(user), server, "the server changed");
+    // The log is written by a process of its own.
+    let log = server_dir().unwrap().join("full.log");
+    let said = || {
+        let all = fs::read_to_string(&log).unwrap_or_default();
+        all.lines()
+            .any(|line| line.contains("(unreadable)") && line.contains("FETCH failed"))
+    };
+    let logged = timeout(Duration::from_secs(30), until(said)).await;
+    assert!(logged.is_ok(), "no \"FETCH failed\" for this user in {}", log.display());
+
+    let mut syncs = 1;
+    loop {
+        let result = sync_without(&rig, bad).await;
+        assert_eq!(Own::snapshot(user), server, "the server changed");
+        syncs += 1;
+        if result.is_ok() {
+            break;
+        }
+        lost(result, &format!("sync {syncs}"));
+        assert!(
+            syncs < 4,
+            "still not past the message after {syncs} syncs, stored {:?}",
+            numbers()
+        );
+    }
+    assert_eq!(numbers(), [1, 2, 4, 5, 6], "all but the unreadable one");
+    assert_eq!(stored(&rig.host, &rig.account)["Sent"].len(), 1, "the folder after it");
+
+    // It counts for the third time, and is not due again. Then mail that is deleted elsewhere goes here too.
+    let folders = rig.host.store.borrow().folders(rig.account.id).unwrap();
+    let inbox = folders.iter().find(|one| one.path == "INBOX").unwrap();
+    let (id, validity) = (inbox.id, inbox.uid_validity.unwrap());
+    let again = |time| {
+        let mut store = rig.host.store.borrow_mut();
+        store.add_refused(id, validity, 3, time).unwrap();
+    };
+    again(i64::MAX / 2);
+    doveadm(&["expunge", "-u", user, "mailbox", "INBOX", "uid", "5"], b"");
+    server = Own::snapshot(user);
+    let result = sync_without(&rig, bad).await;
+    assert!(result.is_ok(), "nothing asks for the unreadable one now: {result:?}");
+    assert_eq!(numbers(), [1, 2, 4, 6], "removals work again");
+    assert_eq!(Own::snapshot(user), server, "the server changed");
+
+    // Readable again, and due.
+    again(0);
+    rig.sync_completely().await;
+}
+
 /// The process that `a_kill_while_mail_is_stored_loses_nothing` starts and kills. On its own it does nothing.
 #[tokio::test]
 async fn killed_child() {

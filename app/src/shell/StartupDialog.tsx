@@ -45,7 +45,7 @@ export function StartupDialog({ onDone }: { onDone(): void }) {
     >
       <h2 id="startup-title">Start Heron with Windows?</h2>
       <div className="dialog-body" role="group" aria-labelledby="startup-title" tabIndex={0}>
-        <p>Heron has to be running to do its work on time. Once it can connect to an account, that includes bringing in new mail, sending scheduled messages, and running rules and reminders.</p>
+        <p>Heron gets new mail only while it is running.</p>
         <p>When Windows starts Heron, it stays in the tray beside the clock and opens no window. You can change this in Settings.</p>
         <p role="status">{refused && 'Windows did not let Heron change this. Try again, or choose Not now.'}</p>
       </div>

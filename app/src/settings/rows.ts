@@ -61,7 +61,7 @@ export const ROWS: Record<RowId, { title: string; about: string; words: string }
   },
   startup: {
     title: 'Start with Windows',
-    about: 'Heron has to be running to do its work on time. Started by Windows, it stays in the tray beside the clock without a window.',
+    about: 'Heron gets new mail only while it is running. Started by Windows, it stays in the tray beside the clock without a window.',
     words: 'startup boot sign in launch tray background',
   },
   updates: {

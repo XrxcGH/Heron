@@ -4,7 +4,7 @@ use heron_net::imap::{
     MOST_MESSAGE,
 };
 use heron_net::setup::CheckError;
-use heron_store::{Folder, MemoryKeys, Secret, View};
+use heron_store::{Folder, MemoryKeys, Refused, Secret, View};
 use std::collections::BTreeSet;
 use std::{
     cell::{Cell, RefCell},
@@ -514,6 +514,186 @@ async fn a_reply_read_only_in_part_is_asked_for_again() {
         assert!(rig.host.message(4).unwrap().read);
         assert!(rig.host.message(new).is_some());
     }
+}
+
+#[tokio::test]
+async fn a_message_that_was_gone_before_it_arrived_holds_nothing_up() {
+    for (made, path) in [(Made::gmail(6), ALL_MAIL), (Made::plain(6), "INBOX")] {
+        let rig = Rig::new(made).await;
+        rig.sync().await.unwrap();
+        let new = rig.server.arrive(path);
+        rig.server.state().partial = [new].into();
+        rig.sync().await.unwrap();
+        rig.server.state().partial.clear();
+        rig.server.delete(path, new);
+        rig.server.delete(path, 6);
+        rig.sync().await.unwrap();
+        assert!(rig.host.message(6).is_none());
+        assert_eq!(rig.host.mail().len(), 5);
+        let folder = rig.host.folder(path);
+        assert_eq!(rig.host.store.borrow().refused(folder, 7).unwrap(), []);
+    }
+}
+
+/// A server that says BYE and hangs up at a FETCH of `bad`, with the folder where that message is.
+async fn hanging(mut made: Made, path: &str, bad: u32, at: &'static str) -> Rig {
+    made.folder(path);
+    (made.hangs_up, made.hangs_up_at) = ([bad].into(), at);
+    Rig::new(made).await
+}
+
+/// Syncs until one works, which must be the fourth at the latest. Each one before ends with the connection.
+async fn until_synced(rig: &Rig) {
+    for _ in 0..3 {
+        match rig.sync().await {
+            Ok(()) => return,
+            Err(error) => assert_eq!(error.problem(), Problem::Server(ImapError::Lost)),
+        }
+    }
+    rig.sync().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_message_that_ends_the_connection_holds_nothing_else_up() {
+    let mut plain = Made::plain(60);
+    plain.folder("Sent").mail = [(1, Mail::new(1001))].into();
+    for (made, path, others) in [(Made::gmail(60), ALL_MAIL, 59), (plain, "INBOX", 60)] {
+        let rig = hanging(made, path, 60, "BODY.PEEK[]").await;
+        until_synced(&rig).await;
+        assert_eq!(rig.host.mail().len(), others);
+        assert!(rig.host.message(60).is_none());
+        let folder = rig.host.folder(path);
+        let waiting = || rig.host.store.borrow().refused(folder, 7).unwrap();
+        assert!(matches!(
+            waiting()[..],
+            [Refused {
+                server_uid: 60,
+                tries: 2,
+                ..
+            }]
+        ));
+
+        // It may be one that moved, so nothing is removed yet.
+        rig.server.delete(path, 4);
+        rig.sync().await.unwrap();
+        assert!(rig.host.message(4).is_some());
+        // The third time. It is asked for once more, and from then on holds nothing up.
+        rig.host.store.borrow_mut().add_refused(folder, 7, 60, 0).unwrap();
+        assert!(rig.sync().await.is_err());
+        rig.sync().await.unwrap();
+        assert!(rig.host.message(4).is_none());
+
+        rig.server.state().hangs_up.clear();
+        rig.host.store.borrow_mut().add_refused(folder, 7, 60, 0).unwrap();
+        rig.sync().await.unwrap();
+        assert!(rig.host.message(60).is_some());
+        assert_eq!(waiting(), []);
+    }
+}
+
+#[tokio::test]
+async fn a_connection_that_ends_at_the_details_is_passed_too() {
+    let mut made = Made::gmail(10);
+    made.folder(ALL_MAIL).mail.get_mut(&4).unwrap().size = Some(MOST_MESSAGE + 1);
+    let rig = hanging(made, ALL_MAIL, 8, "INTERNALDATE").await;
+    until_synced(&rig).await;
+    assert_eq!(rig.host.mail().len(), 8);
+    // The one that is too large was lost with the rest, and is not waited for.
+    let folder = rig.host.folder(ALL_MAIL);
+    let waiting = rig.host.store.borrow().refused(folder, 7).unwrap();
+    assert!(matches!(waiting[..], [Refused { server_uid: 8, .. }]), "{waiting:?}");
+}
+
+#[tokio::test]
+async fn the_old_copy_of_a_refused_message_stays_until_it_leaves_the_server() {
+    let rig = Rig::new(Made::gmail(6)).await;
+    rig.sync().await.unwrap();
+    let [gone, unreadable] = [6, 4].map(|uid| rig.host.message(uid).unwrap().uid);
+    rig.server.delete(ALL_MAIL, 6);
+    rig.server.renumber(ALL_MAIL);
+    rig.server.state().refused = [1004].into();
+    rig.sync().await.unwrap();
+    assert!(rig.host.store.borrow().message_id(&gone).is_ok());
+    // Twice more, and not due again.
+    let folder = rig.host.folder(ALL_MAIL);
+    for _ in 0..2 {
+        rig.host
+            .store
+            .borrow_mut()
+            .add_refused(folder, 8, 1004, i64::MAX / 2)
+            .unwrap();
+    }
+    rig.sync().await.unwrap();
+    assert!(rig.host.store.borrow().message_id(&unreadable).is_ok());
+    rig.server.delete(ALL_MAIL, 1004);
+    rig.sync().await.unwrap();
+    for uid in [&gone, &unreadable] {
+        assert!(rig.host.store.borrow().message_id(uid).is_err());
+    }
+}
+
+#[tokio::test]
+async fn changed_flags_arrive_when_the_server_counts_from_lower_or_not_at_all() {
+    for mut made in kinds(6).into_iter().take(2) {
+        made.mod_seq = 10;
+        let rig = Rig::new(made).await;
+        rig.sync().await.unwrap();
+        // The change keeps its old count, so asking for what is newer gives nothing.
+        for (uid, no_mod_seq) in [(4, false), (6, true)] {
+            {
+                let mut state = rig.server.state();
+                (state.mod_seq, state.no_mod_seq) = (5, no_mod_seq);
+                let mail = state.folder(ALL_MAIL).mail.get_mut(&uid).unwrap();
+                mail.flags.push("\\Seen".into());
+            }
+            rig.sync().await.unwrap();
+            assert!(rig.host.message(uid).unwrap().read, "{no_mod_seq}");
+            rig.server.state().mod_seq = 10;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_folder_of_all_mail_elsewhere_than_gmail_is_left_out() {
+    let mut made = Made::plain(3);
+    let mut everything = made.folders[0].clone();
+    everything.path = "Everything".into();
+    everything.marks = "\\HasNoChildren".into();
+    everything.mail.retain(|uid, _| *uid == 2);
+    everything.mail.insert(100, Mail::new(100));
+    made.folders.push(everything);
+    let rig = Rig::new(made).await;
+    // As a plain folder first, which is how an account has it from before.
+    rig.sync().await.unwrap();
+    let count = || {
+        let store = rig.host.store.borrow();
+        let account = store.accounts().unwrap().remove(0).uid;
+        store.count_messages(&account).unwrap()
+    };
+    assert_eq!(count(), 5);
+    let inbox = rig.host.message(4).unwrap();
+
+    rig.server.state().folder("Everything").marks = "\\All".into();
+    rig.sync().await.unwrap();
+    assert_eq!((count(), rig.host.mail().len()), (3, 3));
+    assert!(rig.host.message(2).is_some());
+    assert_eq!(rig.host.message(4).unwrap(), inbox);
+}
+
+#[tokio::test]
+async fn a_server_that_always_has_news_is_synced_less_often() {
+    let mut made = Made::gmail(2);
+    made.nags = true;
+    let rig = Rig::new(made).await;
+    let check = Notify::new();
+    watching(&rig, &check, async {
+        let start = Instant::now();
+        let waits = || rig.server.state().commands.iter().filter(|one| *one == "IDLE").count();
+        until(|| waits() >= 4).await;
+        // The second comes after one second, and the third after two.
+        assert!(start.elapsed() >= Duration::from_secs(3), "{:?}", start.elapsed());
+    })
+    .await;
 }
 
 #[tokio::test]

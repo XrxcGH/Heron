@@ -75,12 +75,30 @@ pub(crate) fn numbered(db: &Connection, folder: i64, uid_validity: Option<u32>) 
     Ok(account)
 }
 
+/// Makes `changes`, and then lists each conversation that they touched once, and not once for each row. Call it only
+/// inside a transaction, so that an error or a stop leaves nothing waiting.
+pub(crate) fn listed_once<T, E: From<rusqlite::Error>>(
+    db: &Connection,
+    changes: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    // Row 0 makes the trigger `relist` of rows.sql only note the conversations.
+    db.execute("INSERT INTO later VALUES (0)", [])?;
+    let done = changes()?;
+    db.execute_batch(
+        "DELETE FROM later WHERE conversation_id = 0;
+         INSERT INTO relist SELECT conversation_id FROM later;
+         DELETE FROM later;",
+    )?;
+    Ok(done)
+}
+
 /// Takes every number of a folder out of use. Its messages wait in `renumbered` until they are found again. Returns how
 /// many places went.
 fn forget_numbers(db: &Connection, folder: i64, uid_validity: Option<u32>) -> rusqlite::Result<usize> {
     db.execute(
-        "INSERT OR IGNORE INTO renumbered (account_id, folder_id, message_id)
-         SELECT account_id, folder_id, message_id FROM place WHERE folder_id = ?1 AND server_uid IS NOT NULL",
+        "INSERT OR IGNORE INTO renumbered (account_id, folder_id, message_id, seen, flagged)
+         SELECT account_id, folder_id, message_id, seen, flagged FROM place
+         WHERE folder_id = ?1 AND server_uid IS NOT NULL",
         [folder],
     )?;
     let old = db.execute(
@@ -101,11 +119,15 @@ pub(crate) fn forget_server(db: &Connection, account: i64) -> rusqlite::Result<(
         .prepare("SELECT id FROM folder WHERE account_id = ?1")?
         .query_map([account], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
-    for folder in folders {
-        forget_numbers(db, folder, None)?;
-    }
-    // Gmail gives the labels again. Another server has none.
-    db.execute("DELETE FROM label WHERE account_id = ?1", [account])?;
+    listed_once(db, || {
+        for folder in folders {
+            forget_numbers(db, folder, None)?;
+        }
+        Ok::<_, rusqlite::Error>(())
+    })?;
+    // Gmail gives the labels again, and until then they say where the mail shows. Another server has none.
+    let sql = "DELETE FROM label WHERE account_id = ?1 AND (SELECT kind FROM account WHERE id = ?1) != 'gmail'";
+    db.execute(sql, [account])?;
     Ok(())
 }
 
@@ -131,12 +153,9 @@ pub(crate) fn set_labels(db: &Connection, account: i64, message: i64, labels: &[
     }
     for (label, name) in old {
         if !labels.contains(&name) {
+            // The label itself stays, so that one that is used again keeps its uid, which the window knows it by.
             db.prepare_cached("DELETE FROM message_label WHERE label_id = ?1 AND message_id = ?2")?
                 .execute([label, message])?;
-            db.prepare_cached(
-                "DELETE FROM label WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM message_label WHERE label_id = ?1)",
-            )?
-            .execute([label])?;
         }
     }
     Ok(changed)
@@ -191,30 +210,33 @@ impl Store {
             .query_map([account], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         let mut files = vec![];
-        for (folder, path) in stored {
-            if folders.iter().any(|(listed, _)| *listed == path) {
-                continue;
+        listed_once(&work, || {
+            for (folder, path) in stored {
+                if folders.iter().any(|(listed, _)| *listed == path) {
+                    continue;
+                }
+                let there: Vec<i64> = work
+                    .prepare(
+                        "SELECT message_id FROM place WHERE folder_id = ?1 AND server_uid IS NOT NULL
+                         UNION SELECT message_id FROM renumbered WHERE folder_id = ?1",
+                    )?
+                    .query_map([folder], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                work.execute(
+                    "DELETE FROM place WHERE folder_id = ?1 AND server_uid IS NOT NULL",
+                    [folder],
+                )?;
+                work.execute("DELETE FROM renumbered WHERE folder_id = ?1", [folder])?;
+                work.execute(
+                    "DELETE FROM folder WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM place WHERE folder_id = ?1)",
+                    [folder],
+                )?;
+                for message in there {
+                    remove_if_nowhere(&work, message, &mut files)?;
+                }
             }
-            let there: Vec<i64> = work
-                .prepare(
-                    "SELECT message_id FROM place WHERE folder_id = ?1 AND server_uid IS NOT NULL
-                     UNION SELECT message_id FROM renumbered WHERE folder_id = ?1",
-                )?
-                .query_map([folder], |row| row.get(0))?
-                .collect::<Result<_, _>>()?;
-            work.execute(
-                "DELETE FROM place WHERE folder_id = ?1 AND server_uid IS NOT NULL",
-                [folder],
-            )?;
-            work.execute("DELETE FROM renumbered WHERE folder_id = ?1", [folder])?;
-            work.execute(
-                "DELETE FROM folder WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM place WHERE folder_id = ?1)",
-                [folder],
-            )?;
-            for message in there {
-                remove_if_nowhere(&work, message, &mut files)?;
-            }
-        }
+            Ok::<_, MailError>(())
+        })?;
         intact(&work)?;
         work.commit()?;
         self.delete_files(files)
@@ -245,13 +267,16 @@ impl Store {
             .query_map(params![folder, most as i64], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         let mut files = vec![];
-        for &message in &left {
-            work.execute(
-                "DELETE FROM renumbered WHERE folder_id = ?1 AND message_id = ?2",
-                [folder, message],
-            )?;
-            remove_if_nowhere(&work, message, &mut files)?;
-        }
+        listed_once(&work, || {
+            for &message in &left {
+                work.execute(
+                    "DELETE FROM renumbered WHERE folder_id = ?1 AND message_id = ?2",
+                    [folder, message],
+                )?;
+                remove_if_nowhere(&work, message, &mut files)?;
+            }
+            Ok::<_, MailError>(())
+        })?;
         intact(&work)?;
         work.commit()?;
         self.delete_files(files)?;
@@ -277,7 +302,7 @@ impl Store {
         let work = self.db.transaction()?;
         numbered(&work, folder, Some(uid_validity))?;
         let mut changed = vec![];
-        {
+        listed_once(&work, || {
             let mut update = work.prepare(
                 "UPDATE place SET seen = ?3, flagged = ?4, answered = ?5
                  WHERE folder_id = ?1 AND server_uid = ?2 AND (seen, flagged, answered) IS NOT (?3, ?4, ?5)",
@@ -287,7 +312,8 @@ impl Store {
                     changed.push(*number);
                 }
             }
-        }
+            Ok::<_, MailError>(())
+        })?;
         intact(&work)?;
         work.commit()?;
         Ok(changed)
@@ -304,15 +330,18 @@ impl Store {
         let work = self.db.transaction()?;
         let account = numbered(&work, folder, Some(uid_validity))?;
         let mut changed = vec![];
-        for (number, names) in labels {
-            let sql = "SELECT message_id FROM place WHERE folder_id = ?1 AND server_uid = ?2";
-            let message = work.query_row(sql, params![folder, number], |row| row.get(0));
-            if let Some(message) = message.optional()? {
-                if set_labels(&work, account, message, names)? {
-                    changed.push(*number);
+        listed_once(&work, || {
+            for (number, names) in labels {
+                let sql = "SELECT message_id FROM place WHERE folder_id = ?1 AND server_uid = ?2";
+                let message = work.query_row(sql, params![folder, number], |row| row.get(0));
+                if let Some(message) = message.optional()? {
+                    if set_labels(&work, account, message, names)? {
+                        changed.push(*number);
+                    }
                 }
             }
-        }
+            Ok::<_, MailError>(())
+        })?;
         intact(&work)?;
         work.commit()?;
         Ok(changed)
@@ -341,18 +370,21 @@ impl Store {
         let work = self.db.transaction()?;
         numbered(&work, folder, Some(uid_validity))?;
         let (mut gone, mut files) = (0, vec![]);
-        for number in numbers {
-            work.execute(
-                "DELETE FROM refused WHERE folder_id = ?1 AND server_uid = ?2",
-                params![folder, number],
-            )?;
-            let sql = "DELETE FROM place WHERE folder_id = ?1 AND server_uid = ?2 RETURNING message_id";
-            let message = work.query_row(sql, params![folder, number], |row| row.get(0));
-            if let Some(message) = message.optional()? {
-                gone += 1;
-                remove_if_nowhere(&work, message, &mut files)?;
+        listed_once(&work, || {
+            for number in numbers {
+                work.execute(
+                    "DELETE FROM refused WHERE folder_id = ?1 AND server_uid = ?2",
+                    params![folder, number],
+                )?;
+                let sql = "DELETE FROM place WHERE folder_id = ?1 AND server_uid = ?2 RETURNING message_id";
+                let message = work.query_row(sql, params![folder, number], |row| row.get(0));
+                if let Some(message) = message.optional()? {
+                    gone += 1;
+                    remove_if_nowhere(&work, message, &mut files)?;
+                }
             }
-        }
+            Ok::<_, MailError>(())
+        })?;
         intact(&work)?;
         work.commit()?;
         self.delete_files(files)?;
@@ -375,6 +407,23 @@ impl Store {
              ON CONFLICT (folder_id, server_uid) DO UPDATE SET tries = tries + 1, last = excluded.last",
             params![account, folder, server_uid, time],
         )?;
+        Ok(())
+    }
+
+    /// Remembers messages that had not arrived when the connection ended, with no tries yet. One of them may be why it
+    /// ended. One that is remembered already stays as it is.
+    pub fn add_lost(&mut self, folder: i64, uid_validity: u32, numbers: &[u32], time: i64) -> Result<(), MailError> {
+        let work = self.db.transaction()?;
+        let account = numbered(&work, folder, Some(uid_validity))?;
+        for number in numbers {
+            work.execute(
+                "INSERT INTO refused (account_id, folder_id, server_uid, tries, last) VALUES (?1, ?2, ?3, 0, ?4)
+                 ON CONFLICT (folder_id, server_uid) DO NOTHING",
+                params![account, folder, number, time],
+            )?;
+        }
+        intact(&work)?;
+        work.commit()?;
         Ok(())
     }
 
@@ -529,7 +578,8 @@ mod tests {
     fn labels(store: &Store) -> String {
         one(
             store,
-            "SELECT coalesce(group_concat(name, ' ' ORDER BY name), '') FROM label",
+            "SELECT coalesce(group_concat(name, ' ' ORDER BY name), '') FROM label
+             WHERE id IN (SELECT label_id FROM message_label)",
         )
     }
 
@@ -679,6 +729,34 @@ mod tests {
     }
 
     #[test]
+    fn a_renumbered_message_is_not_taken_for_another_copy_of_it() {
+        let (_dir, _keys, mut store) = store();
+        let direct = mail("a", "Date: Tue, 1 Dec 2026 10:00:00 +0200\r\n");
+        let listed = mail(
+            "a",
+            "Date: Tue, 1 Dec 2026 10:00:00 +0200\r\nList-Id: <list.example.com>\r\n",
+        );
+        let a = add(&mut store, &direct, 7, 1);
+        store.set_uid_validity(1, 8).unwrap();
+        // The copy from a mailing list came after the last sync, and the newest is asked for first.
+        let b = add(&mut store, &listed, 8, 12);
+        assert_ne!(b, a);
+        assert_eq!(add(&mut store, &direct, 8, 11), a);
+        assert_eq!(store.original(a).unwrap(), direct);
+        assert_eq!(store.original(b).unwrap(), listed);
+
+        // The same length, and everything but the subject.
+        store.set_uid_validity(1, 9).unwrap();
+        let other = String::from_utf8(direct.clone())
+            .unwrap()
+            .replace("Subject: Note", "Subject: Memo");
+        let c = add(&mut store, other.as_bytes(), 9, 21);
+        assert!(c != a && c != b);
+        assert_eq!(store.original(c).unwrap(), other.as_bytes());
+        assert_eq!(add(&mut store, &direct, 9, 22), a);
+    }
+
+    #[test]
     fn a_renumbered_gmail_folder_is_matched_by_gmail_id() {
         let (_dir, _keys, mut store) = store();
         let old = store
@@ -740,6 +818,7 @@ mod tests {
             store.remove_numbers(1, 7, &[1]).map(drop),
             store.set_mod_seq(1, 7, 5),
             store.add_refused(1, 7, 2, 0),
+            store.add_lost(1, 7, &[2], 0),
             store.set_synced(1, 5),
             store.set_problem(1, Some("offline")),
             store.remove_attachments(&old).map(drop),
@@ -762,7 +841,11 @@ mod tests {
             tries: 2,
             last: 20,
         };
-        assert_eq!(store.refused(1, 7).unwrap()[0], three);
+        // One that was lost with its connection has no tries yet, and changes nothing that is known.
+        store.add_lost(1, 7, &[3, 5], 30).unwrap();
+        let refused = store.refused(1, 7).unwrap();
+        assert_eq!((refused[0], refused[2].server_uid, refused[2].tries), (three, 5, 0));
+        store.remove_numbers(1, 7, &[5]).unwrap();
         add(&mut store, &mail("a", ""), 7, 3);
         store.remove_numbers(1, 7, &[4]).unwrap();
         assert_eq!(store.refused(1, 7).unwrap(), []);

@@ -97,6 +97,18 @@ pub struct State {
     pub partial: BTreeSet<u32>,
     /// Their reply does not close its list.
     pub broken: BTreeSet<u32>,
+    /// A FETCH of `hangs_up_at` that includes one of these sends what comes before it, says BYE, and ends the
+    /// connection, as Dovecot does for a message that it cannot read.
+    pub hangs_up: BTreeSet<u32>,
+    pub hangs_up_at: &'static str,
+    /// Says EXISTS at each IDLE, also when nothing arrived.
+    pub nags: bool,
+    /// Offers IDLE and refuses it.
+    pub no_idle: bool,
+    /// Opening a folder says NOMODSEQ.
+    pub no_mod_seq: bool,
+    /// A search, and a FETCH from number 1, do only this many of the highest numbers (RFC 9738).
+    pub message_limit: Option<usize>,
     /// A FETCH ends the connection with the words of a daily limit.
     pub over_limit: bool,
     /// A sign-in is refused because there are too many connections.
@@ -130,6 +142,12 @@ impl State {
             refused: BTreeSet::new(),
             partial: BTreeSet::new(),
             broken: BTreeSet::new(),
+            hangs_up: BTreeSet::new(),
+            hangs_up_at: "BODY.PEEK[]",
+            nags: false,
+            no_idle: false,
+            no_mod_seq: false,
+            message_limit: None,
             over_limit: false,
             full: false,
             mute: false,
@@ -354,6 +372,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<Mutex<St
             continue;
         }
         let mut out = vec![];
+        let limit_code;
         let mut end = "OK done";
         if let Some(answer) = answer {
             out = answer.into_bytes();
@@ -406,12 +425,18 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<Mutex<St
                 }
                 None => end = "NO [NONEXISTENT] Unknown Mailbox (Failure)",
             }
-        } else if up == "UID SEARCH ALL" {
+        } else if up == "UID SEARCH ALL" || up.starts_with("UID SEARCH UID 1:") {
             let mut state = state.lock().unwrap();
-            let numbers: String = state.folder(&open).mail.keys().map(|uid| format!(" {uid}")).collect();
+            let top = up.rsplit_once(':').map_or(u32::MAX, |(_, top)| top.parse().unwrap());
+            let mut found: Vec<u32> = state.folder(&open).mail.range(..=top).map(|(uid, _)| *uid).collect();
+            if let Some(code) = cut_short(&mut found, state.message_limit) {
+                limit_code = code;
+                end = &limit_code;
+            }
+            let numbers: String = found.iter().map(|uid| format!(" {uid}")).collect();
             out = format!("* SEARCH{numbers}\r\n").into_bytes();
         } else if up.starts_with("UID FETCH ") {
-            let (over, refused) = {
+            let (over, hung_up, refused, code) = {
                 let mut state = state.lock().unwrap();
                 let words: Vec<&str> = up.splitn(4, ' ').collect();
                 let (set, items) = (words[2], words[3]);
@@ -423,9 +448,25 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<Mutex<St
                     wanted.retain(|uid| !state.refused.contains(uid));
                     wanted.truncate(wanted.len() / 2);
                 }
+                let code = match set.starts_with("1:") {
+                    true => cut_short(&mut wanted, state.message_limit),
+                    false => None,
+                };
+                let fatal = wanted.iter().position(|uid| state.hangs_up.contains(uid));
+                let fatal = fatal.filter(|_| items.contains(state.hangs_up_at));
+                wanted.truncate(fatal.unwrap_or(wanted.len()));
                 out = fetches(&state, &open, &wanted, since, items);
-                (state.over_limit, refused)
+                (state.over_limit, fatal.is_some(), refused, code)
             };
+            if let Some(code) = code {
+                limit_code = code;
+                end = &limit_code;
+            }
+            if hung_up {
+                out.extend(b"* BYE FETCH failed\r\n");
+                send(&mut stream, &state, &out).await;
+                return close(&mut stream).await;
+            }
             if over {
                 send(
                     &mut stream,
@@ -438,8 +479,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<Mutex<St
             if refused {
                 end = "NO Some messages could not be FETCHed (Failure)";
             }
+        } else if up == "IDLE" && state.lock().unwrap().no_idle {
+            end = "NO IDLE is not allowed";
         } else if up == "IDLE" {
             if !send(&mut stream, &state, b"+ idling\r\n").await {
+                return;
+            }
+            if state.lock().unwrap().nags && !send(&mut stream, &state, b"* 2 EXISTS\r\n").await {
                 return;
             }
             let quiet = state.lock().unwrap().quiet;
@@ -488,7 +534,9 @@ fn examine(state: &State, path: &str, up: &str) -> Option<Vec<u8>> {
         folder.validity
     )
     .into_bytes();
-    if state.condstore {
+    if state.no_mod_seq {
+        out.extend(b"* OK [NOMODSEQ] ok\r\n");
+    } else if state.condstore {
         out.extend(format!("* OK [HIGHESTMODSEQ {}] ok\r\n", state.mod_seq).bytes());
     }
     if let Some(known) = up.split("(QRESYNC (").nth(1) {
@@ -510,6 +558,13 @@ fn examine(state: &State, path: &str, up: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// Keeps the highest numbers that the limit allows, and gives the end that says so.
+fn cut_short(found: &mut Vec<u32>, limit: Option<usize>) -> Option<String> {
+    let limit = limit.filter(|limit| found.len() > *limit)?;
+    found.drain(..found.len() - limit);
+    Some(format!("OK [MESSAGELIMIT {limit} {}] done", found[0]))
 }
 
 fn within(folder: &MadeFolder, set: &str) -> Vec<u32> {

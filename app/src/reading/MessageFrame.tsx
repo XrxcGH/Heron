@@ -9,7 +9,8 @@ export type Find = {
   show: number | null;
   /** Changes with each step, so that the same place can be shown again. */
   go: number;
-  onFound(count: number): void;
+  /** Null when the message could not be searched. */
+  onFound(count: number | null): void;
 };
 
 /** A key that was pressed in a frame, as if it was pressed here, so that the rest of the app does not need to know about frames. */
@@ -127,9 +128,9 @@ export function MessageFrame({ frames, raw, id: stored, title, askPictures, onSi
   useLayoutEffect(() => {
     if (spot && frame.current) bringIntoView(frame.current, spot.at);
   }, [spot]);
-  // There is nothing to find in a message that cannot be shown.
+  // A message that cannot be shown cannot be searched.
   useEffect(() => {
-    if (shown === 'failed') find?.onFound(0);
+    if (shown === 'failed') find?.onFound(null);
   }, [shown, find?.words]);
 
   useEffect(() => onInside?.(shown && shown !== 'failed' ? shown.inside : []), [shown]);

@@ -33,7 +33,8 @@ addEventListener('keydown', (event) => {
   // As in keys.ts: a keyboard for another alphabet gives the letter of the place of the key.
   const other = /[^\x00-\x7f]/.test(event.key) && !/\p{Script=Latin}/u.test(event.key);
   const letter = (other ? event.code.replace('Key', '') : event.key).toLowerCase();
-  const key = letter === 'f' ? 'find' : zooms[event.key];
+  // A French keyboard needs Shift for 0, so its place counts when the key itself is no other zoom key.
+  const key = letter === 'f' ? 'find' : (zooms[event.key] ?? (event.code === 'Digit0' ? 'actual' : undefined));
   if (!key) return;
   event.preventDefault();
   tell({ key });
@@ -69,11 +70,17 @@ const search = (words, show) => {
   }
   const pattern = words.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
   const found = pattern ? [...text.matchAll(new RegExp(pattern, 'giu'))].slice(0, 1000) : [];
+  // The matches come in order, so one walk over the pieces finds where each one starts and ends.
+  let reached = 0;
+  const pieceAt = (index) => {
+    while (reached + 1 < pieces.length && pieces[reached + 1][0] <= index) reached++;
+    return pieces[reached];
+  };
   const ranges = found.map((match) => {
     const range = document.createRange();
-    const [first, from] = pieces.findLast(([start]) => start <= match.index);
+    const [first, from] = pieceAt(match.index);
     const end = match.index + match[0].length;
-    const [last, to] = pieces.findLast(([start]) => start < end);
+    const [last, to] = pieceAt(end - 1);
     range.setStart(from, match.index - first);
     range.setEnd(to, end - last);
     return range;

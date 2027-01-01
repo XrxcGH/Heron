@@ -112,10 +112,10 @@ let step = 'start the app';
 const FIRST_START = 600;
 // A test that hangs has failed.
 const deadline = setTimeout(() => {
-  console.error(`Stopped after three minutes, at: ${step}.`);
+  console.error(`Stopped after four minutes, at: ${step}.`);
   heron.kill();
   process.exit(1);
-}, 180_000);
+}, 240_000);
 try {
   browser = await until('the app', () => chromium.connectOverCDP(`http://127.0.0.1:${debugPort}`).catch(() => null), FIRST_START);
   const page = await until('the window', () => browser.contexts()[0]?.pages().find((p) => p.url().startsWith('http://tauri.localhost')), FIRST_START);
@@ -331,6 +331,7 @@ try {
       [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
       [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int length);
       [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+      [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
       [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr a, IntPtr b);'
       [void][Test.Win]::EnumWindows({ param($window) $process = 0; $title = New-Object Text.StringBuilder 99
         [void][Test.Win]::GetWindowThreadProcessId($window, [ref]$process); [void][Test.Win]::GetWindowText($window, $title, 99)
@@ -395,6 +396,25 @@ try {
   await until('the window to hide', () => !shows());
   assert.equal(await words(), false, 'Heron said twice that it keeps running');
   await startAgain();
+  step = 'close a maximized window that is minimized';
+  // In the folder of the test, so that the window of the person's own Heron stays where it is.
+  const savedMaximized = () => {
+    try {
+      return JSON.parse(readFileSync(join(mail, '.window-state.json'), 'utf8')).main.maximized;
+    } catch {
+      return undefined;
+    }
+  };
+  send(0x112, 0xf030);
+  await until('the maximized window to be saved', () => savedMaximized() === true);
+  send(0x112, 0xf020);
+  await until('the window to be minimized', () => theWindow('[Console]::WriteLine([Test.Win]::IsIconic($window))') === 'True');
+  close();
+  await until('the window to hide', () => !shows());
+  assert.equal(savedMaximized(), true, 'a minimized window was saved as not maximized');
+  await startAgain();
+  send(0x112, 0xf120);
+  await until('the restored window to be saved', () => savedMaximized() === false);
   step = 'close the window while the page is busy';
   await ask(() => {
     localStorage.setItem('heron.settings', JSON.stringify({ trayExplained: false, startupOffered: true }));

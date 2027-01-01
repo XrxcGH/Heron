@@ -68,6 +68,8 @@ pub struct Storage {
 const MOST_MARKED: usize = 32;
 
 const TEST_FOLDER: &str = "HERON_TEST_FOLDER";
+/// A setting of a database that is an older copy. Its folder of attachments can hold files of newer mail.
+const KEEP_FILES: &str = "keep files";
 
 /// What Heron calls its entries in Windows.
 pub fn name() -> &'static str {
@@ -89,6 +91,16 @@ pub fn opened_folder(data: &Path) -> PathBuf {
 
 fn own_folder(data: &Path) -> PathBuf {
     env::var_os(TEST_FOLDER).map_or_else(|| data.to_path_buf(), PathBuf::from)
+}
+
+/// The file that keeps the size and place of the window. A name alone is in the app's own folder, and a test has a
+/// whole path in its folder.
+pub fn window_file() -> String {
+    let name = tauri_plugin_window_state::DEFAULT_FILENAME;
+    env::var_os(TEST_FOLDER).map_or_else(
+        || name.into(),
+        |folder| Path::new(&folder).join(name).to_string_lossy().into_owned(),
+    )
 }
 
 /// The test of the finished app sets HERON_TEST_FOLDER, so that it never touches real mail or the real key.
@@ -160,7 +172,10 @@ impl Storage {
         let stored = work(&mut store);
         let new = store.as_ref().filter(|_| !was_open);
         if let Some(new) = new {
-            let keep = !new.aside.is_empty() || !new.copies.is_empty() || new.older;
+            let keep = !new.aside.is_empty()
+                || !new.copies.is_empty()
+                || new.older
+                || !matches!(new.setting(KEEP_FILES), Ok(None));
             self.keep_files.store(keep, Ordering::Relaxed);
         }
         let opened = new.is_some();
@@ -180,6 +195,11 @@ impl Storage {
 
     fn aside_told(&self) {
         if let Some(store) = self.store().as_mut() {
+            // Written first, because after this the database no longer says that it is an older copy.
+            // shortcut: its folder then keeps every leftover for good. Delete those older than the copy when space matters.
+            if store.older && store.set_setting(KEEP_FILES, "1").is_err() {
+                return;
+            }
             // After an error, the next start says it again.
             let _ = store.aside_was_told();
         }
@@ -414,10 +434,14 @@ pub(crate) mod tests {
                     flagged: false,
                     answered: false,
                 };
+                let gmail = store
+                    .accounts()?
+                    .iter()
+                    .any(|one| one.id == account && one.kind == "gmail");
                 let arrived = Arrived {
                     account,
                     received: number.into(),
-                    gmail: None,
+                    gmail: gmail.then_some((number.into(), number.into())),
                     uid_validity: Some(7),
                     place,
                 };
@@ -566,6 +590,36 @@ pub(crate) mod tests {
         let mail = storage(dir.path(), &keys);
         assert!(matches!(mail.open(), Stored::Aside { older: true, .. }));
         assert!(mail.keep_files.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_files_of_newer_mail_stay_at_every_later_start() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), Keys::default());
+        let mail = storage(dir.path(), &keys);
+        assert_eq!(mail.open(), Stored::Ready);
+        let (row, _, boxes) = account(&mail, "ana@example.com", &[("INBOX", Some("inbox"))]);
+        let raw = "Message-ID: <f@example.com>\r\nContent-Type: application/pdf; name=a.pdf\r\n\r\nPDF";
+        add(&mail, row, boxes[0], 1, raw);
+        let files = files_below(dir.path());
+        let used = files
+            .iter()
+            .find(|file| file.file_name().is_some_and(|name| name.len() == 32))
+            .unwrap();
+        // As a file of a message that the older copy does not know.
+        let newer = used.with_file_name("0".repeat(32));
+        fs::write(&newer, "x").unwrap();
+        drop(mail);
+        fs::rename(dir.path().join("heron.db"), dir.path().join("heron.db.before-upgrade")).unwrap();
+        let mail = storage(dir.path(), &keys);
+        assert!(matches!(mail.open(), Stored::Aside { older: true, .. }));
+        mail.aside_told();
+        drop(mail);
+        for _ in 0..2 {
+            let mail = storage(dir.path(), &keys);
+            assert_eq!(mail.open(), Stored::Ready);
+            mail.remove_leftovers();
+            assert!(newer.exists());
+        }
     }
 
     fn files_below(dir: &Path) -> Vec<PathBuf> {

@@ -48,6 +48,10 @@ export function MessageList(props: Props) {
   const height = rowHeight(density, wide ? 1 : show.preview ? 3 : 2, textSize);
   const selected = selectedId === null ? -1 : list.indexOf(selectedId);
 
+  /** Where the selected row was last. When it goes, the arrow keys go on to its neighbors and not to the top. */
+  const place = useRef({ list, id: selectedId, at: selected });
+  if (selected >= 0) place.current = { list, id: selectedId, at: selected };
+
   const virtual = useVirtualizer({
     count: total,
     getScrollElement: () => scroller.current,
@@ -113,9 +117,11 @@ export function MessageList(props: Props) {
     }
     const page = Math.max(1, Math.floor((scroller.current?.clientHeight ?? height) / height) - 1);
     const from = wanted.current ?? selected;
+    const lost = from < 0 && place.current.list === list && place.current.id === selectedId ? place.current.at : -1;
     const target = {
-      ArrowDown: from + 1,
-      ArrowUp: from < 0 ? 0 : from - 1,
+      // The row that moved into its place is the next one.
+      ArrowDown: lost < 0 ? from + 1 : lost,
+      ArrowUp: from < 0 ? Math.max(lost - 1, 0) : from - 1,
       PageDown: Math.max(from, 0) + page,
       PageUp: from - page,
       Home: 0,

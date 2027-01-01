@@ -29,7 +29,7 @@ export class ErrorScreen extends Component<Props, { failed: boolean }> {
         <div role="alertdialog" aria-labelledby="crash-title" aria-describedby="crash-words">
           <h1 id="crash-title">Heron ran into a problem</h1>
           <div id="crash-words">
-            <p>Your mail is safe. Nothing was deleted.</p>
+            <p>Heron has not changed any mail on your mail server.</p>
             <p>Choose Reload to go on. If this screen comes back, {stop ? 'choose Quit Heron, and then start Heron again' : 'close this page and open it again'}.</p>
           </div>
           <div className="dialog-buttons">

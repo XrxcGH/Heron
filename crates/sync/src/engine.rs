@@ -89,6 +89,10 @@ struct Folder {
     gone: Vec<u32>,
     /// To download.
     wanted: Vec<u32>,
+    /// Of those, the ones that did not arrive when a connection ended. Each is asked for alone.
+    lost: Vec<u32>,
+    /// And the ones that were refused, or that were alone when it ended. Each is asked for alone, after all else.
+    suspect: Vec<u32>,
 }
 
 /// `None` if a folder was numbered again between the passes.
@@ -111,6 +115,10 @@ async fn passes<H: Host>(
 
     let mut listed = imap.folders().await?;
     listed.retain(|folder| folder.opens);
+    // Elsewhere than at Gmail, such a folder holds second copies, and what is only there shows in no list.
+    if !imap.offers().gmail {
+        listed.retain(|folder| folder.role != Some(Role::All));
+    }
     // Gmail with All Mail, where every message is there, in Spam, or in Trash.
     let all_mail = gmail && listed.iter().any(|folder| folder.role == Some(Role::All));
     // A list without these is not the whole list, and mail in folders that are missing is removed.
@@ -196,39 +204,70 @@ async fn passes<H: Host>(
         // The newest first.
         folder.wanted.sort_unstable_by(|a, b| b.cmp(a));
         folder.wanted.dedup();
+        let tries = |uid: &u32| {
+            let found = refused.binary_search_by_key(uid, |one| one.server_uid);
+            found.ok().map(|at| refused[at].tries)
+        };
+        folder.lost = folder
+            .wanted
+            .iter()
+            .copied()
+            .filter(|uid| tries(uid) == Some(0))
+            .collect();
+        let failed = |uid: &u32| tries(uid).is_some_and(|tries| tries > 0);
+        folder.suspect = folder.wanted.iter().copied().filter(failed).collect();
+        folder.wanted.retain(|uid| tries(uid).is_none());
     }
-    report.total = plan.iter().map(|folder| folder.wanted.len()).sum();
+    let count = |folder: &Folder| folder.wanted.len() + folder.lost.len() + folder.suspect.len();
+    report.total = plan.iter().map(count).sum();
     report.progress();
     let start = Instant::now();
-    'download: for folder in &plan {
-        if folder.wanted.is_empty() {
+    // The groups of each folder, then its lost ones, each alone. The suspects of all folders come last, so that one that
+    // ends the connection holds up nothing else.
+    let first = plan.iter().flat_map(|folder| {
+        let groups = folder.wanted.chunks(GROUP).map(move |group| (folder, group, false));
+        groups.chain(folder.lost.chunks(1).map(move |one| (folder, one, true)))
+    });
+    let last = plan
+        .iter()
+        .flat_map(|folder| folder.suspect.chunks(1).map(move |one| (folder, one, true)));
+    let (mut opened, mut closed) = (None, vec![]);
+    for (folder, group, alone) in first.chain(last) {
+        if closed.contains(&folder.id) {
+            report.done += group.len();
             continue;
         }
-        match imap.open(&folder.path, None).await {
-            // What moved there cannot be found now.
-            Err(ImapError::Rejected) => {
-                hold = true;
-                report.done += folder.wanted.len();
-                continue;
+        if opened != Some(folder.id) {
+            report.flush();
+            match imap.open(&folder.path, None).await {
+                // What moved there cannot be found now.
+                Err(ImapError::Rejected) => {
+                    hold = true;
+                    closed.push(folder.id);
+                    opened = None;
+                    report.done += group.len();
+                    continue;
+                }
+                Ok(open) if open.uid_validity != folder.uid_validity => return Ok(None),
+                open => drop(open?),
             }
-            Ok(open) if open.uid_validity != folder.uid_validity => return Ok(None),
-            open => drop(open?),
+            opened = Some(folder.id);
         }
-        for group in folder.wanted.chunks(GROUP) {
-            if report.done > 0 && start.elapsed() >= limit {
-                // What is left may be a message that moved.
-                (seen.more, hold) = (true, true);
-                break 'download;
-            }
-            download(host, imap, account, gmail, all_mail, folder, group, &mut report).await?;
+        if report.done > 0 && start.elapsed() >= limit {
+            // What is left may be a message that moved.
+            (seen.more, hold) = (true, true);
+            break;
         }
-        report.flush();
+        download(host, imap, account, gmail, all_mail, folder, group, alone, &mut report).await?;
     }
+    report.flush();
 
     // Third pass.
     let mut refused_in = vec![];
     for folder in &plan {
-        let refused = refused(host, folder)?;
+        let mut refused = refused(host, folder)?;
+        // One that has left the server never comes, so it holds nothing up.
+        refused.retain(|one| folder.server.binary_search(&one.server_uid).is_ok());
         hold |= refused.iter().any(|one| one.tries < PATIENT);
         refused_in.push(!refused.is_empty());
     }
@@ -248,7 +287,8 @@ async fn passes<H: Host>(
     }
     if !hold {
         for (folder, refused) in plan.iter().zip(refused_in) {
-            // A refused message may be one that was here under another number.
+            // A refused message may be one that was here under another number. Then this is the only copy that can be read,
+            // so what was deleted in the meantime stays too, until the message arrives or leaves the server.
             while !refused && host.with(|store| store.finish_renumbering(folder.id, FINISH))? > 0 {
                 report.lists = true;
             }
@@ -309,7 +349,10 @@ async fn look<H: Host>(
     let mut mod_seq = open.mod_seq;
     if have.iter().any(on_server) {
         let since = folder.mod_seq.filter(|_| folder.uid_validity == Some(uid_validity));
+        // A server that stops counting changes, or counts from lower again, cannot say what changed.
+        let back = since.is_some_and(|old| open.mod_seq.is_none_or(|now| now < old));
         let asked = match (open.since, since) {
+            _ if back => imap.states().await,
             (Some(since), _) => Ok(since.changes),
             (None, Some(old)) if imap.offers().condstore => match open.mod_seq == Some(old) {
                 true => Ok(Changes::default()),
@@ -355,6 +398,8 @@ async fn look<H: Host>(
         server,
         gone,
         wanted,
+        lost: vec![],
+        suspect: vec![],
     };
     Ok(Some((found, open.exists, open.mod_seq)))
 }
@@ -383,7 +428,7 @@ fn apply<H: Host>(
     })
 }
 
-/// Loads these messages, and stores each one as it arrives.
+/// Loads these messages, and stores each one as it arrives. With `alone`, it is one that was lost or refused before.
 #[allow(clippy::too_many_arguments)]
 async fn download<H: Host>(
     host: &H,
@@ -393,10 +438,15 @@ async fn download<H: Host>(
     labelled: bool,
     folder: &Folder,
     group: &[u32],
+    alone: bool,
     report: &mut Report<'_, H>,
 ) -> Result<(), SyncError> {
     let done = report.done;
-    let details = imap.details(group).await?;
+    let mut arrived_here = BTreeSet::new();
+    let details = match imap.details(group).await {
+        Ok(details) => details,
+        Err(error) => return Err(ended(host, folder, group, &arrived_here, alone, error)),
+    };
     let got: BTreeMap<u32, Detail> = details.got.into_iter().map(|one| (one.uid, one)).collect();
     let uids: Vec<u32> = group.iter().copied().filter(|uid| got.contains_key(uid)).collect();
     let (id, uid_validity) = (folder.id, folder.uid_validity);
@@ -431,6 +481,7 @@ async fn download<H: Host>(
             });
             match stored {
                 Ok(conversations) => {
+                    arrived_here.insert(uid);
                     report.changed(conversations);
                     report.done += 1;
                     report.tick();
@@ -446,7 +497,19 @@ async fn download<H: Host>(
     if let Some(error) = failed {
         return Err(error);
     }
-    let loaded = loaded?;
+    let loaded = match loaded {
+        Ok(loaded) => loaded,
+        Err(error) => return Err(ended(host, folder, group, &arrived_here, alone, error)),
+    };
+    // One that was remembered and is too large never comes, so it must not hold anything up.
+    if alone && !loaded.too_large.is_empty() {
+        host.with(|store| {
+            let have = store.known_numbers(id, uid_validity)?;
+            let mut never = loaded.too_large.clone();
+            never.retain(|uid| have.binary_search(uid).is_err());
+            store.remove_numbers(id, uid_validity, &never)
+        })?;
+    }
     let time = now();
     let not_sent = [details.refused, details.missing, loaded.refused, loaded.missing].concat();
     if !not_sent.is_empty() {
@@ -461,6 +524,30 @@ async fn download<H: Host>(
     report.done = done + group.len();
     report.tick();
     Ok(())
+}
+
+/// The connection ended while `group` was loaded, and one of these messages may be why. Those of a group that did not
+/// arrive are asked for alone next. One that was alone counts as refused, so that it waits, and then holds nothing up.
+fn ended<H: Host>(
+    host: &H,
+    folder: &Folder,
+    group: &[u32],
+    arrived: &BTreeSet<u32>,
+    alone: bool,
+    error: ImapError,
+) -> SyncError {
+    if !matches!(error, ImapError::Lost | ImapError::Server(CheckError::TooSlow)) {
+        return error.into();
+    }
+    let left: Vec<u32> = group.iter().copied().filter(|uid| !arrived.contains(uid)).collect();
+    let (id, uid_validity, time) = (folder.id, folder.uid_validity, now());
+    let stored = host.with(|store| match alone {
+        true => left
+            .iter()
+            .try_for_each(|&uid| store.add_refused(id, uid_validity, uid, time)),
+        false => store.add_lost(id, uid_validity, &left, time),
+    });
+    stored.err().unwrap_or_else(|| error.into())
 }
 
 fn refused<H: Host>(host: &H, folder: &Folder) -> Result<Vec<Refused>, SyncError> {

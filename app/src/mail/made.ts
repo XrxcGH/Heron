@@ -8,7 +8,7 @@ export const mailAccount = (part: Partial<MailAccount> = {}): MailAccount => ({
   address: 'ana@example.com',
   others: [],
   state: { is: 'ready' },
-  lastSync: null,
+  lastSync: Date.UTC(2026, 0, 5, 12),
   ...part,
 });
 
@@ -35,6 +35,7 @@ export const storedMessage = (part: Partial<StoredMessage> = {}): StoredMessage 
   read: true,
   preview: 'Hello',
   damaged: false,
+  cutOff: false,
   attachments: [],
   ...part,
 });
