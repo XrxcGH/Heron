@@ -59,7 +59,10 @@ async fn everything_is_read_and_only_reading_commands_arrive() {
 
         let mut bodies = vec![];
         let messages = imap
-            .messages(&numbers, |uid, body| bodies.push((uid, body.to_vec())))
+            .messages(&numbers, |uid, body| {
+                bodies.push((uid, body.to_vec()));
+                true
+            })
             .await
             .unwrap();
         assert_eq!(messages, Messages::default());
@@ -149,6 +152,7 @@ async fn read_all(server: &MadeUp) -> Result<(Vec<u32>, Details, Vec<u32>), Imap
         .messages(&numbers, |uid, body| {
             assert_eq!(body, Mail::new(uid).body);
             bodies.push(uid);
+            true
         })
         .await?;
     assert_eq!(messages, Messages::default());
@@ -251,7 +255,13 @@ async fn a_refused_message_is_found_and_the_rest_arrives() {
     assert_eq!((details.got.len(), details.missing.len()), (58, 0));
     assert_eq!(details.refused, [40, 90]);
     let mut count = 0;
-    let messages = imap.messages(&numbers, |_, _| count += 1).await.unwrap();
+    let messages = imap
+        .messages(&numbers, |_, _| {
+            count += 1;
+            true
+        })
+        .await
+        .unwrap();
     assert_eq!((count, messages.refused, messages.missing.len()), (58, vec![40, 90], 0));
     // It is not refused forever.
     server.state().refused.clear();
@@ -298,8 +308,35 @@ async fn replies_read_only_in_part_are_noticed() {
         let details = imap.details(&[2, 4, 6, 8, 99]).await.unwrap();
         assert_eq!(details.got.iter().map(|d| d.uid).collect::<Vec<_>>(), [2, 8]);
         assert_eq!(details.missing, [4, 6, 99]);
-        let messages = imap.messages(&[2, 6], |uid, _| assert_eq!(uid, 2)).await.unwrap();
+        let messages = imap.messages(&[2, 6], |uid, _| uid == 2).await.unwrap();
         assert_eq!(messages.missing, [6]);
+    }
+}
+
+#[tokio::test]
+async fn nothing_more_is_loaded_after_take_says_stop() {
+    let server = MadeUp::start(Made::gmail(60)).await;
+    let mut imap = opened(&server).await;
+    let numbers = imap.numbers().await.unwrap();
+    let mut count = 0;
+    let stopped = imap.messages(&numbers, |_, _| {
+        count += 1;
+        false
+    });
+    assert_eq!(stopped.await, Err(ImapError::Lost));
+    assert_eq!(count, 1);
+    assert_eq!(imap.numbers().await, Err(ImapError::Lost));
+}
+
+#[tokio::test]
+async fn a_wait_that_is_stopped_leaves_the_connection_good() {
+    for idle in [true, false] {
+        let mut made = Made::gmail(3);
+        made.idle = idle;
+        let server = MadeUp::start(made).await;
+        let mut imap = opened(&server).await;
+        assert_eq!(imap.wait_until(async {}).await, Ok(false));
+        assert_eq!(imap.numbers().await.map(|all| all.len()), Ok(3));
     }
 }
 
@@ -310,7 +347,13 @@ async fn a_message_that_is_too_large_is_not_loaded() {
     let server = MadeUp::start(made).await;
     let mut imap = opened(&server).await;
     let mut got = vec![];
-    let messages = imap.messages(&[2, 4, 6], |uid, _| got.push(uid)).await.unwrap();
+    let messages = imap
+        .messages(&[2, 4, 6], |uid, _| {
+            got.push(uid);
+            true
+        })
+        .await
+        .unwrap();
     assert_eq!((got, messages.too_large), (vec![2, 6], vec![4]));
     let bodies = server
         .state()

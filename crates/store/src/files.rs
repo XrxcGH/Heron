@@ -47,6 +47,16 @@ pub enum MailError {
     Database(#[from] rusqlite::Error),
 }
 
+impl MailError {
+    pub fn is_disk_full(&self) -> bool {
+        match self {
+            MailError::File(error) => error.kind() == io::ErrorKind::StorageFull,
+            MailError::Database(error) => error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull),
+            _ => false,
+        }
+    }
+}
+
 /// Where a message is, and its state there.
 #[derive(Debug, Clone, Copy)]
 pub struct Place {

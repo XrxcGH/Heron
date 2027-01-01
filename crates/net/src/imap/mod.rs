@@ -27,7 +27,8 @@ use base64::{prelude::BASE64_STANDARD, Engine};
 use read::{Fetch, Source};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::RangeInclusive,
+    future::{pending, Future},
+    ops::{ControlFlow, RangeInclusive},
     time::Duration,
 };
 use tokio::{
@@ -87,11 +88,26 @@ impl ImapError {
 
 /// How certificates are checked.
 #[derive(Clone)]
-pub struct Connector(pub(crate) TlsConnector);
+pub struct Connector {
+    tls: TlsConnector,
+    round: Duration,
+}
+
+impl Connector {
+    fn new(tls: TlsConnector) -> Connector {
+        Connector { tls, round: ROUND }
+    }
+
+    /// For tests, which cannot wait a whole round.
+    #[cfg(any(test, feature = "made-up-server"))]
+    pub fn with_round(self, round: Duration) -> Connector {
+        Connector { round, ..self }
+    }
+}
 
 impl Default for Connector {
     fn default() -> Self {
-        Connector(web::tls().into())
+        Connector::new(web::tls().into())
     }
 }
 
@@ -219,7 +235,7 @@ impl Imap {
             return Err(CheckError::Characters.into());
         }
         let work = async {
-            let mut wire = connect_with(server, Kind::Imap, &connector.0).await?;
+            let mut wire = connect_with(server, Kind::Imap, &connector.tls).await?;
             sign_in(&mut wire, name, auth).await?;
             Ok::<_, ImapError>(wire.into_stream())
         };
@@ -232,7 +248,7 @@ impl Imap {
             tag: 0,
             broken: false,
             news: false,
-            round: ROUND,
+            round: connector.round,
         };
         let mut words = BTreeSet::new();
         imap.command("CAPABILITY", |reply| {
@@ -283,7 +299,7 @@ impl Imap {
         };
         let path = path.replace('\\', "\\\\").replace('"', "\\\"");
         let gmail = self.offers.gmail;
-        let (mut validity, mut mod_seq, mut exists, mut since) = (None, None, 0, Since::default());
+        let (mut validity, mut mod_seq, mut exists, mut since) = (None, None, None, Since::default());
         self.command(&format!("EXAMINE \"{path}\"{how}"), |reply| {
             if reply.starts_with(b"OK [CLOSED]") {
                 // What came before was about the folder that was open until now.
@@ -293,7 +309,7 @@ impl Imap {
             } else if let Some(value) = read::code(reply, "HIGHESTMODSEQ") {
                 mod_seq = Some(value);
             } else if let Some(count) = read::exists(reply) {
-                exists = count;
+                exists = Some(count);
             } else if let Some(gone) = read::vanished(reply) {
                 match gone {
                     Some(gone) if since.gone.len() + gone.len() <= MOST_MESSAGES => since.gone.extend(gone),
@@ -307,6 +323,8 @@ impl Imap {
         // What EXISTS said here is the state of the folder, and not news.
         self.news = false;
         let uid_validity = validity.ok_or(CheckError::Unexpected)?;
+        // Without it, a folder with mail could look empty.
+        let exists = exists.ok_or(CheckError::Unexpected)?;
         let counts = known.is_some_and(|k| k.uid_validity == uid_validity && k.mod_seq > 0);
         Ok(Opened {
             uid_validity,
@@ -375,12 +393,12 @@ impl Imap {
         let (refused, missing) = self
             .groups(uids, GROUP, &items, |uid, fetch| {
                 let (Some(received), Some(size), Some(flags)) = (fetch.date, fetch.size, fetch.flags) else {
-                    return false;
+                    return ControlFlow::Continue(false);
                 };
                 let gmail = match (gmail, fetch.id, fetch.thread, fetch.labels) {
                     (false, ..) => None,
                     (true, Some(id), Some(thread), Some(labels)) => Some(Gmail { id, thread, labels }),
-                    (true, ..) => return false,
+                    (true, ..) => return ControlFlow::Continue(false),
                 };
                 let detail = Detail {
                     uid,
@@ -390,7 +408,7 @@ impl Imap {
                     gmail,
                 };
                 got.insert(uid, detail);
-                true
+                ControlFlow::Continue(true)
             })
             .await?;
         Ok(Details {
@@ -401,11 +419,17 @@ impl Imap {
     }
 
     /// Whole messages, each given to `take` as soon as it arrives. The groups are asked for in the order of `uids`.
-    pub async fn messages(&mut self, uids: &[u32], mut take: impl FnMut(u32, &[u8])) -> Result<Messages, ImapError> {
+    /// If `take` returns false, nothing more is loaded, the result is an error, and the connection is of no use any
+    /// more.
+    pub async fn messages(
+        &mut self,
+        uids: &[u32],
+        mut take: impl FnMut(u32, &[u8]) -> bool,
+    ) -> Result<Messages, ImapError> {
         let mut sizes = BTreeMap::new();
         let (mut refused, mut missing) = self
             .groups(uids, GROUP, "UID RFC822.SIZE", |uid, fetch| {
-                fetch.size.map(|size| sizes.insert(uid, size)).is_some()
+                ControlFlow::Continue(fetch.size.map(|size| sizes.insert(uid, size)).is_some())
             })
             .await?;
         let fits = |uid: &u32| sizes.get(uid).is_some_and(|size| *size <= MOST_MESSAGE);
@@ -416,8 +440,10 @@ impl Imap {
             .collect();
         let wanted: Vec<u32> = uids.iter().filter(|uid| fits(uid)).copied().collect();
         let (more_refused, more_missing) = self
-            .groups(&wanted, BODY_GROUP, "UID BODY.PEEK[]", |uid, fetch| {
-                fetch.body.map(|body| take(uid, &body)).is_some()
+            .groups(&wanted, BODY_GROUP, "UID BODY.PEEK[]", |uid, fetch| match fetch.body {
+                Some(body) if take(uid, &body) => ControlFlow::Continue(true),
+                Some(_) => ControlFlow::Break(()),
+                None => ControlFlow::Continue(false),
             })
             .await?;
         refused.extend(more_refused);
@@ -436,7 +462,7 @@ impl Imap {
         uids: &[u32],
         most: usize,
         items: &str,
-        mut take: impl FnMut(u32, Fetch) -> bool,
+        mut take: impl FnMut(u32, Fetch) -> ControlFlow<(), bool>,
     ) -> Result<(Vec<u32>, Vec<u32>), ImapError> {
         let mut parts: Vec<Vec<u32>> = uids.chunks(most).rev().map(<[u32]>::to_vec).collect();
         let (mut got, mut refused) = (BTreeSet::new(), vec![]);
@@ -449,15 +475,16 @@ impl Imap {
             }
             let command = format!("UID FETCH {} ({items})", ranges(&part));
             let result = self
-                .command(&command, |reply| {
+                .command_until(&command, |reply| {
                     let Some(Some(fetch)) = read::fetch(reply) else {
-                        return;
+                        return ControlFlow::Continue(());
                     };
                     if let Some(uid) = fetch.uid {
-                        if part.binary_search(&uid).is_ok() && !got.contains(&uid) && take(uid, fetch) {
+                        if part.binary_search(&uid).is_ok() && !got.contains(&uid) && take(uid, fetch)? {
                             got.insert(uid);
                         }
                     }
+                    ControlFlow::Continue(())
                 })
                 .await;
             match result {
@@ -484,19 +511,30 @@ impl Imap {
     /// Waits one round, less than a minute, for the server to mention a change in the open folder. Call it again and
     /// again.
     pub async fn wait(&mut self) -> Result<bool, ImapError> {
+        self.wait_until(pending()).await
+    }
+
+    /// Like [`Imap::wait`], and ends early when `stop` does. The connection stays good, which it would not if the
+    /// future of `wait` were dropped.
+    pub async fn wait_until(&mut self, stop: impl Future<Output = ()>) -> Result<bool, ImapError> {
         if !self.news && self.offers.idle {
-            self.idle().await?;
+            self.idle(stop).await?;
         } else if !self.news {
-            sleep(self.round).await;
-            let mut flags = false;
-            self.command("NOOP", |reply| flags |= read::fetch(reply).is_some())
-                .await?;
-            self.news |= flags;
+            let round = self.round;
+            tokio::select! {
+                () = stop => {}
+                () = sleep(round) => {
+                    let mut flags = false;
+                    self.command("NOOP", |reply| flags |= read::fetch(reply).is_some())
+                        .await?;
+                    self.news |= flags;
+                }
+            }
         }
         Ok(std::mem::take(&mut self.news))
     }
 
-    async fn idle(&mut self) -> Result<(), ImapError> {
+    async fn idle(&mut self, stop: impl Future<Output = ()>) -> Result<(), ImapError> {
         let tag = self.send("IDLE").await?;
         loop {
             let reply = self.stream.response().await?;
@@ -507,9 +545,14 @@ impl Imap {
             self.note(reply)?;
         }
         let end = Instant::now() + self.round;
+        tokio::pin!(stop);
         while !self.news {
             // Waiting for the first byte can be given up without losing any of the reply.
-            match timeout_at(end, self.stream.fill_buf()).await {
+            let first = tokio::select! {
+                () = &mut stop => break,
+                first = timeout_at(end, self.stream.fill_buf()) => first,
+            };
+            match first {
                 Err(_) => break,
                 Ok(Ok(bytes)) if !bytes.is_empty() => {}
                 Ok(_) => return Err(ImapError::Lost),
@@ -521,8 +564,11 @@ impl Imap {
         }
         self.write("DONE").await?;
         let mut flags = false;
-        self.finish(tag, MOST_BYTES, |reply| flags |= read::fetch(reply).is_some())
-            .await?;
+        self.finish(tag, MOST_BYTES, |reply| {
+            flags |= read::fetch(reply).is_some();
+            ControlFlow::Continue(())
+        })
+        .await?;
         self.news |= flags;
         Ok(())
     }
@@ -537,7 +583,20 @@ impl Imap {
     }
 
     /// Runs one command, and gives every reply to `on`, without its `* `.
-    async fn command(&mut self, command: &str, on: impl FnMut(&[u8])) -> Result<(), ImapError> {
+    async fn command(&mut self, command: &str, mut on: impl FnMut(&[u8])) -> Result<(), ImapError> {
+        self.command_until(command, |reply| {
+            on(reply);
+            ControlFlow::Continue(())
+        })
+        .await
+    }
+
+    /// Like `command`, and gives the connection up when `on` says so.
+    async fn command_until(
+        &mut self,
+        command: &str,
+        on: impl FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> Result<(), ImapError> {
         // Messages are handed on as they arrive. Everything else is kept, so it has a limit.
         let most = match command.contains("BODY.PEEK[]") {
             true => usize::MAX,
@@ -574,7 +633,12 @@ impl Imap {
             .map_err(|_| ImapError::Lost)
     }
 
-    async fn finish(&mut self, tag: u32, most: usize, mut on: impl FnMut(&[u8])) -> Result<(), ImapError> {
+    async fn finish(
+        &mut self,
+        tag: u32,
+        most: usize,
+        mut on: impl FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> Result<(), ImapError> {
         let tag = format!("h{tag} ");
         let mut bytes = 0usize;
         for _ in 0..2 * MOST_MESSAGES {
@@ -588,7 +652,10 @@ impl Imap {
                     return Err(trouble(why).unwrap_or(ImapError::Lost));
                 }
                 self.news |= read::mentions(reply);
-                on(reply);
+                if on(reply).is_break() {
+                    // The rest of the answer is still on the way, so `broken` stays.
+                    return Err(ImapError::Lost);
+                }
             } else if let Some(end) = reply.strip_prefix(tag.as_bytes()) {
                 self.broken = false;
                 return match end.split(|b| *b == b' ').next() {

@@ -1771,6 +1771,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "heron-sync"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "getrandom 0.4.4",
+ "heron-core",
+ "heron-net",
+ "heron-store",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

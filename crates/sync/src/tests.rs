@@ -1,0 +1,685 @@
+use crate::*;
+use heron_net::imap::{
+    made_up::{MadeUp, Mail, State as Made, ALL_MAIL, NAME, PASSWORD, TOKEN},
+    MOST_MESSAGE,
+};
+use heron_net::setup::CheckError;
+use heron_store::{Folder, MemoryKeys, Secret, View};
+use std::collections::BTreeSet;
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    future::{poll_fn, Future},
+    io,
+    pin::pin,
+    task::Poll,
+};
+use tokio::time::sleep;
+
+const TRASH: &str = "[Gmail]/Trash";
+
+struct TestHost {
+    _dir: tempfile::TempDir,
+    store: RefCell<Store>,
+    events: RefCell<Vec<Event>>,
+    /// After this many more calls, the disk is full.
+    room: Cell<Option<usize>>,
+    /// Signs in as with Google, with a token that is too old at first.
+    token: bool,
+    sign_ins: Cell<usize>,
+}
+
+impl Host for TestHost {
+    fn with<T>(&self, mut work: impl FnMut(&mut Store) -> Result<T, MailError>) -> Result<T, SyncError> {
+        match self.room.get() {
+            Some(0) => return Err(MailError::File(io::ErrorKind::StorageFull.into()).into()),
+            room => self.room.set(room.map(|left| left - 1)),
+        }
+        Ok(work(&mut self.store.borrow_mut())?)
+    }
+
+    async fn sign_in(&self, fresh: bool) -> Result<Credential, ImapError> {
+        self.sign_ins.set(self.sign_ins.get() + 1);
+        let secret = |text: &str| Zeroizing::new(text.to_string());
+        Ok(match (self.token, fresh) {
+            (false, _) => Credential::Password(secret(PASSWORD)),
+            (true, false) => Credential::Token(secret("old-token")),
+            (true, true) => Credential::Token(secret(TOKEN)),
+        })
+    }
+
+    fn event(&self, event: Event) {
+        self.events.borrow_mut().push(event);
+    }
+}
+
+/// A stored message, as the window sees it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Seen {
+    raw: Vec<u8>,
+    uid: String,
+    read: bool,
+    starred: bool,
+    /// The views that show its conversation.
+    views: Vec<String>,
+}
+
+const VIEWS: [Folder; 6] = [
+    Folder::Inbox,
+    Folder::Drafts,
+    Folder::Sent,
+    Folder::Archive,
+    Folder::Spam,
+    Folder::Trash,
+];
+
+impl TestHost {
+    fn new(gmail: bool) -> TestHost {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let mut store = Store::open(dir.path(), &keys).unwrap();
+        let kind = if gmail { "gmail" } else { "imap" };
+        let secret = Secret::new(b"made-up".to_vec());
+        store.add_account("Studio", NAME, kind, "{}", &keys, &secret).unwrap();
+        TestHost {
+            _dir: dir,
+            store: RefCell::new(store),
+            events: RefCell::default(),
+            room: Cell::new(None),
+            token: false,
+            sign_ins: Cell::new(0),
+        }
+    }
+
+    fn id(&self) -> i64 {
+        self.store.borrow().accounts().unwrap()[0].id
+    }
+
+    fn mail(&self) -> Vec<Seen> {
+        let store = self.store.borrow();
+        let mut all: BTreeMap<String, Seen> = BTreeMap::new();
+        for folder in VIEWS {
+            let view = View {
+                account: None,
+                folder: folder.clone(),
+            };
+            for row in store.list(&view, 0, 1000, &[]).unwrap().rows {
+                let conversation = store.conversation(&row.id, &folder).unwrap().unwrap();
+                for message in conversation.messages {
+                    let id = store.message_id(&message.id).unwrap();
+                    let seen = all.entry(message.id.clone()).or_insert_with(|| Seen {
+                        raw: store.original(id).unwrap_or_default(),
+                        uid: message.id,
+                        read: message.read,
+                        starred: message.starred,
+                        views: vec![],
+                    });
+                    seen.views.push(format!("{folder:?}"));
+                }
+            }
+        }
+        let mut all: Vec<Seen> = all.into_values().collect();
+        all.sort();
+        all
+    }
+
+    /// The same for any store, without the ids that each one makes for itself.
+    fn content(&self) -> Vec<(Vec<u8>, bool, bool, Vec<String>)> {
+        let mail = self.mail().into_iter();
+        mail.map(|one| (one.raw, one.read, one.starred, one.views)).collect()
+    }
+
+    /// The message that the server had as number `uid` at first.
+    fn message(&self, uid: u32) -> Option<Seen> {
+        self.mail().into_iter().find(|one| one.raw == Mail::new(uid).body)
+    }
+
+    fn mod_seq(&self, path: &str) -> Option<u64> {
+        let folders = self.store.borrow().folders(self.id()).unwrap();
+        folders.into_iter().find(|one| one.path == path).unwrap().mod_seq
+    }
+
+    fn mod_seqs(&self) -> Vec<Option<u64>> {
+        let folders = self.store.borrow().folders(self.id()).unwrap();
+        folders.into_iter().map(|one| one.mod_seq).collect()
+    }
+
+    fn folder(&self, path: &str) -> i64 {
+        let folders = self.store.borrow().folders(self.id()).unwrap();
+        folders.into_iter().find(|one| one.path == path).unwrap().id
+    }
+}
+
+struct Rig {
+    server: MadeUp,
+    host: TestHost,
+    connector: Connector,
+    account: Account,
+}
+
+impl Rig {
+    async fn new(made: Made) -> Rig {
+        let host = TestHost::new(made.gmail);
+        let server = MadeUp::start(made).await;
+        let account = Account {
+            id: host.id(),
+            server: server.server(),
+            name: NAME.into(),
+        };
+        Rig {
+            connector: server.connector().with_round(Duration::from_millis(100)),
+            server,
+            host,
+            account,
+        }
+    }
+
+    async fn sync(&self) -> Result<(), SyncError> {
+        sync_once(&self.host, &self.connector, &self.account).await
+    }
+
+    /// With a store that has nothing yet.
+    fn forget(&mut self, gmail: bool) {
+        self.host = TestHost::new(gmail);
+        self.account.id = self.host.id();
+    }
+
+    /// Everything that a person could see on the server.
+    fn on_server(&self) -> String {
+        let state = self.server.state();
+        format!("{:?} {}", state.folders, state.mod_seq)
+    }
+
+    /// The commands that loaded texts since the last call.
+    fn loaded(&self) -> Vec<String> {
+        let commands = std::mem::take(&mut self.server.state().commands);
+        commands.into_iter().filter(|one| one.contains("BODY")).collect()
+    }
+}
+
+/// QRESYNC, CONDSTORE, and neither.
+fn kinds(count: u32) -> [Made; 3] {
+    let mut all = [Made::gmail(count), Made::gmail(count), Made::gmail(count)];
+    all[0].qresync = true;
+    all[2].condstore = false;
+    all
+}
+
+#[tokio::test]
+async fn a_second_sync_downloads_nothing_and_the_server_is_only_read() {
+    let mut servers = kinds(12).to_vec();
+    servers.push(Made::plain(12));
+    for made in servers {
+        let rig = Rig::new(made).await;
+        let before = rig.on_server();
+        rig.sync().await.unwrap();
+        let mail = rig.host.mail();
+        assert_eq!(mail.len(), 12);
+        for uid in (1..=12).map(|n| n * 2) {
+            assert!(rig.host.message(uid).is_some(), "{uid}");
+        }
+        let events = rig.host.events.take();
+        assert!(events.contains(&Event::Progress { done: 12, total: 12 }), "{events:?}");
+        assert!(events
+            .iter()
+            .any(|one| matches!(one, Event::Changed { lists: true, .. })));
+        assert!(rig.host.store.borrow().accounts().unwrap()[0].last_sync.is_some());
+
+        rig.sync().await.unwrap();
+        assert_eq!(rig.host.events.take(), []);
+        assert_eq!(rig.host.mail(), mail);
+        for command in &rig.server.state().commands {
+            let starts = [
+                "CAPABILITY",
+                "AUTHENTICATE PLAIN",
+                "ENABLE QRESYNC",
+                "LIST ",
+                "EXAMINE ",
+                "UID SEARCH ALL",
+                "UID FETCH ",
+            ];
+            assert!(starts.iter().any(|start| command.starts_with(start)), "{command}");
+        }
+        assert_eq!(rig.on_server(), before);
+        assert!(!rig.loaded().is_empty());
+        rig.sync().await.unwrap();
+        assert_eq!(rig.loaded(), [""; 0]);
+    }
+}
+
+#[tokio::test]
+async fn a_cut_at_any_place_loses_nothing_and_stores_nothing_twice() {
+    let mut rig = Rig::new(Made::gmail(8)).await;
+    rig.sync().await.unwrap();
+    let whole = rig.host.content();
+    assert_eq!(whole.len(), 8);
+    let mut cuts = 0;
+    for at in (0..).step_by(173) {
+        rig.forget(true);
+        rig.server.state().cut = Some(at);
+        let first = rig.sync().await;
+        // Still there, so the whole exchange is shorter.
+        if rig.server.state().cut.take().is_some() {
+            first.unwrap();
+            break;
+        }
+        if let Err(error) = first {
+            assert!(
+                matches!(error, SyncError::Imap(error) if error.retries()),
+                "cut at {at}: {error}"
+            );
+        }
+        rig.sync().await.unwrap();
+        assert_eq!(rig.host.content(), whole, "cut at {at}");
+        cuts += 1;
+    }
+    assert!(cuts > 10, "{cuts}");
+}
+
+#[tokio::test]
+async fn changes_made_elsewhere_arrive_without_loading_anything_again() {
+    for made in kinds(10) {
+        let rig = Rig::new(made).await;
+        rig.sync().await.unwrap();
+        rig.loaded();
+        rig.host.events.take();
+        let kept = rig.host.message(10).unwrap();
+        rig.server.change(ALL_MAIL, 4, |mail| mail.flags.push("\\Seen".into()));
+        rig.server.change(ALL_MAIL, 6, |mail| {
+            mail.labels = vec!["\"\\\\Inbox\"".into(), "Work".into()];
+        });
+        rig.server.delete(ALL_MAIL, 8);
+        let new = rig.server.arrive(ALL_MAIL);
+        rig.sync().await.unwrap();
+
+        assert_eq!(rig.loaded(), [format!("UID FETCH {new} (UID BODY.PEEK[])")]);
+        assert_eq!(rig.host.mail().len(), 10);
+        assert!(rig.host.message(4).unwrap().read);
+        assert!(rig.host.message(8).is_none());
+        assert!(rig.host.message(new).is_some());
+        assert_eq!(rig.host.message(10).unwrap(), kept);
+        let store = rig.host.store.borrow();
+        let account = store.accounts().unwrap().remove(0).uid;
+        let labels: Vec<String> = store
+            .other_folders(&account)
+            .unwrap()
+            .into_iter()
+            .map(|one| one.name)
+            .collect();
+        assert_eq!(labels, ["Trip \"plans\"", "Work"]);
+        // Only the conversations of the four messages.
+        let events = rig.host.events.borrow();
+        let named: BTreeSet<&String> = events
+            .iter()
+            .filter_map(|one| match one {
+                Event::Changed { conversations, .. } => Some(conversations),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!((1..=3).contains(&named.len()), "{events:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_message_moved_to_trash_keeps_its_id() {
+    for made in kinds(4) {
+        let rig = Rig::new(made).await;
+        rig.sync().await.unwrap();
+        let before = rig.host.message(4).unwrap();
+        rig.server.move_mail(ALL_MAIL, 4, TRASH);
+        rig.sync().await.unwrap();
+        let after = rig.host.message(4).unwrap();
+        assert_eq!(after.uid, before.uid);
+        assert!(after.views.contains(&"Trash".to_string()), "{after:?}");
+        assert_eq!(rig.host.mail().len(), 4);
+    }
+}
+
+#[tokio::test]
+async fn a_renumbered_folder_keeps_ids_wherever_the_connection_is_cut() {
+    for (made, path) in [(Made::gmail(6), ALL_MAIL), (Made::plain(6), "INBOX")] {
+        let rig = Rig::new(made).await;
+        rig.sync().await.unwrap();
+        let before = rig.host.mail();
+        assert_eq!(before.len(), 6);
+        for at in (0..).step_by(251) {
+            rig.server.renumber(path);
+            rig.server.state().cut = Some(at);
+            let first = rig.sync().await;
+            let cut = rig.server.state().cut.take().is_none();
+            if cut {
+                rig.sync().await.unwrap();
+            } else {
+                first.unwrap();
+            }
+            assert_eq!(rig.host.mail(), before, "cut at {at}");
+            if !cut {
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn hiding_all_mail_and_showing_it_again_keeps_ids() {
+    let rig = Rig::new(Made::gmail(4)).await;
+    rig.sync().await.unwrap();
+    let before: Vec<String> = rig.host.mail().into_iter().map(|one| one.uid).collect();
+
+    let folders = rig.server.state().folders.clone();
+    let mut hidden = folders.clone();
+    let all = hidden.remove(2);
+    hidden[0].mail = all.mail;
+    rig.server.state().folders = hidden;
+    rig.sync().await.unwrap();
+    let mail = rig.host.mail();
+    assert_eq!(mail.iter().map(|one| one.uid.clone()).collect::<Vec<_>>(), before);
+    assert!(mail.iter().all(|one| one.views == ["Inbox"]), "{mail:?}");
+
+    rig.server.state().folders = folders;
+    rig.sync().await.unwrap();
+    let after: Vec<String> = rig.host.mail().into_iter().map(|one| one.uid).collect();
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn a_list_without_an_inbox_changes_nothing() {
+    for made in [Made::gmail(3), Made::plain(3)] {
+        let rig = Rig::new(made).await;
+        rig.sync().await.unwrap();
+        let mail = rig.host.mail();
+        rig.server
+            .state()
+            .folders
+            .retain(|one| one.path != "INBOX" && one.path != ALL_MAIL);
+        let error = rig.sync().await.unwrap_err();
+        assert_eq!(
+            error.problem(),
+            Problem::Server(ImapError::Server(CheckError::Unexpected))
+        );
+        assert_eq!(rig.host.mail(), mail);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_message_arrives_later_and_one_always_refused_holds_nothing_up() {
+    let mut made = Made::gmail(10);
+    made.refused = [4].into();
+    let rig = Rig::new(made).await;
+    rig.sync().await.unwrap();
+    assert_eq!(rig.host.mail().len(), 9);
+    rig.server.state().refused.clear();
+    rig.sync().await.unwrap();
+    assert_eq!(rig.host.mail().len(), 10);
+
+    let mut made = Made::gmail(10);
+    made.refused = [4].into();
+    let rig = Rig::new(made).await;
+    rig.sync().await.unwrap();
+    rig.sync().await.unwrap();
+    rig.loaded();
+    // Not due again yet, and it may be one that moved, so nothing is removed.
+    rig.server.delete(ALL_MAIL, 6);
+    rig.sync().await.unwrap();
+    assert_eq!(rig.loaded(), [""; 0]);
+    assert_eq!(rig.host.mail().len(), 9);
+    // After the third time, it no longer holds anything up.
+    let folder = rig.host.folder(ALL_MAIL);
+    rig.host.store.borrow_mut().add_refused(folder, 7, 4, 0).unwrap();
+    rig.sync().await.unwrap();
+    assert_eq!(rig.host.mail().len(), 8);
+}
+
+#[tokio::test]
+async fn numbers_that_are_missing_from_the_list_remove_nothing() {
+    for made in [Made::gmail(4), Made::plain(4)] {
+        let rig = Rig::new(made).await;
+        rig.sync().await.unwrap();
+        let mail = rig.host.mail();
+        rig.server.state().answers = vec![("UID SEARCH ALL", "* SEARCH 2\r\n".into())];
+        rig.sync().await.unwrap();
+        assert_eq!(rig.host.mail(), mail);
+    }
+}
+
+#[tokio::test]
+async fn a_long_download_pauses_and_removes_nothing_until_it_is_done() {
+    let rig = Rig::new(Made::gmail(4)).await;
+    rig.sync().await.unwrap();
+    let before = rig.host.message(4).unwrap();
+    rig.server.move_mail(ALL_MAIL, 4, TRASH);
+    let new = rig.server.arrive(ALL_MAIL);
+    let once = || async {
+        let mut imap = crate::engine::connect(&rig.host, &rig.connector, &rig.account).await?;
+        crate::engine::sync(&rig.host, &mut imap, &rig.account, Duration::ZERO).await
+    };
+    // All Mail comes before Trash.
+    assert!(once().await.unwrap().more);
+    assert!(rig.host.message(new).is_some());
+    assert_eq!(rig.host.message(4).unwrap(), before);
+    assert!(!once().await.unwrap().more);
+    let after = rig.host.message(4).unwrap();
+    assert_eq!(after.uid, before.uid);
+    assert!(after.views.contains(&"Trash".to_string()), "{after:?}");
+}
+
+#[tokio::test]
+async fn a_reply_read_only_in_part_is_asked_for_again() {
+    for made in kinds(6).into_iter().take(2) {
+        let rig = Rig::new(made).await;
+        rig.sync().await.unwrap();
+        let mod_seq = rig.host.mod_seq(ALL_MAIL);
+        rig.server.change(ALL_MAIL, 4, |mail| mail.flags.push("\\Seen".into()));
+        let new = rig.server.arrive(ALL_MAIL);
+        rig.server.state().partial = [4, new].into();
+        rig.sync().await.unwrap();
+        assert_eq!(rig.host.mod_seq(ALL_MAIL), mod_seq);
+        assert!(!rig.host.message(4).unwrap().read);
+        assert!(rig.host.message(new).is_none());
+
+        rig.server.state().partial.clear();
+        rig.sync().await.unwrap();
+        assert!(rig.host.message(4).unwrap().read);
+        assert!(rig.host.message(new).is_some());
+    }
+}
+
+#[tokio::test]
+async fn a_message_that_is_too_large_is_skipped() {
+    let mut made = Made::gmail(4);
+    made.folder(ALL_MAIL).mail.get_mut(&4).unwrap().size = Some(MOST_MESSAGE + 1);
+    let rig = Rig::new(made).await;
+    rig.sync().await.unwrap();
+    rig.sync().await.unwrap();
+    assert_eq!(rig.host.mail().len(), 3);
+    let folder = rig.host.folder(ALL_MAIL);
+    assert_eq!(rig.host.store.borrow().refused(folder, 7).unwrap(), []);
+}
+
+#[tokio::test]
+async fn a_damaged_message_comes_back() {
+    let rig = Rig::new(Made::gmail(4)).await;
+    rig.sync().await.unwrap();
+    let before = rig.host.message(4).unwrap();
+    let id = rig.host.store.borrow().message_id(&before.uid).unwrap();
+    assert!(rig.host.store.borrow_mut().mark_damaged(id).unwrap());
+    rig.loaded();
+    rig.sync().await.unwrap();
+    assert_eq!(rig.loaded(), ["UID FETCH 4 (UID BODY.PEEK[])"]);
+    assert_eq!(rig.host.message(4).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_full_disk_loses_nothing() {
+    let mut rig = Rig::new(Made::gmail(6)).await;
+    rig.sync().await.unwrap();
+    let whole = rig.host.content();
+    for room in (0..).step_by(3) {
+        rig.forget(true);
+        rig.host.room.set(Some(room));
+        let first = rig.sync().await;
+        if rig.host.room.take() != Some(0) {
+            first.unwrap();
+            break;
+        }
+        if let Err(error) = first {
+            assert_eq!(error.problem(), Problem::DiskFull, "{room}");
+        }
+        // Where the next sync starts is stored only after every message.
+        if rig.host.mail().len() < 6 {
+            assert!(rig.host.mod_seqs().iter().all(Option::is_none), "{room}");
+        }
+        rig.sync().await.unwrap();
+        assert_eq!(rig.host.content(), whole, "{room}");
+    }
+}
+
+/// Drops the future after it was polled this many times.
+async fn stopped<F: Future>(future: F, mut polls: usize) -> Option<F::Output> {
+    let mut future = pin!(future);
+    poll_fn(|context| {
+        if polls == 0 {
+            return Poll::Ready(None);
+        }
+        polls -= 1;
+        future.as_mut().poll(context).map(Some)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_sync_that_is_stopped_at_any_place_continues() {
+    let rig = Rig::new(Made::gmail(8)).await;
+    for polls in 1.. {
+        if let Some(done) = stopped(rig.sync(), polls).await {
+            done.unwrap();
+            break;
+        }
+    }
+    let mail = rig.host.mail();
+    assert_eq!(mail.len(), 8);
+    for uid in (1..=8).map(|n| n * 2) {
+        assert!(rig.host.message(uid).is_some(), "{uid}");
+    }
+
+    rig.server.move_mail(ALL_MAIL, 4, TRASH);
+    rig.server.delete(ALL_MAIL, 6);
+    rig.server.renumber(ALL_MAIL);
+    for polls in 1.. {
+        if let Some(done) = stopped(rig.sync(), polls).await {
+            done.unwrap();
+            break;
+        }
+    }
+    let after = rig.host.mail();
+    assert_eq!(after.len(), 7);
+    for one in &after {
+        assert!(
+            mail.iter().any(|old| old.uid == one.uid && old.raw == one.raw),
+            "{one:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_old_token_is_renewed_once() {
+    let mut rig = Rig::new(Made::gmail(1)).await;
+    rig.host.token = true;
+    rig.sync().await.unwrap();
+    assert_eq!(rig.host.sign_ins.get(), 2);
+    assert_eq!(rig.host.mail().len(), 1);
+}
+
+#[tokio::test]
+async fn a_daily_limit_ends_the_sync() {
+    let mut made = Made::gmail(2);
+    made.over_limit = true;
+    let rig = Rig::new(made).await;
+    let error = rig.sync().await.unwrap_err();
+    assert_eq!(error.problem(), Problem::Server(ImapError::Limit));
+    rig.server.state().over_limit = false;
+    rig.sync().await.unwrap();
+    assert_eq!(rig.host.mail().len(), 2);
+}
+
+async fn until(mut done: impl FnMut() -> bool) {
+    while !done() {
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Runs the watch beside `script`, which must end first.
+async fn watching(rig: &Rig, check: &Notify, script: impl Future<Output = ()>) {
+    let watch = watch(&rig.host, &rig.connector, &rig.account, check);
+    let both = async {
+        tokio::select! {
+            () = watch => panic!("the watch ended"),
+            () = script => {}
+        }
+    };
+    timeout(Duration::from_secs(60), both).await.unwrap();
+}
+
+#[tokio::test]
+async fn new_mail_arrives_with_and_without_idle() {
+    for idle in [true, false] {
+        let mut made = Made::gmail(2);
+        made.idle = idle;
+        let rig = Rig::new(made).await;
+        let check = Notify::new();
+        let well = |rig: &Rig| rig.host.events.borrow().contains(&Event::State(None));
+        watching(&rig, &check, async {
+            until(|| well(&rig)).await;
+            rig.server.arrive(ALL_MAIL);
+            until(|| rig.host.mail().len() == 3).await;
+            // Asked for, which does not cost a new sign-in.
+            rig.host.events.take();
+            check.notify_one();
+            until(|| well(&rig)).await;
+            assert_eq!(rig.host.sign_ins.get(), 1);
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn after_a_daily_limit_the_watch_waits_until_asked() {
+    let mut made = Made::gmail(2);
+    made.over_limit = true;
+    let rig = Rig::new(made).await;
+    let check = Notify::new();
+    let limit = Event::State(Some(Problem::Server(ImapError::Limit)));
+    watching(&rig, &check, async {
+        until(|| rig.host.events.borrow().contains(&limit)).await;
+        rig.server.state().over_limit = false;
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(rig.host.sign_ins.get(), 1);
+        check.notify_one();
+        until(|| rig.host.mail().len() == 2).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_watch_ends_when_the_account_is_removed() {
+    let rig = Rig::new(Made::gmail(2)).await;
+    let check = Notify::new();
+    let watch = watch(&rig.host, &rig.connector, &rig.account, &check);
+    let remove = async {
+        until(|| rig.host.events.borrow().contains(&Event::State(None))).await;
+        let mut store = rig.host.store.borrow_mut();
+        let uid = store.accounts().unwrap().remove(0).uid;
+        store.begin_removing(&uid).unwrap();
+        check.notify_one();
+    };
+    let both = async { tokio::join!(watch, remove) };
+    timeout(Duration::from_secs(60), both).await.unwrap();
+}
+
+#[test]
+fn waits_are_spread_and_never_longer() {
+    for _ in 0..100 {
+        let wait = spread(FIRST);
+        assert!(wait >= FIRST / 2 && wait <= FIRST, "{wait:?}");
+    }
+}
