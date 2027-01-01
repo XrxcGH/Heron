@@ -74,6 +74,9 @@
   .reading-title .reading-subject.whole {
     white-space: normal;
   }
+  .reading-account {
+    max-width: 50%;
+  }
 }
 /* Here the actions take two rows. They go below the edge before the message does. */
 @container message (max-width: 26em) {

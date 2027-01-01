@@ -54,7 +54,7 @@ function standIn(document_) {
       if (command === 'mail_accounts') {
         if (mail?.accounts === 'fails') throw new Error('made up');
         if (!mail) return [];
-        const others = [{ id: 'long', name: 'Receipts'.repeat(20) }, ...Array.from({ length: 200 }, (_, n) => ({ id: `f${n}`, name: `Folder ${n}` }))];
+        const others = [{ id: 'long', name: `${'Receipts'.repeat(20)}.old` }, ...Array.from({ length: 200 }, (_, n) => ({ id: `f${n}`, name: `Folder ${n}` }))];
         const state = mail.state ?? { is: 'ready' };
         return [
           { id: '1', name: 'Studio', address: 'ana@example.com', others, state, lastSync: null },

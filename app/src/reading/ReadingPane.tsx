@@ -81,7 +81,7 @@ export function ReadingPane({ account, conversation, unreadIds, frames, askPictu
           <span className="tile" style={account.style} aria-hidden="true">
             {account.letter}
           </span>
-          <span className="reading-account-name">{account.name}</span>
+          <span className="reading-account-name cut" title={account.name}>{account.name}</span>
         </p>
       </div>
       <div className="reading-scroll" tabIndex={0} role="region" aria-label="Conversation" data-ui-ok="scroll-in-scroll: in a very short pane, the subject and buttons scroll away too" onScroll={onScroll} onWheel={start} onKeyDown={start} onPointerDown={start}>
