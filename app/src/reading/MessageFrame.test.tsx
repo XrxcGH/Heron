@@ -115,6 +115,16 @@ describe('a message in its frame', () => {
     window.removeEventListener('keydown', listen);
   });
 
+  it('takes the key of 0 on a French keyboard as 0, and a zoom key in its place as what it is', async () => {
+    const keys: string[] = [];
+    const listen = (event: KeyboardEvent) => event.ctrlKey && keys.push(event.key);
+    window.addEventListener('keydown', listen);
+    const press = (key: string) => `dispatchEvent(new KeyboardEvent("keydown", { key: "${key}", code: "Digit0", ctrlKey: true }));`;
+    await draw(made(`<script>addEventListener("load", () => { ${press('\\u00e0')} ${press('=')} })</script>`));
+    await waitFor(() => expect(keys).toEqual(['0', '+']));
+    window.removeEventListener('keydown', listen);
+  });
+
   it('passes on the keys of zoom', async () => {
     await draw(made('<button>Text</button>'));
     await waitFor(() => expect(frame()?.offsetHeight).toBeGreaterThan(10));
