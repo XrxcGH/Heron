@@ -347,8 +347,13 @@ fn accounts(storage: &Storage, syncing: &Syncing) -> Result<Vec<MailAccount>, ()
         let mut found = vec![];
         for account in store.accounts()?.into_iter().filter(|account| !account.removing) {
             let mut others = store.other_folders(&account.uid)?;
-            // The labels of Gmail are stored as people read them, and a path as its server writes it.
-            if account.kind != "gmail" {
+            // The labels of Gmail with All Mail are stored as people read them, and a path as its server writes it.
+            let labels = account.kind == "gmail"
+                && store
+                    .folders(account.id)?
+                    .iter()
+                    .any(|folder| folder.role.as_deref() == Some("all"));
+            if !labels {
                 others.iter_mut().for_each(|one| one.name = utf7(&one.name));
                 others.sort_by_cached_key(|one| one.name.to_lowercase());
             }
@@ -636,6 +641,43 @@ mod tests {
             .map(|one| &one["name"])
             .collect();
         assert_eq!(names, ["A & B", "Gr\u{f6}\u{df}e", "Zoo"]);
+    }
+
+    #[test]
+    fn gmail_without_all_mail_has_paths_and_with_it_labels() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), Keys::default());
+        let mail = storage(dir.path(), &keys);
+        assert_eq!(mail.open(), Opened::Ready);
+        let row = mail
+            .with(|store, keys| {
+                let secret = heron_store::Secret::new(vec![1]);
+                store.add_account("Studio", "sam@example.com", "gmail", "{}", keys, &secret)?;
+                let row = store.accounts()?[0].id;
+                store.set_folders(row, &[("INBOX", Some("inbox")), ("Gr&APYA3w-e", None)])?;
+                Ok(row)
+            })
+            .unwrap();
+        let names = || {
+            let listed = to_value(accounts(&mail, &Syncing::default()).unwrap()).unwrap();
+            let others = listed[0]["others"].as_array().unwrap().clone();
+            others.into_iter().map(|one| one["name"].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(), ["Gr\u{f6}\u{df}e"]);
+        // A label is stored decoded, so what looks like the coded form is the name itself.
+        mail.with(|store, _| store.set_folders(row, &[("All", Some("all"))]))
+            .unwrap();
+        let all = mail
+            .with(|store, _| {
+                let folder = store.folders(row)?.into_iter().find(|folder| folder.path == "All");
+                let folder = folder.unwrap().id;
+                store.set_uid_validity(folder, 7)?;
+                Ok(folder)
+            })
+            .unwrap();
+        add(&mail, row, all, 1, NOTE);
+        mail.with(|store, _| store.set_labels(all, 7, &[(1, vec!["A &- B".into()])]).map(drop))
+            .unwrap();
+        assert_eq!(names(), ["A &- B"]);
     }
 
     #[test]

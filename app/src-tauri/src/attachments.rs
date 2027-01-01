@@ -73,16 +73,15 @@ fn risk(name: &str) -> Risk {
         | "gif" | "bmp" | "tif" | "tiff" | "webp" | "heic" | "avif" | "mp3" | "wav" | "m4a" | "flac" | "ogg"
         | "opus" | "mp4" | "mov" | "avi" | "mkv" | "webm" | "docx" | "dotx" | "xlsx" | "xltx" | "pptx" | "potx"
         | "ppsx" | "odt" | "ods" | "odp" | "zip" | "epub" => Risk::Open,
-        "exe" | "com" | "scr" | "pif" | "cpl" | "dll" | "jar" | "msc" | "gadget" | "application" | "appref-ms" => {
-            Risk::Never("a program")
-        }
+        "exe" | "com" | "scr" | "pif" | "cpl" | "dll" | "jar" | "jnlp" | "msc" | "gadget" | "application"
+        | "appref-ms" | "mde" | "accde" | "accdr" => Risk::Never("a program"),
         "bat" | "cmd" | "ps1" | "psm1" | "psd1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "ws" | "hta"
-        | "py" | "pyw" | "rb" | "pl" | "sh" | "chm" => Risk::Never("a script"),
+        | "py" | "pyw" | "pyc" | "pyz" | "pyzw" | "rb" | "pl" | "sh" | "chm" => Risk::Never("a script"),
         "lnk" | "url" | "website" | "scf" | "library-ms" | "search-ms" | "settingcontent-ms" => {
             Risk::Never("a shortcut")
         }
-        "msi" | "msp" | "mst" | "msix" | "msixbundle" | "appx" | "appxbundle" | "appinstaller" | "diagcab" | "xll"
-        | "wll" | "xla" | "xlam" | "ppam" => Risk::Never("an installer or add-in"),
+        "msi" | "msp" | "mst" | "msix" | "msixbundle" | "appx" | "appxbundle" | "appinstaller" | "diagcab" | "msu"
+        | "vsto" | "xll" | "wll" | "xla" | "xlam" | "ppa" | "ppam" => Risk::Never("an installer or add-in"),
         "reg" | "inf" => Risk::Never("a file that changes Windows settings"),
         "iso" | "img" | "vhd" | "vhdx" => Risk::Ask("a disk image"),
         "htm" | "html" | "xht" | "xhtml" | "mht" | "mhtml" | "shtml" | "svg" | "svgz" => {
@@ -180,8 +179,10 @@ fn copy(temp: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     };
     let path = own.join(name);
     fs::write(&path, bytes)?;
-    if let Err(error) = mark(&path) {
-        // Without the mark, it must not open.
+    // Read-only, so that an editor asks where to save, because the copy goes away. The mark comes first, because a
+    // read-only file takes none.
+    if let Err(error) = mark(&path).and_then(|()| set_read_only(&path, true)) {
+        // Without both, it must not open.
         let _ = fs::remove_file(&path);
         return Err(error);
     }
@@ -192,8 +193,34 @@ fn copy(temp: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
 pub fn clean(temp: &Path) {
     let Ok(entries) = fs::read_dir(temp) else { return };
     for entry in entries.flatten() {
-        let _ = fs::remove_dir_all(entry.path()).or_else(|_| fs::remove_file(entry.path()));
+        let path = entry.path();
+        let inside = fs::read_dir(&path).map_or_else(
+            |_| vec![path.clone()],
+            |files| files.flatten().map(|file| file.path()).collect(),
+        );
+        // Windows does not delete a read-only file.
+        let read_only: Vec<PathBuf> = inside
+            .into_iter()
+            .filter(|file| fs::metadata(file).is_ok_and(|file| file.permissions().readonly()))
+            .collect();
+        for file in &read_only {
+            let _ = set_read_only(file, false);
+        }
+        if fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path)).is_err() {
+            // One that stays is read-only again.
+            for file in &read_only {
+                let _ = set_read_only(file, true);
+            }
+        }
     }
+}
+
+// Heron runs on Windows, where this changes only the read-only attribute.
+#[allow(clippy::permissions_set_readonly_false)]
+fn set_read_only(path: &Path, read_only: bool) -> io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_readonly(read_only);
+    fs::set_permissions(path, permissions)
 }
 
 /// An attachment with its safe name, and its bytes if they are still here.
@@ -364,7 +391,25 @@ mod tests {
         for name in ["a.pdf", "A.PDF", "photo.jpeg", "sheet.xlsx", "all.zip"] {
             assert_eq!(risk(name), Risk::Open, "{name}");
         }
-        for name in ["a.exe", "a.pdf.EXE", "a.ps1", "a.js", "a.lnk", "a.msi", "a.reg"] {
+        for name in [
+            "a.exe",
+            "a.pdf.EXE",
+            "a.ps1",
+            "a.js",
+            "a.lnk",
+            "a.msi",
+            "a.reg",
+            "a.pyz",
+            "a.pyzw",
+            "a.pyc",
+            "a.jnlp",
+            "a.vsto",
+            "a.msu",
+            "a.ppa",
+            "a.mde",
+            "a.accde",
+            "a.accdr",
+        ] {
             assert!(matches!(risk(name), Risk::Never(_)), "{name}");
         }
         for name in [
@@ -433,6 +478,19 @@ mod tests {
         let mut stream = path.into_os_string();
         stream.push(":Zone.Identifier");
         assert_eq!(fs::read_to_string(stream).unwrap(), "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+
+    #[test]
+    fn a_copy_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = copy(dir.path(), "plan.txt", b"one").unwrap();
+        let second = copy(dir.path(), "plan.txt", b"two").unwrap();
+        for path in [&first, &second] {
+            assert!(fs::metadata(path).unwrap().permissions().readonly(), "{path:?}");
+        }
+        assert!(fs::write(&first, "changed").is_err() || cfg!(unix));
+        clean(dir.path());
+        assert!(!first.exists() && !second.exists());
     }
 
     #[test]
