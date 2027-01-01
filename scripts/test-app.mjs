@@ -153,7 +153,9 @@ try {
   step = 'add and remove an account';
   /** Whether Windows keeps a password for an account of this test. */
   const keepsSignIn = () => spawnSync('cmdkey', ['/list'], { encoding: 'utf8' }).stdout.includes('Heron test: Sign-in ');
-  await page.getByRole('button', { name: 'Manage accounts' }).click();
+  // The status bar has a button with this name too, as soon as the made-up server cannot be reached.
+  const manage = page.getByRole('main', { name: 'Settings' }).getByRole('button', { name: 'Manage accounts' });
+  await manage.click();
   await page.getByText('No accounts yet.').waitFor();
   assert.ok(!keepsSignIn(), 'Windows has a password from an earlier test');
   // Without the page, which would ask a server first.
@@ -164,7 +166,7 @@ try {
   });
   assert.ok(keepsSignIn(), 'Windows does not have the password');
   await page.getByRole('button', { name: 'Back to settings' }).click();
-  await page.getByRole('button', { name: 'Manage accounts' }).click();
+  await manage.click();
   await page.getByRole('button', { name: 'Edit Studio' }).click();
   await page.getByRole('dialog').getByLabel('Server').first().waitFor();
   assert.equal(await page.getByRole('dialog').getByLabel('Server').first().inputValue(), 'imap.example.com');
