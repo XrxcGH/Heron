@@ -19,6 +19,11 @@ const ACTIONS = ['Reply', 'Reply all', 'Forward', 'Archive'];
 
 /** The sizes of a message, in percent. */
 const ZOOMS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
+/**
+ * Find opens this many of the newest messages, beside those that are open, because each one is loaded with a frame of its own.
+ * shortcut: older closed messages are not searched, and Find says so. Search their stored text when Heron can.
+ */
+const MOST_SEARCHED = 50;
 const ZOOM_KEYS: Record<string, 1 | -1 | 0> = { '+': 1, '=': 1, '-': -1, _: -1, '0': 0 };
 /** Larger or smaller by one step, or back to the ordinary size with 0. */
 const zoomed = (zoom: number, by: 1 | -1 | 0) => (by === 0 ? 100 : (ZOOMS[ZOOMS.indexOf(zoom) + by] ?? zoom));
@@ -95,13 +100,17 @@ export function ReadingPane({ account, also = [], conversation, unreadIds, frame
   useEffect(() => {
     remembered = zoom;
   }, [zoom]);
+  // A screen reader hears the size after it changes, and not when a conversation opens.
+  const [first] = useState(zoom);
+  const resized = useRef(false);
+  resized.current ||= zoom !== first;
 
   // Find
 
   /** What is looked for, and how many steps the person took from the first place. */
   const [find, setFind] = useState<{ words: string; go: number } | null>(null);
   const [asked, setAsked] = useState(0);
-  const [counts, setCounts] = useState<Record<string, number>>({});
+  const [counts, setCounts] = useState<Record<string, number | null>>({});
   /** What gets the focus back. */
   const opener = useRef<Element | null>(null);
   const openFind = () => {
@@ -114,21 +123,30 @@ export function ReadingPane({ account, also = [], conversation, unreadIds, frame
   function closeFind() {
     setFind(null);
     setCounts({});
+    setShut(new Set());
     const back = opener.current;
     (back instanceof HTMLElement && back.isConnected && back !== document.body ? back : scroller.current!).focus({ preventScroll: true });
   }
-  const searched = messages.filter((message) => open.has(message.id));
+  // While something is looked for, closed messages open too, without a change to `open`, so they close again when it ends.
+  /** The messages that the person closed during this search. */
+  const [shut, setShut] = useState(() => new Set<string>());
+  const opened = new Set(open);
+  if (find?.words.trim()) for (const { id } of messages.slice(-MOST_SEARCHED)) if (!shut.has(id)) opened.add(id);
+  const searched = messages.filter((message) => opened.has(message.id));
   const total = searched.reduce((sum, message) => sum + (counts[message.id] ?? 0), 0);
   /** Whether every open message has answered. */
   const counted = searched.every((message) => message.id in counts);
   const current = total && find ? ((find.go % total) + total) % total : 0;
+  // A message that is damaged, cut off, or could not be shown has text that was not looked at.
+  const partly = searched.some((message) => counts[message.id] === null || ('damaged' in message && (message.damaged || message.cutOff)));
+  const none = searched.length < messages.length ? 'No matches in the open messages' : partly ? 'No matches in the text shown' : 'No matches';
   let before = 0;
   const finds = new Map<string, Find | undefined>(
     searched.map((message) => {
       const count = counts[message.id] ?? 0;
       const show = total && current >= before && current < before + count ? current - before : null;
       before += count;
-      const onFound = (found: number) => setCounts((old) => (old[message.id] === found ? old : { ...old, [message.id]: found }));
+      const onFound = (found: number | null) => setCounts((old) => (old[message.id] === found ? old : { ...old, [message.id]: found }));
       return [message.id, find ? { words: find.words, go: find.go, show, onFound } : undefined];
     }),
   );
@@ -144,7 +162,8 @@ export function ReadingPane({ account, also = [], conversation, unreadIds, frame
     };
     // Zoom works with the focus in the pane, and with the pointer over the messages.
     const onZoom = (event: KeyboardEvent) => {
-      const by = ZOOM_KEYS[event.key];
+      // The key of 0 needs Shift on some keyboards, such as a French one, so its place counts too.
+      const by = ZOOM_KEYS[event.key] ?? (event.code === 'Digit0' ? 0 : undefined);
       if (!event.ctrlKey || event.altKey || by === undefined || document.querySelector('dialog[open]')) return;
       if (!pane.contains(event.target as Node) && !scroller.current!.matches(':hover')) return;
       event.preventDefault();
@@ -184,9 +203,16 @@ export function ReadingPane({ account, also = [], conversation, unreadIds, frame
   }
 
   function toggle(id: string) {
-    const next = new Set(open);
-    if (!next.delete(id)) next.add(id);
+    const [next, closed] = [new Set(open), new Set(shut)];
+    if (opened.has(id)) {
+      next.delete(id);
+      closed.add(id);
+    } else {
+      next.add(id);
+      closed.delete(id);
+    }
     setOpen(next);
+    setShut(find ? closed : new Set());
   }
 
   return (
@@ -220,7 +246,7 @@ export function ReadingPane({ account, also = [], conversation, unreadIds, frame
         <FindBar
           words={find.words}
           asked={asked}
-          count={!find.words.trim() || !counted ? '' : total ? `${current + 1} of ${total}` : 'No matches'}
+          count={!find.words.trim() || !counted ? '' : total ? `${current + 1} of ${total}` : none}
           onWords={(words) => {
             setCounts({});
             setFind({ words, go: 0 });
@@ -234,9 +260,9 @@ export function ReadingPane({ account, also = [], conversation, unreadIds, frame
           <article key={message.id} ref={index === messages.length - 1 ? newest : null} className="message">
             <div className="message-top">
               <h4>
-                <button type="button" className="message-head" aria-expanded={open.has(message.id)} onClick={() => toggle(message.id)}>
+                <button type="button" className="message-head" aria-expanded={opened.has(message.id)} onClick={() => toggle(message.id)}>
                   <span className="message-from cut" dir="auto" title={message.from.name || message.from.address}>{message.from.name || message.from.address}</span>
-                  {!open.has(message.id) && <span className="message-peek cut" dir="auto" title={peek(message)}>{peek(message)}</span>}
+                  {!opened.has(message.id) && <span className="message-peek cut" dir="auto" title={peek(message)}>{peek(message)}</span>}
                   <time className="message-date" dateTime={isoDate(message.date)}>
                     {fullDate(message.date)}
                   </time>
@@ -248,7 +274,7 @@ export function ReadingPane({ account, also = [], conversation, unreadIds, frame
                 </Menu>
               )}
             </div>
-            {open.has(message.id) && <Body message={message} frames={frames} files={files} askPictures={askPictures} onSize={goToNewest} zoom={zoom} find={finds.get(message.id)} />}
+            {opened.has(message.id) && <Body message={message} frames={frames} files={files} askPictures={askPictures} onSize={goToNewest} zoom={zoom} find={finds.get(message.id)} />}
           </article>
         ))}
       </div>
@@ -275,6 +301,9 @@ export function ReadingPane({ account, also = [], conversation, unreadIds, frame
           >
             {zoom}%
           </Menu>
+          <span className="sr-only" role="status">
+            {resized.current ? `Zoom ${zoom}%` : ''}
+          </span>
         </div>
       </div>
       {source && <SourceDialog load={source.load} onClose={() => setSource(null)} />}
