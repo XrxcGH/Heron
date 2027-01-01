@@ -2,7 +2,11 @@
 -- `INSERT OR REPLACE` into these tables would not fire them for the replaced row, so writes must use
 -- `ON CONFLICT DO UPDATE`.
 
--- Where each message is, also in a folder that was numbered again, until it is found there or removed.
+-- Which mail shows, also while an account has two sets of places: All Mail beside folders, or old numbers beside new
+-- ones. A message is in a box while any place or label puts it there, and each conversation is there once. A place
+-- from before the numbering counts until the same message is stored again, or is removed.
+
+-- Where each message is, also in a folder that was numbered again.
 CREATE VIEW held (message_id, folder_id, seen, flagged) AS
 SELECT message_id, folder_id, seen, flagged FROM place
 UNION ALL
@@ -27,12 +31,22 @@ SELECT message.conversation_id, message.account_id, '\Archive', message.id, mess
 FROM message JOIN held ON held.message_id = message.id
   JOIN folder ON folder.id = held.folder_id AND folder.role = 'all'
 WHERE NOT EXISTS (SELECT 1 FROM message_label JOIN label ON label.id = message_label.label_id
-  WHERE message_label.message_id = message.id AND label.name IN ('\Inbox', '\Sent', '\Draft'));
+  WHERE message_label.message_id = message.id AND label.name IN ('\Inbox', '\Sent', '\Draft'))
+UNION ALL
+-- With All Mail, the lists read the boxes of the labels. A folder beside it gives no labels, so its places count there
+-- too. An account that left Gmail still has All Mail until the sync at the new server ends.
+SELECT message.conversation_id, message.account_id,
+  CASE folder.role WHEN 'inbox' THEN '\Inbox' WHEN 'sent' THEN '\Sent' WHEN 'drafts' THEN '\Draft' ELSE '\Archive' END,
+  message.id, message.received, message.sent, held.seen = 0
+-- In this order, so that an account without All Mail costs next to nothing here.
+FROM message CROSS JOIN folder AS every ON every.account_id = message.account_id AND every.role = 'all'
+  CROSS JOIN held ON held.message_id = message.id
+  CROSS JOIN folder ON folder.id = held.folder_id AND folder.role IN ('inbox', 'sent', 'drafts', 'archive');
 
 -- What a message has in common with its copies in other accounts. A message without a Message-ID, sender, or date, or
 -- with a second one like it in its own account, has no clear copy and no row here.
 CREATE VIEW copy_key (message_id, copy) AS
-SELECT id, json_array(sent, sender_address, message_id, subject) FROM message AS one
+SELECT id, json_array(sent, sender_address, message_id, subject, preview) FROM message AS one
 WHERE message_id != '' AND sender_address != '' AND sent IS NOT NULL AND NOT EXISTS (SELECT 1 FROM message
   WHERE account_id = one.account_id AND message_id = one.message_id AND sender_address = one.sender_address
     AND sent = one.sent AND subject = one.subject AND id != one.id);
@@ -130,6 +144,20 @@ END;
 CREATE TRIGGER role_relisted AFTER UPDATE OF role ON folder WHEN old.role IS NOT new.role BEGIN
   INSERT INTO relist
   SELECT DISTINCT conversation_id FROM held JOIN message ON message.id = held.message_id WHERE folder_id = new.id;
+END;
+
+-- The folders beside All Mail count in other boxes while it is there. See `boxed`.
+CREATE TRIGGER all_listed AFTER INSERT ON folder WHEN new.role = 'all' BEGIN
+  INSERT INTO relist SELECT DISTINCT conversation_id FROM folder JOIN held ON held.folder_id = folder.id
+    JOIN message ON message.id = held.message_id WHERE folder.account_id = new.account_id;
+END;
+CREATE TRIGGER all_unlisted AFTER DELETE ON folder WHEN old.role = 'all' BEGIN
+  INSERT INTO relist SELECT DISTINCT conversation_id FROM folder JOIN held ON held.folder_id = folder.id
+    JOIN message ON message.id = held.message_id WHERE folder.account_id = old.account_id;
+END;
+CREATE TRIGGER all_relisted AFTER UPDATE OF role ON folder WHEN (old.role IS 'all') != (new.role IS 'all') BEGIN
+  INSERT INTO relist SELECT DISTINCT conversation_id FROM folder JOIN held ON held.folder_id = folder.id
+    JOIN message ON message.id = held.message_id WHERE folder.account_id = new.account_id;
 END;
 
 INSERT INTO relist SELECT id FROM conversation;
