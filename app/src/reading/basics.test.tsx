@@ -6,6 +6,7 @@ import type { MailConversation } from '../mail/source';
 import { render, settle, unmount } from '../test/render';
 import '../shell/shell.css';
 import type { Files } from './files';
+import type { Frames } from './frames';
 import { ReadingPane } from './ReadingPane';
 
 const account = { name: 'Home', letter: 'H', className: 'pattern-1', style: {} };
@@ -14,10 +15,10 @@ const sample = (id: string, body: string, quoted?: string) => ({ id, from: ana, 
 const plans: MailConversation = { id: 'c', accountId: 'a', subject: 'Plans', messages: [sample('1', 'The plan is ready. Plan well.', 'The old plan.'), sample('2', 'No other plan.')] };
 
 /** In a pane with a height, because the reading pane has none of its own. */
-const draw = (conversation: MailConversation, files: Files | null = null) =>
+const draw = (conversation: MailConversation, files: Files | null = null, unreadIds = conversation.messages.map((m) => m.id), frames: Frames | null = null) =>
   render(
     <div style={{ height: 600, display: 'grid' }}>
-      <ReadingPane key={conversation.id} account={account} conversation={conversation} unreadIds={conversation.messages.map((m) => m.id)} frames={null} askPictures={false} files={files} />
+      <ReadingPane key={conversation.id} account={account} conversation={conversation} unreadIds={unreadIds} frames={frames} askPictures={false} files={files} />
     </div>,
   );
 const button = (name: string) => page.getByRole('button', { name, exact: true });
@@ -53,6 +54,58 @@ it('finds in every open message, also in folded quoted text, and gives focus bac
   expect(document.querySelector('.find-bar')).toBeNull();
   expect(document.activeElement).toBe(button('Find in this conversation').element());
   expect(CSS.highlights.get('heron-find')!.size).toBe(0);
+});
+
+const expanded = () => [...document.querySelectorAll('.message-head')].map((head) => head.getAttribute('aria-expanded'));
+const find = async (words: string) => {
+  await button('Find in this conversation').click();
+  await field().fill(words);
+};
+
+it('opens closed messages while something is looked for, and closes them again', async () => {
+  await draw(plans, null, []);
+  expect(expanded()).toEqual(['false', 'true']);
+  await find('plan');
+  await count('1 of 4');
+  expect(expanded()).toEqual(['true', 'true']);
+  await field().fill('');
+  await count('');
+  expect(expanded()).toEqual(['false', 'true']);
+  await field().fill('ready');
+  await count('1 of 1');
+  await button('Close find').click();
+  await vi.waitFor(() => expect(expanded()).toEqual(['false', 'true']));
+});
+
+it('leaves a message closed that the person closes during a search', async () => {
+  await draw(plans, null, []);
+  await find('ready');
+  await count('1 of 1');
+  document.querySelector<HTMLElement>('.message-head')!.click();
+  await count('No matches in the open messages');
+  expect(expanded()).toEqual(['false', 'true']);
+});
+
+it('opens only the newest 50 of a very long conversation, and says so', async () => {
+  const messages = Array.from({ length: 52 }, (_, number) => sample(`${number}`, number === 0 ? 'oldest' : number === 2 ? 'fiftieth' : 'Hello'));
+  await draw({ ...plans, messages }, null, []);
+  await find('fiftieth');
+  await count('1 of 1');
+  expect(expanded().filter((value) => value === 'true')).toHaveLength(50);
+  await field().fill('oldest');
+  await count('No matches in the open messages');
+});
+
+it('says when it could not search all of the text of a message', async () => {
+  for (const [id, more] of [['damaged', { damaged: true }], ['cut', { cutOff: true }]] as const) {
+    await draw({ ...plans, id, messages: [storedMessage(more)] });
+    await find('zebra');
+    await count('No matches in the text shown');
+  }
+  const frames: Frames = { show: () => Promise.reject(new Error('no')), hide: () => {}, open: () => {}, onQuestion: () => () => {} };
+  await draw({ ...plans, id: 'failed', messages: [storedMessage()] }, null, [], frames);
+  await find('zebra');
+  await count('No matches in the text shown');
 });
 
 it('takes Ctrl+F only while the focus is in the reading pane', async () => {
@@ -95,6 +148,18 @@ it('makes the message larger and smaller with keys and the wheel, and keeps the 
   await userEvent.keyboard('{Control>}0{/Control}');
   await shows(100);
   expect(size()).toBe('');
+});
+
+it('resets the zoom with the key of 0 on a French keyboard, and tells a screen reader the size', async () => {
+  await draw(plans);
+  const said = () => document.querySelector('.reading-tools [role="status"]')!.textContent;
+  // The size is kept between tests, so this one starts with the ordinary size from the test before.
+  expect(said()).toBe('');
+  scroller().focus();
+  await userEvent.keyboard('{Control>}={/Control}');
+  await vi.waitFor(() => expect(said()).toBe('Zoom 110%'));
+  scroller().dispatchEvent(new KeyboardEvent('keydown', { key: '\u00E0', code: 'Digit0', ctrlKey: true, bubbles: true, cancelable: true }));
+  await vi.waitFor(() => expect(said()).toBe('Zoom 100%'));
 });
 
 const made = (more: Partial<Files> = {}) => ({
@@ -200,6 +265,15 @@ it('says when an attachment is not kept, and offers to download it', async () =>
   await button('Download plan.pdf').click();
   expect(files.open).toHaveBeenCalledExactlyOnceWith('7', 2, false, true);
   await note('Heron cannot download attachments yet. Open this message on your provider’s website to get the file.');
+});
+
+it('keeps the focus when Open turns into Download, and back', async () => {
+  const open = vi.fn<Files['open']>(async (_id, _position, _sure, download) => ({ is: download ? 'opened' : 'gone' }));
+  await draw(stored(), made({ open }));
+  await button('Open plan.pdf').click();
+  await vi.waitFor(() => expect(document.activeElement).toBe(button('Download plan.pdf').query()));
+  await userEvent.keyboard('{Enter}');
+  await vi.waitFor(() => expect(document.activeElement).toBe(button('Open plan.pdf').query()));
 });
 
 it('shows the real ending of a file name, whatever is in it', async () => {

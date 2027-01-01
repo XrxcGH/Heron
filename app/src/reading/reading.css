@@ -84,6 +84,10 @@
     min-height: 10em;
   }
 }
+/* With the note about unread mail below, the messages give way, so that no button is cut. */
+.reading:has(+ .reading-note > div) .reading-scroll {
+  min-height: 1.5em;
+}
 /* The letter still shows which account it is. */
 @container message (max-height: 28em) and (max-width: 26em) {
   .reading-account-name {
@@ -302,7 +306,6 @@ blockquote {
   color: var(--muted);
   font-size: var(--t-hint);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 .find-bar .btn {
   flex: none;
