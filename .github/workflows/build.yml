@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      large:
+        description: Only the sync of 50,000 made-up messages
+        type: boolean
 
 permissions:
   contents: read
@@ -16,6 +20,7 @@ concurrency:
 jobs:
   text:
     name: Text check
+    if: ${{ !inputs.large }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -33,6 +38,7 @@ jobs:
   # Syncs with a real mail server. Dovecot and the tests run on this one computer.
   mail-server:
     name: Mail server test
+    if: ${{ !inputs.large }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -59,8 +65,24 @@ jobs:
         if: failure()
         run: tail -n 300 "$RUNNER_TEMP"/dovecot/*.log || true
 
+  # Minutes long, so only by hand: gh workflow run build.yml --ref BRANCH -f large=true
+  large:
+    name: Sync of a large mailbox
+    if: ${{ inputs.large }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust version in rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Sync 50,000 messages
+        run: cargo test --release -p heron-sync --lib --locked -- --ignored --nocapture a_large_mailbox
+
   windows:
     name: Windows checks
+    if: ${{ !inputs.large }}
     runs-on: windows-2025
     timeout-minutes: 45
     defaults:
@@ -96,6 +118,7 @@ jobs:
   # At the same time as the checks. A release takes the installer only from a run where both passed.
   installer:
     name: Installer and app test
+    if: ${{ !inputs.large }}
     runs-on: windows-2025
     timeout-minutes: 45
     defaults:
