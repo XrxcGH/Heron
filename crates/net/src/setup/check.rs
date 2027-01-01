@@ -5,10 +5,11 @@ use crate::web;
 use base64::{prelude::BASE64_STANDARD, Engine};
 use rustls::{pki_types::ServerName, AlertDescription};
 use serde::Serialize;
-use std::{future::Future, io, time::Duration};
+use std::{future::Future, io, pin::pin, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
+    select,
     time::{timeout, timeout_at, Instant},
 };
 use tokio_rustls::{client::TlsStream, TlsConnector};
@@ -61,20 +62,37 @@ pub(crate) enum Kind {
     Smtp,
 }
 
-/// Signs in with a password, and with the name that each server expects. The error says which of the two servers it is about.
+/// Signs in with a password, and with the name that each server expects. The error says which of the two servers it is
+/// about, and it is the one for reading when both fail.
 pub async fn check(
     servers: &Servers,
     reading: &str,
     sending: &str,
     password: &Zeroizing<String>,
 ) -> Result<(), (Side, CheckError)> {
-    let tls = TlsConnector::from(web::tls());
-    let (reading, sending) = tokio::join!(
-        one(&servers.imap, Kind::Imap, reading, password, &tls),
-        one(&servers.smtp, Kind::Smtp, sending, password, &tls),
-    );
-    reading.map_err(|error| (Side::Reading, error))?;
-    sending.map_err(|error| (Side::Sending, error))
+    check_with(servers, reading, sending, password, &TlsConnector::from(web::tls())).await
+}
+
+async fn check_with(
+    servers: &Servers,
+    reading: &str,
+    sending: &str,
+    password: &str,
+    tls: &TlsConnector,
+) -> Result<(), (Side, CheckError)> {
+    let mut reading = pin!(one(&servers.imap, Kind::Imap, reading, password, tls));
+    let mut sending = pin!(one(&servers.smtp, Kind::Smtp, sending, password, tls));
+    // A refusal for reading is told at once. One for sending waits for reading, so that the same side is named each time.
+    select! {
+        read = &mut reading => {
+            read.map_err(|error| (Side::Reading, error))?;
+            sending.await.map_err(|error| (Side::Sending, error))
+        }
+        sent = &mut sending => {
+            reading.await.map_err(|error| (Side::Reading, error))?;
+            sent.map_err(|error| (Side::Sending, error))
+        }
+    }
 }
 
 async fn one(server: &Server, kind: Kind, name: &str, password: &str, tls: &TlsConnector) -> Result<(), CheckError> {
@@ -240,9 +258,15 @@ pub(crate) async fn imap_password(
 /// Whether the last line says that another try can work later.
 fn busy(lines: &[String]) -> bool {
     let last = lines.last().map(|line| line.to_uppercase()).unwrap_or_default();
-    ["[UNAVAILABLE]", "[INUSE]", "[LIMIT]"]
-        .iter()
-        .any(|code| last.contains(code))
+    // Gmail says the last one without a code.
+    [
+        "[UNAVAILABLE]",
+        "[INUSE]",
+        "[LIMIT]",
+        "TOO MANY SIMULTANEOUS CONNECTIONS",
+    ]
+    .iter()
+    .any(|code| last.contains(code))
 }
 
 /// Whether the server says that it ends the connection.
@@ -721,6 +745,10 @@ mod tests {
         for (answer, expected) in [
             ("a NO [AUTHENTICATIONFAILED] no\r\n", CheckError::Refused),
             ("a NO [UNAVAILABLE] later\r\n", CheckError::Busy),
+            (
+                "a NO [ALERT] Too many simultaneous connections. (Failure)\r\n",
+                CheckError::Busy,
+            ),
             ("a BAD what\r\n", CheckError::Unexpected),
             ("+ more\r\n", CheckError::Unexpected),
             // It says so, and keeps the connection open.
@@ -887,6 +915,51 @@ mod tests {
             let result = one(&server, Kind::Imap, NAME, "x", &certificate("localhost").1).await;
             assert_eq!(result, Err(expected), "{answer:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_for_reading_does_not_wait_for_sending() {
+        let (acceptor, connector) = certificate("localhost");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let imap = Server {
+            host: "localhost".into(),
+            port: listener.local_addr().unwrap().port(),
+            security: Security::Tls,
+            login: Login::Address,
+        };
+        tokio::spawn(async move {
+            let script: Script = (
+                "* OK\r\n",
+                &[
+                    ("a CAPABILITY", "* CAPABILITY AUTH=PLAIN\r\na OK\r\n"),
+                    ("a AUTH", "+\r\n"),
+                    ("AGFu", "a NO wrong\r\n"),
+                ],
+            );
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let stream = acceptor.accept(stream).await.unwrap();
+                talk(stream, script, "secure", &Log::default()).await;
+            }
+        });
+        // It says nothing, so only its time limit of 30 seconds would end it.
+        let servers = Servers {
+            imap: imap.clone(),
+            smtp: one_answer(vec![]).await,
+        };
+        let checked = check_with(&servers, NAME, NAME, "x", &connector);
+        let result = timeout(Duration::from_secs(20), checked).await;
+        assert_eq!(result, Ok(Err((Side::Reading, CheckError::Refused))));
+        // Both fail, and the one for sending at once.
+        let servers = Servers {
+            imap,
+            smtp: Server {
+                port: 1,
+                ..servers.smtp
+            },
+        };
+        let result = check_with(&servers, NAME, NAME, "x", &connector).await;
+        assert_eq!(result, Err((Side::Reading, CheckError::Refused)));
     }
 
     #[tokio::test(start_paused = true)]

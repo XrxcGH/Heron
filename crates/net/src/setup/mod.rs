@@ -365,6 +365,10 @@ impl<L: Lookup> Search<'_, L> {
 
     /// The settings of the company that receives the mail of a domain.
     async fn mail_provider(&mut self, domain: &str) -> bool {
+        // What the MX host leads to must not take the place of a server that was published over a verified connection.
+        if self.source.is_some() && !self.confirm {
+            return false;
+        }
         let hosts = within(self.until, self.lookup.mail_hosts(format!("{domain}."))).await;
         let Some(host) = hosts.first().and_then(|host| host_name(host)) else {
             return false;
@@ -1080,6 +1084,30 @@ mod tests {
                 (both(&found), found.source, found.confirm),
                 (expected, source, confirm),
                 "{pages:?} {listed:?} {servers:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_mail_host_does_not_replace_a_published_server() {
+        let imap = half("incomingServer", "imap", "a.example.net", "password-cleartext");
+        for mx in ["aspmx.l.google.com.", "mx1.gmail.com.", "mx1.provider.example."] {
+            let made = Made {
+                pages: HashMap::from([
+                    (OWN.to_string(), imap.clone()),
+                    (
+                        "https://autoconfig.thunderbird.net/v1.1/provider.example".to_string(),
+                        page("gmail.com"),
+                    ),
+                ]),
+                mail_hosts: HashMap::from([("example.org.".to_string(), vec![mx.to_string()])]),
+                ..Made::default()
+            };
+            let found = find("ana@example.org", &made).await.remove(0);
+            assert_eq!(
+                (both(&found), found.source, found.confirm),
+                (["a.example.net", ""], Source::Published, false),
+                "{mx}"
             );
         }
     }

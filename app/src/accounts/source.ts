@@ -30,7 +30,8 @@ export type SignInError =
   | 'notAllowed'
   | 'unreachable'
   | 'noReturn'
-  | 'unexpected';
+  | 'unexpected'
+  | 'otherAccount';
 
 export type Problem = { from: 'check'; side: Side; error: CheckError } | { from: 'signIn'; error: SignInError };
 export type Account = {

@@ -361,6 +361,38 @@ async fn a_renumbered_folder_keeps_ids_wherever_the_connection_is_cut() {
 }
 
 #[tokio::test]
+async fn an_account_that_moves_ends_with_the_mail_of_its_new_server() {
+    let mut rig = Rig::new(Made::plain(6)).await;
+    rig.sync().await.unwrap();
+    let ids = |rig: &Rig| [4, 8, 12].map(|uid| rig.host.message(uid).unwrap().uid);
+    let before = ids(&rig);
+
+    // The same UIDVALIDITY, and numbers that the first server gave to other messages.
+    let mut made = Made::plain(0);
+    let there = [(2, 8), (4, 12), (6, 100), (9, 4)];
+    made.folder("INBOX").mail = there.map(|(number, mail)| (number, Mail::new(mail))).into();
+    let second = MadeUp::start(made).await;
+    let uid = rig.host.store.borrow().accounts().unwrap()[0].uid.clone();
+    let secret = Secret::new(b"made-up".to_vec());
+    rig.host
+        .store
+        .borrow_mut()
+        .change_account(&uid, "Studio", "imap", "{}", true, &MemoryKeys::default(), &secret)
+        .unwrap();
+    rig.account.server = second.server();
+    rig.connector = second.connector().with_round(Duration::from_millis(100));
+    rig.server = second;
+    rig.sync().await.unwrap();
+
+    let mut mail: Vec<Vec<u8>> = rig.host.mail().into_iter().map(|one| one.raw).collect();
+    let mut expected: Vec<Vec<u8>> = there.map(|(_, mail)| Mail::new(mail).body).into();
+    mail.sort();
+    expected.sort();
+    assert_eq!(mail, expected);
+    assert_eq!(ids(&rig), before);
+}
+
+#[tokio::test]
 async fn hiding_all_mail_and_showing_it_again_keeps_ids() {
     let rig = Rig::new(Made::gmail(4)).await;
     rig.sync().await.unwrap();

@@ -28,6 +28,10 @@ export const SIGN_IN: Record<SignInError, Words> = {
   unreachable: { what: 'Heron cannot reach Google.', todo: 'Check your internet connection, and then try again.' },
   noReturn: { what: 'This computer does not let the answer from Google arrive.', todo: 'Allow Heron in your firewall or security software, or use an app password.' },
   unexpected: { what: 'Google gave an answer that Heron does not understand.', todo: 'Try again. If it happens again, use an app password.' },
+  otherAccount: {
+    what: 'The sign-in was for another Google account, or this account does not allow mail apps.',
+    todo: 'Sign in again with the account of this address. If you did, allow mail apps in your Gmail settings, or ask your administrator.',
+  },
 };
 
 export const NO_SERVERS: Words = {

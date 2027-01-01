@@ -3,7 +3,11 @@
 //! Google sends the answer to an address on this computer, which any program here can call. So only an answer with the right state
 //! counts, and the code in it is worth nothing without the secret that Heron keeps (PKCE).
 
-use crate::web;
+use crate::{
+    imap::{Auth, Connector, Imap, ImapError},
+    setup::{CheckError, Login, Security, Server},
+    web,
+};
 use aws_lc_rs::{digest, rand};
 use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
@@ -53,6 +57,9 @@ pub enum SignInError {
     NoReturn,
     #[error("Google gave an answer that Heron does not understand")]
     Unexpected,
+    /// Signed in with another account than the address, or the account does not allow mail apps.
+    #[error("Gmail does not accept the sign-in for this address")]
+    OtherAccount,
 }
 
 /// The file that a person downloads from Google. Its addresses are ignored, so a changed file cannot send anything elsewhere.
@@ -117,6 +124,28 @@ impl Google {
 /// Opens Google in the browser, and waits for the answer. `address` only fills in the field on Google's page.
 pub async fn google_sign_in(client: &ClientFile, address: &str, open: impl Fn(&Url)) -> Result<Tokens, SignInError> {
     sign_in(&Google::new(), client, address, open).await
+}
+
+/// Google lets the person choose any of their accounts, so this asks Gmail whether the token is for `address`. A sign-in
+/// there needs no further permission, and also accepts the other names that a mailbox can have.
+pub async fn google_check_address(address: &str, access: &str) -> Result<(), SignInError> {
+    let gmail = Server {
+        host: "imap.gmail.com".into(),
+        port: 993,
+        security: Security::Tls,
+        login: Login::Address,
+    };
+    check_address(&Connector::default(), &gmail, address, access).await
+}
+
+async fn check_address(connector: &Connector, server: &Server, address: &str, access: &str) -> Result<(), SignInError> {
+    match Imap::connect(connector, server, address, Auth::Token(access)).await {
+        // Dropped, which closes the connection.
+        Ok(_) => Ok(()),
+        Err(ImapError::Token) => Err(SignInError::OtherAccount),
+        Err(ImapError::Server(CheckError::Unexpected | CheckError::Characters)) => Err(SignInError::Unexpected),
+        Err(_) => Err(SignInError::Unreachable),
+    }
 }
 
 /// A new access token, and how long it can be used.
@@ -574,6 +603,19 @@ mod tests {
                 "{status} {text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_token_counts_only_for_its_own_address() {
+        use crate::imap::made_up::{MadeUp, State, NAME, TOKEN};
+        let server = MadeUp::start(State::gmail(0)).await;
+        let (connector, at) = (server.connector(), server.server());
+        let check = |address| check_address(&connector, &at, address, TOKEN);
+        assert_eq!(check(NAME).await, Ok(()));
+        assert_eq!(check("ana@example.com").await, Err(SignInError::OtherAccount));
+        // A busy server says nothing about the account.
+        server.state().full = true;
+        assert_eq!(check(NAME).await, Err(SignInError::Unreachable));
     }
 
     #[tokio::test]
