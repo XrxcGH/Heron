@@ -14,8 +14,9 @@ const invoke = async <T>(command: string, values: Record<string, unknown>): Prom
 const hear = async <T>(name: string, heard: (value: T) => void) => (await import('@tauri-apps/api/event')).listen<T>(name, (event) => heard(event.payload));
 
 /** The same, and returns how to stop at once. */
-function onEvent<T>(name: string, heard: (value: T) => void): () => void {
+function onEvent<T>(name: string, heard: (value: T) => void, listening?: () => void): () => void {
   const stop = hear(name, heard);
+  if (listening) void stop.then(listening);
   return () => void stop.then((end) => end());
 }
 

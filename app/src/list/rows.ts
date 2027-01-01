@@ -12,6 +12,8 @@ export type Load = (from: number, count: number, keep: string[]) => Slice | Prom
 
 /** Where to read from, so that scrolling a little either way needs nothing new. */
 const startFor = (first: number) => Math.max(0, Math.floor(first / 50) * 50 - 50);
+/** How many to read from `from`, so that also a very tall window gets its last row. */
+const sizeFor = (from: number, last: number) => Math.max(KEPT, last + AROUND + 1 - from);
 
 export class Rows {
   /** `null` until the first answer. */
@@ -74,7 +76,8 @@ export class Rows {
     if (this.busy || this.failed || this.total === null) return;
     const held = Math.max(0, first - AROUND) >= this.from && Math.min(last + AROUND, this.total - 1) < this.from + this.rows.length;
     // The same place again would give the same rows.
-    if (!held && startFor(first) !== this.from) this.read();
+    const short = this.rows.length < Math.min(sizeFor(this.from, last), this.total - this.from);
+    if (!held && (startFor(first) !== this.from || short)) this.read();
   }
 
   /** Reads the rows on screen. Only one read runs at a time, and the next waits for its answer. */
@@ -93,7 +96,7 @@ export class Rows {
     const chosen = this.chosen;
     const keep = [...anchors.map((anchor) => anchor.id), ...(chosen === null ? [] : [chosen])];
     const ask = (from: number, then: (slice: Slice) => void) =>
-      when(this.load(from, KEPT, keep), then, () => {
+      when(this.load(from, sizeFor(from, first + span), keep), then, () => {
         this.busy = false;
         this.failed = true;
         this.changed();

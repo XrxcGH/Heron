@@ -24,6 +24,12 @@ export function shortDate(date: number, now: number): string {
   return (then.getFullYear() === today.getFullYear() ? formats.day : formats.dayAndYear).format(then);
 }
 
+/** When something happened, to follow a verb: "at 8:12 PM", with the day first when it was not today. */
+export function checkedAt(date: number, now: number): string {
+  const at = `at ${formats.time.format(date)}`;
+  return new Date(date).toDateString() === new Date(now).toDateString() ? at : `on ${shortDate(date, now)} ${at}`;
+}
+
 export function fullDate(date: number): string {
   return known(date) ? formats.full.format(date) : NO_DATE;
 }

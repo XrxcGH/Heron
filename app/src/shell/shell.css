@@ -349,6 +349,15 @@
   margin: 0;
 }
 
+/* While the list loads, its words lie over it, in the middle like the other words there. */
+.list-body {
+  position: relative;
+}
+.list-body > .pane-empty {
+  position: absolute;
+  inset: 0;
+}
+
 .list-failed {
   display: flex;
   flex-direction: column;
@@ -464,6 +473,14 @@
 .statusbar > span:last-child {
   flex: none;
   margin-left: auto;
+}
+/* A span with no words takes back the gap after it. */
+.statusbar > .blank {
+  margin-right: calc(-1 * var(--space-4));
+}
+/* The words of a button line up with the other words, also where it wraps to a line of its own. */
+.statusbar > .btn {
+  margin-left: calc(-1 * var(--space-3));
 }
 /* Inside the button, because the window ends right below it. */
 .statusbar .btn:focus-visible {

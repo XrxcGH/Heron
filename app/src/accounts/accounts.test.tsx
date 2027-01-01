@@ -611,3 +611,16 @@ it('takes the spaces out of an app password for Gmail that was pasted in groups,
   for (const typed of ['abcd efgh ijkl', 'abcd efgh ijkl mno1', 'abc defgh ijkl mnop', 'abcd efgh ijkl mnop qrst']) expect(sent('imap.gmail.com', typed)).toBe(typed);
   expect(sent('imap.example.com', 'abcd efgh ijkl mnop')).toBe('abcd efgh ijkl mnop');
 });
+
+it('follows syncing while the page is open', async () => {
+  let changed = () => {};
+  const app = made([account({ lastSync: null })]);
+  await render(<AccountsPage accounts={app} changes={(listener) => ((changed = listener), () => {})} onClose={closed} />);
+  await settle();
+  expect(text()).toContain('Not synced yet');
+  app.list.mockResolvedValue([account({ problem: { from: 'check', side: 'reading', error: 'refused' } })]);
+  await act(async () => changed());
+  await settle();
+  expect(text()).toContain('Last synced Jan 5, 2026');
+  expect(text()).toContain(CHECK.refused.todo);
+});
