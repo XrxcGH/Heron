@@ -35,6 +35,10 @@
     "allow-stop-google-sign-in",
     "allow-add-account",
     "allow-edit-account",
-    "allow-remove-account"
+    "allow-remove-account",
+    "allow-mail-accounts",
+    "allow-mail-unread",
+    "allow-list-mail",
+    "allow-read-conversation"
   ]
 }

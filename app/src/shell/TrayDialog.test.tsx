@@ -9,7 +9,7 @@ import { render, settle, unmount } from '../test/render';
 
 const native = vi.hoisted(() => ({
   quit: vi.fn(),
-  storage: { open: vi.fn(async (): Promise<Stored> => ({ is: 'ready' })) },
+  storage: { open: vi.fn(async (): Promise<Stored> => ({ is: 'ready' })), onDamage: () => () => {} },
   tray: { explains: vi.fn(), explained: vi.fn(), close: vi.fn(), onClosing: vi.fn((_ask: () => void) => () => {}) },
 }));
 vi.mock('../native', () => ({ accounts: null, frames: null, updates: null, setUnread: () => {}, setWindowMode: () => {}, startup: null, ...native }));

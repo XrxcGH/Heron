@@ -63,8 +63,8 @@ export type MailSource = {
   /** By `folderKey`. */
   unread(): Answer<Record<string, number>>;
   list(folder: FolderRef, tab: Tab | null, from: number, count: number, keep: string[]): Answer<Slice>;
-  /** `null` when it is gone. */
-  conversation(id: string): Answer<MailConversation | null>;
+  /** As seen from `folder`, because mail in Spam and Trash shows only there. `null` when it is gone. */
+  conversation(id: string, folder: FolderRef): Answer<MailConversation | null>;
   /** Returns how to stop. */
   onChange(listener: (change: Change) => void): () => void;
   /** Only sample mail is marked read when it is opened, until real mail can be changed. */
@@ -154,7 +154,7 @@ export function realMail(
     accounts: () => invoke('mail_accounts', {}),
     unread: () => invoke('mail_unread', {}),
     list: (folder, tab, from, count, keep) => invoke('list_mail', { folder, tab, from, count, keep }),
-    conversation: (id) => invoke('read_conversation', { id }),
+    conversation: (id, folder) => invoke('read_conversation', { id, folder }),
     onChange: (listener) => onEvent<Change>('mail', listener),
   };
 }

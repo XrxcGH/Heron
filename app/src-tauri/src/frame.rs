@@ -1,5 +1,6 @@
 //! Shows a message in a frame that can reach nothing: not the app, not the network, and not another page.
 
+use crate::{mail, storage::Storage};
 use heron_core::{body, clean, content, parse, Cleaned, Link, Picture, Pictures, Stored};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -9,8 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{
+    async_runtime::spawn_blocking,
     http::{Response, StatusCode},
-    State,
+    AppHandle, Manager, State,
 };
 use url::Url;
 
@@ -218,7 +220,12 @@ impl Frames {
         });
         let picture = match found {
             Some((message, Picture::Remote(address))) => self.web.fetch(&address, &message.downloads).await.ok(),
-            Some((message, Picture::Inside(id))) => (message.inside)(&id).and_then(heron_net::Picture::from_bytes),
+            // Away from this thread, because the picture of a stored message comes from the database.
+            Some((message, Picture::Inside(id))) => spawn_blocking(move || (message.inside)(&id))
+                .await
+                .ok()
+                .flatten()
+                .and_then(heron_net::Picture::from_bytes),
             None => None,
         };
         picture.map_or_else(nothing, |picture| answer(picture.kind, picture.bytes, None))
@@ -349,19 +356,43 @@ fn own_look(Look { dark, accent, scale }: &Look) -> Option<(&'static str, String
     (color && (0.5..=3.0).contains(scale)).then(|| (theme, format!("--accent:{accent};--text-scale:{scale}")))
 }
 
-/// Prepares a message for its frame. For now the page gives the message itself, because there is only sample mail.
-#[tauri::command(async)]
-pub fn show_message(frames: State<Frames>, raw: String, look: Look, pictures: bool) -> Shown {
-    let message = parse(raw.as_bytes()).stored;
-    let inside = message.clone();
-    let find = move |id: &str| {
-        let part = inside
-            .parts
-            .iter()
-            .find(|part| part.attachment.as_ref().and_then(|a| a.content_id.as_deref()) == Some(id))?;
-        Some(content(&part.headers, part.body.as_deref()?))
-    };
-    frames.show(&message, &look, pictures, Box::new(find))
+/// Prepares a message for its frame: `raw` as it was sent, which sample mail has, or a stored one by the `id` that
+/// the page has for it.
+#[tauri::command]
+pub async fn show_message(
+    app: AppHandle,
+    raw: Option<String>,
+    id: Option<String>,
+    look: Look,
+    pictures: bool,
+) -> Result<Shown, ()> {
+    spawn_blocking(move || {
+        let (message, find): (_, Inside) = match (raw, id) {
+            (Some(raw), None) => {
+                let message = parse(raw.as_bytes()).stored;
+                let inside = message.clone();
+                let find = move |id: &str| {
+                    let part = inside
+                        .parts
+                        .iter()
+                        .find(|part| part.attachment.as_ref().and_then(|a| a.content_id.as_deref()) == Some(id))?;
+                    Some(content(&part.headers, part.body.as_deref()?))
+                };
+                (message, Box::new(find))
+            }
+            (None, Some(uid)) => {
+                let (row, message) = mail::message(&app.state::<Storage>(), &uid)?;
+                let (inside, app) = (message.clone(), app.clone());
+                // Reads a picture only when the text names it.
+                let find = move |id: &str| mail::picture(&app.state::<Storage>(), row, &inside, id);
+                (message, Box::new(find))
+            }
+            _ => return Err(()),
+        };
+        Ok(app.state::<Frames>().show(&message, &look, pictures, find))
+    })
+    .await
+    .map_err(drop)?
 }
 
 #[tauri::command]

@@ -15,6 +15,7 @@ const native = vi.hoisted(() => ({
     startAgain: vi.fn<() => Promise<Stored>>(),
     showAside: vi.fn(async () => {}),
     asideTold: vi.fn(async () => {}),
+    onDamage: () => () => {},
   },
 }));
 vi.mock('../native', () => ({ accounts: null, frames: null, updates: null, tray: null, setUnread: () => {}, setWindowMode: () => {}, ...native }));
