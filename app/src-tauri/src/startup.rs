@@ -62,8 +62,9 @@ fn set(user: &Key, name: &str, exe: &Path, on: bool) -> Result<()> {
     remove(user, APPROVED, name)
 }
 
-/// After a second install in another folder, the entry can still start the old copy. Only an entry that Heron wrote
-/// for a program with this name changes, and what Task Manager noted stays.
+/// After Heron moved, the entry still names the place where it was. Only an entry that Heron wrote, for a program with
+/// this name that is no longer there, changes, and what Task Manager noted stays. So a copy that runs once does not take
+/// over from one that is installed.
 fn follow(user: &Key, name: &str, exe: &Path) -> Result<()> {
     let Ok(written) = user.open(RUN).and_then(|run| run.get_string(name)) else {
         return Ok(());
@@ -77,7 +78,9 @@ fn follow(user: &Key, name: &str, exe: &Path) -> Result<()> {
         .file_name()
         .zip(exe.file_name())
         .is_some_and(|(theirs, ours)| theirs.eq_ignore_ascii_case(ours));
-    if !heron || other.as_os_str().eq_ignore_ascii_case(exe.as_os_str()) {
+    // A quote inside means arguments that Heron did not write. A program that may still be there keeps its entry.
+    let whole = !other.as_os_str().to_string_lossy().contains('"') && other.is_absolute();
+    if !heron || !whole || !matches!(other.try_exists(), Ok(false)) {
         return Ok(());
     }
     user.create(RUN)?
@@ -203,11 +206,29 @@ mod tests {
             format!("\"{EXE}\""),
             format!("{EXE} --hidden"),
             r#""C:\Users\Public\other.exe" --hidden"#.to_string(),
+            r#""C:\Users\Public\Heron test\heron.exe" --profile "a\heron.exe" --hidden"#.to_string(),
+            r#""heron.exe" --hidden"#.to_string(),
         ] {
             user.key.create(RUN).unwrap().set_string("Heron", &other).unwrap();
             follow(&user.key, "Heron", here).unwrap();
             assert_eq!(read(), other);
         }
+    }
+
+    #[test]
+    fn an_entry_for_a_copy_that_is_still_there_stays() {
+        let user = User::new("still there");
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("heron.exe");
+        std::fs::write(&installed, "").unwrap();
+        set(&user.key, "Heron", &installed, true).unwrap();
+        let read = || user.key.open(RUN).unwrap().get_string("Heron").unwrap();
+        let before = read();
+        follow(&user.key, "Heron", Path::new(EXE)).unwrap();
+        assert_eq!(read(), before);
+        std::fs::remove_file(&installed).unwrap();
+        follow(&user.key, "Heron", Path::new(EXE)).unwrap();
+        assert_eq!(read(), format!("\"{EXE}\" --hidden"));
     }
 
     #[test]

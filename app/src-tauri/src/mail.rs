@@ -17,8 +17,9 @@ use std::{
 };
 use tauri::{async_runtime::spawn_blocking, AppHandle, Emitter, Manager};
 
-/// The most rows that the page keeps of a list, and the most conversations that it looks for in it.
-const MOST_ROWS: usize = 200;
+/// The most rows of a list in one answer, far more than the tallest window asks for, and the most conversations that
+/// the page looks for in a list.
+const MOST_ROWS: usize = 1000;
 const MOST_KEPT: usize = 4;
 /// Progress reaches the page at most this often.
 const APART: Duration = Duration::from_millis(250);
@@ -602,6 +603,20 @@ mod tests {
         assert_eq!(unread(&mail).unwrap(), HashMap::new());
         assert_eq!(rows(&mail, "all", "inbox")["total"], 0);
         assert_eq!(shown(&mail, &id, "inbox"), Value::Null);
+    }
+
+    #[test]
+    fn a_very_tall_window_gets_more_rows_than_the_page_usually_keeps() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), Keys::default());
+        let mail = storage(dir.path(), &keys);
+        assert_eq!(mail.open(), Opened::Ready);
+        let (row, _, boxes) = account(&mail, "sam@example.com", &[("INBOX", Some("inbox"))]);
+        for number in 1..=201 {
+            let raw = format!("Message-ID: <{number}@example.com>\r\nSubject: Note {number}\r\n\r\nHello");
+            add(&mail, row, boxes[0], number, &raw);
+        }
+        let slice = list(&mail, folder("all", "inbox"), 0, 300, vec![]).unwrap();
+        assert_eq!((slice.total, slice.rows.len()), (201, 201));
     }
 
     #[test]
