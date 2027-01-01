@@ -34,6 +34,12 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
+        // The size and place of the window. Not whether it shows, because a hidden start must stay hidden.
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(tray::KEPT)
+                .build(),
+        )
         .manage(updates::Updates::default())
         .manage(tray::Tray::default())
         .manage(accounts::SigningIn::default())

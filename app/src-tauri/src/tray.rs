@@ -13,10 +13,15 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, Runtime, State, WebviewWindow, Window, WindowEvent,
 };
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 use tokio::{sync::oneshot, time::sleep};
 
 const ICON: Image<'static> = tauri::include_image!("icons/32x32.png");
 const ID: &str = "tray";
+/// What is kept of the window between two runs.
+pub const KEPT: StateFlags = StateFlags::SIZE
+    .union(StateFlags::POSITION)
+    .union(StateFlags::MAXIMIZED);
 
 /// Digits of 4 by 7 dots, and the plus sign. Each number is one row, and its highest bit is on the left.
 const DIGITS: [[u8; 7]; 11] = [
@@ -238,8 +243,15 @@ pub fn show(app: &AppHandle) {
 
 /// Hides the window and says whether that worked.
 pub fn hide(app: &AppHandle) -> bool {
+    // Windows can end Heron in the tray without a word, and so can an installer.
+    keep_window(app);
     let window = app.get_webview_window("main");
     window.is_some_and(|window| app.state::<Tray>().hide(&window).is_ok())
+}
+
+/// Writes the size and place of the window to disk. Only for the main thread, as the plugin's own events are.
+pub fn keep_window(app: &AppHandle) {
+    let _ = app.save_window_state(KEPT);
 }
 
 /// Leaves a window that was made hidden as a closed one is. It shows when nothing could bring it back.
@@ -497,6 +509,11 @@ mod tests {
         fn focus(&self) -> tauri::Result<()> {
             self.note("focus")
         }
+    }
+
+    #[test]
+    fn a_hidden_start_stays_hidden_whatever_was_kept_of_the_window() {
+        assert!(!KEPT.contains(StateFlags::VISIBLE));
     }
 
     #[test]

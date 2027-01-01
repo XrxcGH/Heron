@@ -5,6 +5,7 @@ import rust from '../../src-tauri/src/frame.rs?raw';
 import style from '../../src-tauri/src/frame.css?raw';
 import tokens from '../theme/tokens.css?raw';
 import addresses from './addresses.txt?raw';
+import { mailConversation, mailRow, storedMessage } from '../mail/made';
 import { render, settle, unmount } from '../test/render';
 import { Menu } from '../shell/Menu';
 import '../shell/shell.css';
@@ -24,7 +25,7 @@ const document_ = (html: string, css = '', body = '') =>
 function made(html: string, more: Partial<Shown> = {}) {
   let id = 0;
   return {
-    show: vi.fn<Frames['show']>(async (_raw, _look, pictures) => ({ id: ++id, address: document_(html), links: [LINK], waiting: !pictures, plain: true, ...more })),
+    show: vi.fn<Frames['show']>(async (_raw, _look, pictures) => ({ id: ++id, address: document_(html), links: [LINK], waiting: !pictures, plain: true, inside: [], ...more })),
     hide: vi.fn<Frames['hide']>(),
     open: vi.fn<Frames['open']>(),
     onQuestion: () => () => {},
@@ -101,6 +102,16 @@ describe('a message in its frame', () => {
     await userEvent.click(page.frameLocator(page.elementLocator(frame()!)).getByText('Text'));
     await userEvent.keyboard('a{Escape}{Control>}f{/Control}');
     await waitFor(() => expect(keys).toEqual(['Escape', 'Ctrl+f']));
+    window.removeEventListener('keydown', listen);
+  });
+
+  it('passes on Ctrl+F from a keyboard for another alphabet', async () => {
+    const keys: string[] = [];
+    const listen = (event: KeyboardEvent) => keys.push(`${event.ctrlKey ? 'Ctrl+' : ''}${event.key}`);
+    window.addEventListener('keydown', listen);
+    // The browser of the test cannot change its keyboard, so the message itself makes the key, after our script listens.
+    await draw(made('<script>addEventListener("load", () => dispatchEvent(new KeyboardEvent("keydown", { key: "\\u0430", code: "KeyF", ctrlKey: true })))</script>'));
+    await waitFor(() => expect(keys).toEqual(['Ctrl+f']));
     window.removeEventListener('keydown', listen);
   });
 
@@ -436,6 +447,15 @@ describe('a conversation with a message in a frame', () => {
     await page.getByRole('textbox', { name: 'Find in this conversation' }).fill('needle');
     await waitFor(() => expect(document.querySelector('.find-count')!.textContent).toBe('1 of 1'));
     await waitFor(() => expect(scroller().scrollTop).toBeGreaterThan(500));
+  });
+
+  it('does not list a picture that shows in the text', async () => {
+    const file = (name: string, position: number) => ({ name, size: 3, position, kept: true });
+    const conversation = mailConversation(mailRow(1), [storedMessage({ attachments: [file('in-text.png', 1), file('beside.png', 2)] })]);
+    await render(<ReadingPane account={account} conversation={conversation} unreadIds={[]} frames={made('<div style="height:100px"></div>', { inside: [1] })} askPictures={false} />);
+    const said = () => document.querySelector('.message-body')!.textContent;
+    await waitFor(() => expect(said()).not.toContain('in-text.png'));
+    expect(said()).toContain('beside.png');
   });
 
   it('shows it, below an older message', async () => {

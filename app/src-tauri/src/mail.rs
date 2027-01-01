@@ -455,13 +455,17 @@ pub fn message(storage: &Storage, uid: &str) -> Result<(i64, Stored), ()> {
     })
 }
 
+/// Which part of a message its text calls `cid:name`.
+pub fn part_named(message: &Stored, name: &str) -> Option<usize> {
+    message.parts.iter().position(|part| {
+        let id = part.attachment.as_ref().and_then(|file| file.content_id.as_deref());
+        id == Some(name)
+    })
+}
+
 /// The bytes of the picture inside a message that its text calls `cid:name`.
 pub fn picture(storage: &Storage, row: i64, message: &Stored, name: &str) -> Option<Vec<u8>> {
-    let named = |id: &str| id == name;
-    let position = message.parts.iter().position(|part| {
-        let id = part.attachment.as_ref().and_then(|file| file.content_id.as_deref());
-        id.is_some_and(named)
-    })?;
+    let position = part_named(message, name)?;
     storage.with(|store, _| store.attachment(row, position)).ok()
 }
 

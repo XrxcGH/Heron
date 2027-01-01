@@ -34,6 +34,8 @@ type Props = {
   askPictures: boolean;
   /** After the message got taller or shorter. */
   onSize?(): void;
+  /** Which attachments show in the text. */
+  onInside?(positions: number[]): void;
   /** How large the message is, in percent. */
   zoom?: number;
   find?: Find;
@@ -54,7 +56,7 @@ function watchLook(changed: () => void): () => void {
 }
 
 /** Shows a message exactly as tall as it is. Nothing in it can reach the app or the internet. */
-export function MessageFrame({ frames, raw, id: stored, title, askPictures, onSize, zoom = 100, find }: Props) {
+export function MessageFrame({ frames, raw, id: stored, title, askPictures, onSize, onInside, zoom = 100, find }: Props) {
   const look = useSyncExternalStore(watchLook, readLook);
   const [allowed, setAllowed] = useState(false);
   const [shown, setShown] = useState<(Shown & { look: string }) | 'failed' | null>(null);
@@ -129,6 +131,8 @@ export function MessageFrame({ frames, raw, id: stored, title, askPictures, onSi
   useEffect(() => {
     if (shown === 'failed') find?.onFound(0);
   }, [shown, find?.words]);
+
+  useEffect(() => onInside?.(shown && shown !== 'failed' ? shown.inside : []), [shown]);
 
   const sized = useRef(onSize);
   useEffect(() => {

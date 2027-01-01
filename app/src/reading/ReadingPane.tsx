@@ -7,6 +7,7 @@ import { Icon } from '../shell/Icon';
 import { Menu } from '../shell/Menu';
 import { Attachment, Chip } from './Attachment';
 import type { Files, Source } from './files';
+import { letterOf } from '../keys';
 import { bringIntoView, mark, matches } from './find';
 import { FindBar } from './FindBar';
 import type { Frames } from './frames';
@@ -136,7 +137,7 @@ export function ReadingPane({ account, also = [], conversation, unreadIds, frame
   useEffect(() => {
     const pane = root.current!.closest<HTMLElement>('.pane-reading') ?? root.current!;
     const onFind = (event: KeyboardEvent) => {
-      if (!event.ctrlKey || event.altKey || event.key.toLowerCase() !== 'f') return;
+      if (!event.ctrlKey || event.altKey || letterOf(event) !== 'f') return;
       event.preventDefault();
       event.stopPropagation();
       if (!(event.target as Element).closest('dialog')) openFind();
@@ -324,6 +325,8 @@ function Body({ message, frames, files: originals, askPictures, onSize, zoom, fi
   const damaged = !sample && (message as StoredMessage).damaged;
   const framed = !damaged && !!frames && (!sample || !!sample.raw);
   const size = zoom === 100 ? undefined : { zoom: zoom / 100 };
+  // The pictures that the frame draws are not listed a second time.
+  const [inside, setInside] = useState<number[]>([]);
 
   // Find in the text that the page draws itself. A frame does it alone.
   const body = useRef<HTMLDivElement>(null);
@@ -347,7 +350,7 @@ function Body({ message, frames, files: originals, askPictures, onSize, zoom, fi
       {damaged ? (
         <p>This message is damaged on this computer. Heron is getting it from the server again. Open it again in a few minutes.</p>
       ) : framed ? (
-        <MessageFrame frames={frames!} {...(sample ? { raw: sample.raw } : { id: message.id })} title={title} askPictures={askPictures} onSize={onSize} zoom={zoom} find={find} />
+        <MessageFrame frames={frames!} {...(sample ? { raw: sample.raw } : { id: message.id })} title={title} askPictures={askPictures} onSize={onSize} onInside={setInside} zoom={zoom} find={find} />
       ) : (
         (sample?.body ?? [peek(message)]).map((paragraph) => (
           <p key={paragraph} dir="auto" style={size} data-find>
@@ -357,9 +360,11 @@ function Body({ message, frames, files: originals, askPictures, onSize, zoom, fi
       )}
       {'body' in message
         ? message.attachment && <Chip {...message.attachment} />
-        : message.attachments.map((file, index) =>
-            originals ? <Attachment key={index} files={originals} id={message.id} file={file} size={fileSize(file.size)} /> : <Chip key={index} name={file.name} size={fileSize(file.size)} />,
-          )}
+        : message.attachments
+            .filter((file) => !framed || !inside.includes(file.position))
+            .map((file) =>
+              originals ? <Attachment key={file.position} files={originals} id={message.id} file={file} size={fileSize(file.size)} /> : <Chip key={file.position} name={file.name} size={fileSize(file.size)} />,
+            )}
       {sample?.quoted && (
         <>
           <button type="button" className="btn ghost" aria-expanded={quoted} onClick={() => setQuoted(!quoted)}>
