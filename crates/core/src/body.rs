@@ -153,7 +153,12 @@ mod tests {
             ),
             (parts("alternative", &[PLAIN, DOT]), "[plain]", true),
             (parts("alternative", &[PLAIN, HIDDEN]), "[plain]", true),
-            (parts("alternative", &[PLAIN, VIDEO]), "[plain]", true),
+            // The picture is what shows where a video cannot play.
+            (
+                parts("alternative", &[PLAIN, VIDEO]),
+                "<video><source src=//example.com/a><img src=//example.com/b></video>",
+                false,
+            ),
             (
                 parts("alternative", &[PLAIN, OPEN]),
                 "<div style=\"display:none\"><p>Preview text</div><h1>News</h1>",

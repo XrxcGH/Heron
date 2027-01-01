@@ -4,7 +4,7 @@
 
 use crate::{
     growth::{too_much, Growth},
-    message::{hidden, joiner, tidy},
+    message::{content, hidden, joiner, tidy},
 };
 use ammonia::{Builder, UrlRelative};
 use cssparser::{ParseError, Parser, ToCss, Token as Css};
@@ -45,11 +45,13 @@ const TAGS: &[&str] = &[
     "colgroup",
     "dd",
     "del",
+    "details",
     "dfn",
     "div",
     "dl",
     "dt",
     "em",
+    "fieldset",
     "figcaption",
     "figure",
     "font",
@@ -66,9 +68,11 @@ const TAGS: &[&str] = &[
     "img",
     "ins",
     "kbd",
+    "legend",
     "li",
     "main",
     "mark",
+    "menu",
     "nav",
     "ol",
     "p",
@@ -84,6 +88,7 @@ const TAGS: &[&str] = &[
     "strike",
     "strong",
     "sub",
+    "summary",
     "sup",
     "table",
     "tbody",
@@ -101,8 +106,8 @@ const TAGS: &[&str] = &[
 ];
 /// These go with everything in them. Other tags go alone, so their text stays.
 const WITH_CONTENT: &[&str] = &[
-    "applet", "audio", "canvas", "embed", "frameset", "iframe", "math", "noembed", "noframes", "noscript", "object",
-    "script", "select", "style", "svg", "template", "textarea", "title", "video", "xmp",
+    "applet", "canvas", "embed", "frameset", "iframe", "math", "noembed", "noframes", "noscript", "object", "script",
+    "select", "style", "svg", "template", "textarea", "title", "xmp",
 ];
 const ATTRIBUTES: &[&str] = &[
     "align",
@@ -125,6 +130,7 @@ const ATTRIBUTES: &[&str] = &[
     "id",
     "lang",
     "nowrap",
+    "reversed",
     "role",
     "rowspan",
     "size",
@@ -246,6 +252,21 @@ const PIECE: usize = 512;
 const MOST_TEXT: usize = 1_000_000;
 /// More pictures than this are not shown.
 const MOST_PICTURES: usize = 1000;
+/// The types of picture that can be written into the HTML itself. No SVG, which is a drawing that can hold much more.
+const RASTER: &[&str] = &[
+    "bmp",
+    "gif",
+    "jpeg",
+    "jpg",
+    "png",
+    "vnd.microsoft.icon",
+    "webp",
+    "x-icon",
+];
+/// A text that is shown as plain text keeps this many blocks of code.
+const MOST_BLOCKS: usize = 1000;
+/// The class of the fold that Heron makes. A message cannot use it, so nothing in it looks like that fold.
+const FOLD: &str = "heron-quoted";
 
 /// How the pictures of a message are shown.
 #[derive(Debug, Clone, Copy)]
@@ -261,6 +282,8 @@ pub enum Picture {
     Remote(Url),
     /// The content id of a part of the message.
     Inside(String),
+    /// The bytes of a `data:` address. Whether they are a picture is checked before they are shown, as for any other.
+    Data(Vec<u8>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -376,18 +399,22 @@ impl Finder {
     /// The address that replaces the one in the message, or `None` if this picture is not shown.
     fn replace(&mut self, address: &str) -> Option<String> {
         let address = address.trim();
-        let picture = match address.get(..4) {
-            Some(start) if start.eq_ignore_ascii_case("cid:") => {
-                let id = &address[4..];
-                Picture::Inside(percent(id))
-            }
-            _ => match web(address)? {
+        let after = |scheme: &str| {
+            let start = address.get(..scheme.len())?;
+            start.eq_ignore_ascii_case(scheme).then(|| &address[scheme.len()..])
+        };
+        let picture = if let Some(id) = after("cid:") {
+            Picture::Inside(percent(id))
+        } else if let Some(data) = after("data:") {
+            Picture::Data(embedded(data)?)
+        } else {
+            match web(address)? {
                 url if self.remote => Picture::Remote(url),
                 _ => {
                     self.waiting = true;
                     return None;
                 }
-            },
+            }
         };
         let next = self.found.len();
         // By what it leads to, because the same picture can be written in many ways.
@@ -415,6 +442,18 @@ fn web(address: &str) -> Option<Url> {
     let _ = url.set_username("");
     let _ = url.set_password(None);
     Some(url)
+}
+
+/// What follows `data:`, such as `image/png;base64,` and the picture.
+fn embedded(data: &str) -> Option<Vec<u8>> {
+    let (kind, data) = data.split_once(',')?;
+    let mut words = kind.split(';').map(|word| word.trim().to_ascii_lowercase());
+    let kind = words.next()?;
+    if !RASTER.contains(&kind.strip_prefix("image/")?) || !words.any(|word| word == "base64") {
+        return None;
+    }
+    let bytes = content(b"Content-Transfer-Encoding: base64\r\n", percent(data).as_bytes());
+    Some(bytes).filter(|bytes| !bytes.is_empty())
 }
 
 fn percent(text: &str) -> String {
@@ -619,6 +658,7 @@ fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>, growth: &mut Growth) -> Pa
                 ("img", "src") | (_, "background") => find(value)?.into(),
                 // Without the marks that are left out of the text, because their place could join what is around them.
                 (_, "style") => clean_css(&value.replace(turns, " "), &find).into(),
+                (_, "class") => without_fold(value),
                 _ => value.into(),
             };
             written.fetch_add(escaped_length(&value), Relaxed);
@@ -634,7 +674,8 @@ fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>, growth: &mut Growth) -> Pa
         growth.bytes -= grown;
         safe
     };
-    let class = [root_class, body_class].join(" ").trim().to_string();
+    let class = [root_class, body_class].join(" ");
+    let class = without_fold(&class).trim().to_string();
     Part {
         safe,
         css,
@@ -645,13 +686,24 @@ fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>, growth: &mut Growth) -> Pa
     }
 }
 
+/// The classes without the one of Heron's fold.
+fn without_fold(classes: &str) -> Cow<'_, str> {
+    if !classes.to_ascii_lowercase().contains(FOLD) {
+        return classes.into();
+    }
+    let kept = classes.split_ascii_whitespace();
+    let kept: Vec<&str> = kept.filter(|class| !class.eq_ignore_ascii_case(FOLD)).collect();
+    kept.join(" ").into()
+}
+
 /// What stays of any HTML. Browsers show nothing of `rp` either.
 fn builder() -> Builder<'static> {
     let mut builder = Builder::empty();
     builder
         .tags(TAGS.iter().copied().collect())
         .clean_content_tags(WITH_CONTENT.iter().copied().chain(["rp"]).collect())
-        .url_schemes(["http", "https", "mailto", "cid"].into())
+        // `data` is for pictures. A link with it is left out, as every address that is not on the web or for mail.
+        .url_schemes(["http", "https", "mailto", "cid", "data"].into())
         // Decided when an address is read, where one without `https:` can get it.
         .url_relative(UrlRelative::PassThrough);
     builder
@@ -938,9 +990,24 @@ fn text_of(tokens: &[Token]) -> String {
     if lines {
         html.push_str("<div class=\"heron-text\">");
     }
+    // Whether a block of code is open, which keeps its lines, and how many there were.
+    let (mut code, mut blocks) = (false, 0);
     for token in tokens {
         match token {
             Token::TagToken(tag) if WITH_CONTENT.contains(&&*tag.name) => hidden = hides(tag),
+            Token::TagToken(tag) if &*tag.name == "pre" && !hidden => {
+                if tag.kind == TagKind::StartTag && !code && blocks < MOST_BLOCKS {
+                    (code, blocks) = (true, blocks + 1);
+                    html.push_str("<pre>");
+                } else if tag.kind == TagKind::EndTag && code {
+                    code = false;
+                    html.push_str("</pre>");
+                } else if !html.ends_with(' ') {
+                    html.push(' ');
+                }
+            }
+            Token::TagToken(tag) if code && &*tag.name == "br" => html.push('\n'),
+            Token::TagToken(tag) if code && INLINE.contains(&&*tag.name) => {}
             Token::TagToken(_) if !html.ends_with(' ') => html.push(' '),
             Token::CharacterTokens(text) if !hidden => {
                 for c in text.chars().take(MOST_TEXT - length) {
@@ -953,6 +1020,9 @@ fn text_of(tokens: &[Token]) -> String {
             }
             _ => {}
         }
+    }
+    if code {
+        html.push_str("</pre>");
     }
     if lines {
         html.push_str("</div>");
@@ -1039,6 +1109,10 @@ fn finish(safe: &str, ways: Ways, tried: &mut Tried) -> (String, Vec<Link>) {
         match token {
             Token::TagToken(tag) if tag.kind == TagKind::StartTag => {
                 let _ = write!(html, "<{}", tag.name);
+                // Closed, it would hide text from the reader.
+                if &*tag.name == "details" {
+                    html.push_str(" open=\"\"");
+                }
                 // Nobody can see an empty link, and it could lie over other text.
                 let link = !empty.contains(&place);
                 for attribute in tag
@@ -1046,7 +1120,9 @@ fn finish(safe: &str, ways: Ways, tried: &mut Tried) -> (String, Vec<Link>) {
                     .iter()
                     .filter(|attribute| link || &*attribute.name.local != "href")
                     // The number of an item can be written in letters, and letters can name a site.
-                    .filter(|attribute| open.is_none() || !["start", "value"].contains(&&*attribute.name.local))
+                    .filter(|attribute| {
+                        open.is_none() || !["reversed", "start", "value"].contains(&&*attribute.name.local)
+                    })
                     .filter(|attribute| side || &*attribute.name.local != "dir")
                 {
                     let value = match &*attribute.name.local {
@@ -3132,7 +3208,7 @@ mod tests {
             "<style>@import url(//bad.example); @import '//bad.example'; @font-face { font-family: bad; src: url(//bad.example) } a { b: image-set('//bad.example' 1x) }</style>",
             "<noscript><p title='</noscript><img src=x onerror=bad()>'></noscript>", "<math><mtext><table><mglyph><style><img src=x onerror=bad()></style>", "<svg></p><style><a id='</style><img src=x onerror=bad()>'>",
             "<template><img src=x onerror=bad()></template>", "<!-- <img src=x onerror=bad()> -->", "<!--[if mso]><img src=//bad.example onerror=bad()><![endif]-->", "<img alt='`><script>bad()</script>' src=x>",
-            "<title><img src=x onerror=bad()></title>", "<textarea><img src=x onerror=bad()></textarea>", "<area href=//bad.example>", "<img usemap=#bad ismap longdesc=//bad.example lowsrc=//bad.example dynsrc=//bad.example>",
+            "<title><img src=x onerror=bad()></title>", "<video><source src=//bad.example><track src=//bad.example></video>", "<details ontoggle=bad() name=x><summary>x</summary></details>", "<fieldset disabled form=f><legend accesskey=s>x</legend></fieldset>", "<menu onclick=bad()></menu>", "<img src='data:image/svg+xml;base64,PHN2Zz4='>", "<img src='data:text/html;base64,AAAA'>", "<img src='data:image/png,AAAA'>", "<a href='data:image/png;base64,AAAA'>x</a>", "<textarea><img src=x onerror=bad()></textarea>", "<area href=//bad.example>", "<img usemap=#bad ismap longdesc=//bad.example lowsrc=//bad.example dynsrc=//bad.example>",
         ];
         for html in bad {
             let all = format!("<p>before</p>{html}<p>after</p>");
@@ -3147,7 +3223,9 @@ mod tests {
                         result.html
                     );
                     for attribute in &tag.attrs {
-                        assert!(ATTRIBUTES.contains(&&*attribute.name.local), "{html}: {}", result.html);
+                        // Heron adds `open`.
+                        let name = &*attribute.name.local;
+                        assert!(ATTRIBUTES.contains(&name) || name == "open", "{html}: {}", result.html);
                     }
                 }
             }
@@ -3403,7 +3481,7 @@ mod tests {
 
     #[test]
     fn pictures_go_through_heron() {
-        let html = "<img src=\"https://example.com/a.png?b=1&amp;c\"><img src='//example.com/b.png' srcset='c 2x'><img src=cid:pic%40x><td background=https://example.com/a.png?b=1&amp;c><img src='data:image/png;base64,AAAA' alt=chart><p style=\"background: url( 'https://example.com/c.png' ) no-repeat, u\\72l(https://example.com/d.png)\">";
+        let html = "<img src=\"https://example.com/a.png?b=1&amp;c\"><img src='//example.com/b.png' srcset='c 2x'><img src=cid:pic%40x><td background=https://example.com/a.png?b=1&amp;c><img src='DATA:image/PNG;base64,iVBORw0K\r\nGgo=' alt=chart><p style=\"background: url( 'https://example.com/c.png' ) no-repeat, u\\72l(https://example.com/d.png)\">";
         let result = cleaned(html);
         let remote = |path: &str| Picture::Remote(Url::parse(&format!("https://example.com/{path}")).unwrap());
         assert_eq!(
@@ -3412,13 +3490,16 @@ mod tests {
                 remote("a.png?b=1&c"),
                 remote("b.png"),
                 Picture::Inside("pic@x".into()),
+                Picture::Data(b"\x89PNG\r\n\x1a\n".to_vec()),
                 remote("c.png"),
                 remote("d.png")
             ]
         );
         assert!(!result.html.contains("example.com") && !result.waiting);
-        assert!(result.html.contains("<img alt=\"chart\">"));
-        assert!(result.html.contains("background: url(&quot;http://pic.localhost/m/3&quot;) no-repeat, url(&quot;http://pic.localhost/m/4&quot;)"), "{}", result.html);
+        assert!(result
+            .html
+            .contains("<img src=\"http://pic.localhost/m/3\" alt=\"chart\">"));
+        assert!(result.html.contains("background: url(&quot;http://pic.localhost/m/4&quot;) no-repeat, url(&quot;http://pic.localhost/m/5&quot;)"), "{}", result.html);
         // Not before the person says so.
         let result = clean(
             &[html],
@@ -3429,7 +3510,13 @@ mod tests {
         );
         assert_eq!(
             (result.pictures, result.waiting),
-            (vec![Picture::Inside("pic@x".into())], true)
+            (
+                vec![
+                    Picture::Inside("pic@x".into()),
+                    Picture::Data(b"\x89PNG\r\n\x1a\n".to_vec())
+                ],
+                true
+            )
         );
         assert!(!result.html.contains("example.com"));
         assert!(
@@ -4961,6 +5048,46 @@ mod tests {
     fn code_for_readers_without_scripts_is_not_shown() {
         let html = "<noscript><img src=https://example.com/a.png></noscript><p>After</p>";
         assert_eq!(cleaned(html).html, "<p>After</p>");
+    }
+
+    #[test]
+    fn a_picture_for_a_video_that_cannot_play_stays_with_its_link() {
+        let result = cleaned("<a href=https://example.com/v><video><source src=a><img src=cid:a></video></a>");
+        assert_eq!(result.pictures, [Picture::Inside("a".into())]);
+        assert_eq!(result.links.len(), 1);
+        assert!(
+            result.html.contains("<img src=") && !result.html.contains("video"),
+            "{}",
+            result.html
+        );
+        assert_eq!(cleaned("<audio><p>No player</p></audio>").html, "<p>No player</p>");
+    }
+
+    #[test]
+    fn boxes_keep_their_words_apart_and_show_all_of_them() {
+        let html = "<details><summary>One</summary>Two</details><fieldset><legend>Three</legend>Four</fieldset><menu><li>Five</li></menu><ol reversed><li>Six</li></ol>";
+        let expected = "<details open=\"\"><summary>One</summary>Two</details><fieldset><legend>Three</legend>Four</fieldset><menu><li>Five</li></menu><ol reversed=\"\"><li>Six</li></ol>";
+        assert_eq!(cleaned(html).html, expected);
+        // Only Heron's own fold looks like it.
+        let fake = "<body class=heron-quoted><details class='a Heron-Quoted'><summary>Quoted text</summary>x</details>";
+        let result = cleaned(fake);
+        assert_eq!(result.class, "");
+        assert_eq!(
+            result.html,
+            "<details open=\"\" class=\"a\"><summary>Quoted text</summary>x</details>"
+        );
+        // A list counts down in letters too.
+        let result = cleaned("<a href=https://bad.example/><ol type=a reversed><li>x</li></ol></a>");
+        assert!(!result.html.contains("reversed"), "{}", result.html);
+    }
+
+    #[test]
+    fn code_keeps_its_lines_in_a_plain_version() {
+        let html = format!("<pre>a\n<span>b</span><br>{}</pre><p>after</p>", "<div>".repeat(600));
+        let shown = cleaned(&html).html;
+        assert!(shown.starts_with("<pre>a\nb\n") && shown.contains("</pre>"), "{shown}");
+        let many = "<pre></pre>".repeat(3000) + &"<div>".repeat(600);
+        assert_eq!(cleaned(&many).html.matches("<pre>").count(), MOST_BLOCKS);
     }
 
     #[test]
