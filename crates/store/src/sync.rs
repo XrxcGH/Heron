@@ -381,8 +381,8 @@ impl Store {
         let messages: Vec<i64> = self
             .db
             .prepare(
-                "SELECT message_id FROM damaged CROSS JOIN message ON message.id = message_id WHERE account_id = ?1
-                 ORDER BY message_id",
+                "SELECT message.id FROM damaged CROSS JOIN message ON message.id = damaged.message_id
+                 WHERE account_id = ?1 ORDER BY message.id",
             )?
             .query_map([account], |row| row.get(0))?
             .collect::<Result<_, _>>()?;

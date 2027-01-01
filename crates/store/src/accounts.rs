@@ -415,8 +415,8 @@ mod tests {
     #[test]
     fn windows_gets_no_sign_in_when_its_name_was_not_stored() {
         let (_dir, mut store) = store();
-        let refuse = "CREATE TABLE refused (a REFERENCES account (id) DEFERRABLE INITIALLY DEFERRED);
-            CREATE TRIGGER refuse AFTER INSERT ON stray_sign_in BEGIN INSERT INTO refused VALUES (7); END;";
+        let refuse = "CREATE TABLE refusal (a REFERENCES account (id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER refuse AFTER INSERT ON stray_sign_in BEGIN INSERT INTO refusal VALUES (7); END;";
         store.db.execute_batch(refuse).unwrap();
         let keys = Keys::default();
         let added = store.add_account("Studio", "ana@example.com", "imap", "{}", &keys, &secret("made-up"));
