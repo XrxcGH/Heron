@@ -401,7 +401,8 @@ impl Store {
         let account = numbered(&self.db, folder, Some(uid_validity))?;
         self.db.execute(
             "INSERT INTO refused (account_id, folder_id, server_uid, tries, last) VALUES (?1, ?2, ?3, 1, ?4)
-             ON CONFLICT (folder_id, server_uid) DO UPDATE SET tries = tries + 1, last = excluded.last",
+             ON CONFLICT (folder_id, server_uid) DO UPDATE
+             SET tries = iif(last < 0 AND excluded.last >= 0, 1, tries + 1), last = excluded.last",
             params![account, folder, server_uid, time],
         )?;
         Ok(())
@@ -885,6 +886,13 @@ mod tests {
             tries: 2,
             last: 20,
         };
+        // A time below zero is a try that the server did not answer. Those do not count once it does.
+        for (time, tries) in [(-20, 1), (-21, 2), (22, 1), (23, 2)] {
+            store.add_refused(1, 7, 6, time).unwrap();
+            let refused = store.refused(1, 7).unwrap();
+            assert_eq!((refused[2].tries, refused[2].last), (tries, time));
+        }
+        store.remove_numbers(1, 7, &[6]).unwrap();
         // One that was lost with its connection has no tries yet, and changes nothing that is known.
         store.add_lost(1, 7, &[3, 5], 30).unwrap();
         let refused = store.refused(1, 7).unwrap();

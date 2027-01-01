@@ -117,9 +117,15 @@ pub async fn watch<H: Host>(host: &H, connector: &Connector, account: &Account, 
             return;
         }
         host.event(Event::State(Some(error.problem())));
-        match pause_after(&error, std::mem::take(&mut memory.progressed), &mut wait) {
-            Some(pause) => drop(timeout(pause, check.notified()).await),
-            None => check.notified().await,
+        let asked = match pause_after(&error, std::mem::take(&mut memory.progressed), &mut wait) {
+            Some(pause) => timeout(pause, check.notified()).await.is_ok(),
+            None => {
+                check.notified().await;
+                true
+            }
+        };
+        if asked {
+            memory.retry();
         }
     }
 }
@@ -196,6 +202,9 @@ async fn session<H: Host>(
                 }
                 break;
             }
+        }
+        if asked {
+            memory.retry();
         }
     }
 }

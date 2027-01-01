@@ -1049,13 +1049,37 @@ async fn a_folder_that_was_left_out_is_tried_again_later() {
     let mut memory = engine::Memory::default();
     assert!(watched(&rig, &mut memory, Duration::MAX).await.is_err());
     rig.server.state().fails = None;
+    let done = || rig.host.store.borrow().accounts().unwrap()[0].last_sync.is_some();
     watched(&rig, &mut memory, Duration::MAX).await.unwrap();
-    assert!(rig.host.message(1001).is_none());
+    // Sent was never fetched, so this was no whole sync.
+    assert!(rig.host.message(1001).is_none() && !done());
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(5 * 60 + 1)).await;
     tokio::time::resume();
     watched(&rig, &mut memory, Duration::MAX).await.unwrap();
-    assert!(rig.host.message(1001).is_some());
+    assert!(rig.host.message(1001).is_some() && done());
+}
+
+#[tokio::test]
+async fn the_inbox_is_tried_again_soon_and_when_the_person_asks() {
+    let rig = Rig::new(two_folders()).await;
+    let mut memory = engine::Memory::default();
+    rig.server.state().fails = fails("EXAMINE", "INBOX", None, How::Drop);
+    // However often it failed, it waits no longer.
+    for _ in 0..4 {
+        assert!(watched(&rig, &mut memory, Duration::MAX).await.is_err());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(5 * 60 + 1)).await;
+        tokio::time::resume();
+        assert!(watched(&rig, &mut memory, Duration::MAX).await.is_err());
+        assert!(asked(&rig, "EXAMINE").contains(&"INBOX".to_string()));
+    }
+    rig.server.state().fails = None;
+    assert!(watched(&rig, &mut memory, Duration::MAX).await.is_err());
+    assert!(rig.host.message(2).is_none());
+    memory.retry();
+    watched(&rig, &mut memory, Duration::MAX).await.unwrap();
+    assert!(rig.host.message(2).is_some());
 }
 
 #[tokio::test]

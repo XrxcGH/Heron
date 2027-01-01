@@ -46,6 +46,13 @@ pub(crate) struct Memory {
     pub progressed: bool,
 }
 
+impl Memory {
+    /// The person asks for a sync, so every folder gets another try.
+    pub fn retry(&mut self) {
+        self.failed.clear();
+    }
+}
+
 struct Failed {
     times: u32,
     until: Instant,
@@ -185,6 +192,7 @@ async fn passes<H: Host>(
     let mut hold = false;
     // Why the inbox, or All Mail, was not looked at.
     let mut unseen = None;
+    let mut unfetched = false;
     for folder in &stored {
         if !listed.iter().any(|(path, _)| *path == folder.path) {
             continue;
@@ -196,6 +204,8 @@ async fn passes<H: Host>(
         let tries = if watched { 2 } else { 1 };
         if let Some(failed) = failed.filter(|one| one.times >= tries && Instant::now() < one.until) {
             hold = true;
+            // One that failed again and again must not keep the account from ever being done.
+            unfetched |= folder.uid_validity.is_none() && failed.times < 3;
             unseen = unseen.or(watched.then_some(failed.error));
             continue;
         }
@@ -204,7 +214,11 @@ async fn passes<H: Host>(
             // The daily limit says nothing about the folder.
             if error != ImapError::Limit {
                 let times = failed.map_or(1, |one| one.times.saturating_add(1));
-                let wait = (AGAIN << (times - 1).min(16)).min(LATEST);
+                // New mail arrives in the inbox, so that one never waits longer.
+                let wait = match watched {
+                    true => AGAIN,
+                    false => (AGAIN << (times - 1).min(16)).min(LATEST),
+                };
                 let until = Instant::now() + Duration::from_secs(wait as u64);
                 memory
                     .failed
@@ -356,10 +370,11 @@ async fn passes<H: Host>(
         report.folders(&stored, &after);
     }
     // Until nothing is left to download, there was no whole sync, and an empty folder may only be one not fetched yet.
-    if seen.more {
-        host.with(|store| store.set_problem(id, None))?;
-    } else if let Some(error) = unseen {
+    if let (false, Some(error)) = (seen.more, unseen) {
         return Err(error.into());
+    }
+    if seen.more || unfetched {
+        host.with(|store| store.set_problem(id, None))?;
     } else {
         let time = now();
         host.with(|store| store.set_synced(id, time))?;

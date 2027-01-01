@@ -2265,6 +2265,8 @@ fn moved_name(pieces: &[&Bit], to: &Target, tried: &mut Tried) -> Option<String>
         .filter(|(first, ..)| !digits(first))
         .map(|(first, ..)| first.to_lowercase())
         .collect();
+    let end_place = words.iter().rposition(|(first, ..)| !first.is_empty());
+    let one_word_each = words.iter().all(|&(_, _, more)| !more);
     for (place, &(first, last, more)) in words.iter().enumerate() {
         for (word, at_end) in [(first, false), (last, true)] {
             let Some((before, end)) = word.rsplit_once('.') else {
@@ -2290,10 +2292,11 @@ fn moved_name(pieces: &[&Bit], to: &Target, tried: &mut Tried) -> Option<String>
             if !at_end || start.len() != end.len() {
                 continue;
             }
-            // After a sentence, `by` and `in` are words. After `bank.` alone, they are ends.
-            let alone = named && !more;
+            // After a sentence, `by` and `in` are words. After `bank.` alone, they are ends, and also beside a dot that is a
+            // piece of its own. Known limit: not if that dot comes last, as in "<b>Contact</b> <b>us</b>."
+            let alone = !more && (named || (one_word_each && end_place != Some(place)));
             let is_word = |part: &str| !alone && in_list(WORDS, part);
-            for (&(next, more), &only) in &nexts {
+            for (&(next, goes_on), &only) in &nexts {
                 if only == Some(place) {
                     continue;
                 }
@@ -2303,9 +2306,11 @@ fn moved_name(pieces: &[&Bit], to: &Target, tried: &mut Tried) -> Option<String>
                 }
                 let part = letters(next);
                 // `App` after `bank.` alone can be its end. After a sentence, or if it is longer, it starts the next one.
-                let short = alone && !more && part.chars().count() <= 3;
-                let sentence =
-                    !short && !to.small && new_sentence(word, next) && (more || next.contains(char::is_lowercase));
+                let short = alone && !goes_on && part.chars().count() <= 3;
+                let sentence = !short
+                    && !to.small
+                    && new_sentence(word, next)
+                    && (more || goes_on || next.contains(char::is_lowercase));
                 // `kim_92` is one name.
                 let joined = next
                     .to_lowercase()
@@ -2318,6 +2323,10 @@ fn moved_name(pieces: &[&Bit], to: &Target, tried: &mut Tried) -> Option<String>
                 if often_an_end(&end) || (next.contains('/') && is_an_end(&end)) {
                     return shown();
                 }
+            }
+            // After a sentence, short pieces are things to choose from, such as sizes or days.
+            if more {
+                continue;
             }
             // Two short pieces, or three if the first two are very short.
             let mut so_far = vec![(start, 0)];
@@ -4734,6 +4743,8 @@ mod tests {
             &[".zip", "bank"],
             &[".net", "example.com-bank"],
             &[".example.org", "bank"],
+            &["it", ".", "bank"],
+            &["us", ".", "bank"],
         ]
         .iter()
         .map(|parts| spans(row, parts))
@@ -4852,6 +4863,12 @@ mod tests {
                 "<b>@lee</b> mentioned you in <b>#general</b>.",
                 "<div>Your weekly summary is ready.</div><div>Open dashboard</div>",
                 "We miss <b>you</b>.",
+                "<b>Contact</b> <b>us</b>.",
+                "<div>Choose your size.</div><div>S</div><div>M</div><div>L</div><div>XL</div>",
+                "<div>Pick a day.</div><div>M</div><div>T</div><div>W</div><div>T</div><div>F</div>",
+                "<div>Linen shirt.</div><div>US</div><div>UK</div>",
+                "<div>Sale ends soon.</div><div>SHOP</div>",
+                "<div>Hi Sam.</div><div>PRO</div>",
                 "Log <b>in</b> to your account.",
                 "<div class=gap>&nbsp;</div><div>Winter sale ends Sunday.</div><div>Shop now</div>",
             ]

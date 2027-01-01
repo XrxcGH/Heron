@@ -117,9 +117,11 @@ const PLACES: &str = "SELECT folder_id, uid_validity, server_uid FROM place CROS
 
 /// Messages that wait to be found after a renumbering, and have the Message-ID or none, sender, date, size, and subject
 /// of this one. Without a Message-ID, also the time of arrival. The copy of a message from a mailing list has more
-/// headers, and so another size. With a Gmail id (?8), it can be in any folder, as long as it has no other Gmail id.
+/// headers, and so another size. With a Gmail id (?8), it can be in any folder, as long as it has no other Gmail id. One
+/// that waits in All Mail can arrive in any folder, because the account may have left Gmail.
 const RENUMBERED: &str = "SELECT message.id FROM message CROSS JOIN renumbered
-    ON renumbered.message_id = message.id AND (?8 OR renumbered.folder_id = ?1)
+    ON renumbered.message_id = message.id AND (?8 OR renumbered.folder_id = ?1
+      OR EXISTS (SELECT 1 FROM folder WHERE folder.id = renumbered.folder_id AND role = 'all'))
     WHERE message.account_id = ?2 AND message.message_id IS ?3 AND sender_address = ?4 AND sent IS ?5
       AND size = ?6 AND subject = ?7 AND (?3 IS NOT NULL OR received = ?9) AND (NOT ?8 OR gmail_id IS NULL)
     ORDER BY received = ?9 DESC, message.id";

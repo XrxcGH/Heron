@@ -1441,7 +1441,7 @@ mod tests {
     #[test]
     fn old_mail_shows_while_an_account_moves_to_or_from_gmail() {
         let (_dir, mut store) = store();
-        add_home(&mut store, 11, 1, &raw("a", "Subject: In\r\n"), &["\\Inbox"]);
+        let first = add_home(&mut store, 11, 1, &raw("a", "Subject: In\r\n"), &["\\Inbox"]);
         add_home(&mut store, 11, 2, &raw("b", "Subject: Filed\r\n"), &[]);
         add(&mut store, 1, 0, &raw("w", "Subject: Work\r\n"), 10, false);
         let kind = |store: &Store, account: i64, kind: &str| {
@@ -1453,6 +1453,25 @@ mod tests {
         check(&store);
         assert_eq!(subjects(&store, Some("home"), Folder::Inbox), ["In"]);
         assert_eq!(subjects(&store, Some("home"), Folder::Archive), ["Filed"]);
+        // The same message at the new server, in its inbox.
+        let [inbox, ..] = hide_all_mail(&mut store);
+        let arrived = Arrived {
+            account: 2,
+            received: 1,
+            gmail: None,
+            uid_validity: None,
+            place: Place {
+                folder: inbox,
+                server_uid: Some(9),
+                seen: false,
+                flagged: false,
+                answered: false,
+            },
+        };
+        let again = store.add_message(&parse(raw("a", "Subject: In\r\n").as_bytes()), arrived, &[]);
+        assert_eq!(again.unwrap(), first);
+        check(&store);
+        assert_eq!(subjects(&store, Some("home"), Folder::Inbox), ["In"]);
 
         // The other way around: All Mail of Gmail is listed beside the old inbox.
         kind(&store, 1, "gmail");
