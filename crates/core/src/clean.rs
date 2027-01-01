@@ -15,7 +15,7 @@ use html5ever::{
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Write,
     mem,
     rc::Rc,
@@ -218,6 +218,8 @@ const LONGEST_NAME: usize = 255;
 const MOST_JOINS: usize = 20_000;
 /// How many steps it may take to know whether the pieces of all links can make a name.
 const MOST_STEPS: usize = 200_000;
+/// How many ends are tried with pieces that a style can move. Each one is looked up in the long list of ends.
+const MOST_ENDS: usize = 50_000;
 /// How many pieces one name can be made of, or hide.
 const MOST_PIECES: usize = 10;
 /// Dots of other scripts, and other characters that look like one.
@@ -355,9 +357,14 @@ impl Ways {
             ways.apart |= css.to_ascii_lowercase().contains("unicode-bidi");
             ways.from_right |= *dir == Some("rtl");
             auto |= *dir == Some("auto");
+            // Only styles, because `Order: 5` in the text moves nothing.
+            ways.moves |= [css, body].iter().any(|css| moves(&css.to_ascii_lowercase()));
+            ways.moves |= read(safe, false).iter().any(|token| match token {
+                Token::TagToken(tag) => attribute(tag, "style").is_some_and(|css| moves(&css.to_ascii_lowercase())),
+                _ => false,
+            });
             for text in [safe, css, body] {
                 let text = text.to_ascii_lowercase();
-                ways.moves |= moves(&text);
                 ways.letters |= text.contains("text-transform") || text.contains("-caps");
                 ways.small |= text.contains("lowercase");
                 auto |= text.contains("dir=\"auto") || text.contains("plaintext");
@@ -391,7 +398,15 @@ fn moves(text: &str) -> bool {
             .find_map(|maker| name.strip_prefix(maker))
             .unwrap_or(name);
         let negative = value.contains('-');
+        let zero = |value: &str| {
+            let rest = value.trim_start().trim_start_matches(['0', '.']);
+            value.trim_start().starts_with('0') && !rest.starts_with(|c: char| c.is_ascii_digit())
+        };
         value.contains("reverse")
+            // A line without height lies over the next one.
+            || (name.ends_with("height") && !name.starts_with("min-") && zero(value))
+            || (name.ends_with("block-size") && !name.starts_with("min-") && zero(value))
+            || (name == "font" && value.split_once('/').is_some_and(|(_, line)| zero(line)))
             || [
                 "float",
                 "order",
@@ -1721,7 +1736,7 @@ impl Said {
             ended > 0
         } else {
             // A browser shows these first or last, wherever they are written.
-            let moved = ["summary", "caption", "thead", "tfoot"].contains(&name);
+            let moved = ["summary", "legend", "caption", "thead", "tfoot"].contains(&name);
             self.moved |= moved;
             // The small text above a word is not part of it, and it can be empty.
             let edge = styled
@@ -2211,7 +2226,7 @@ fn join_pieces(pieces: &[&Bit], to: &Target, tried: &mut Tried) -> Option<String
 }
 
 /// The other site that the pieces could name in another order, which a style can give them. Which order shows is not known, so
-/// it is enough that a piece holds an end of a site, or a dot that another piece could complete.
+/// it is enough that a piece holds an end of a site after a dot, or a dot that other pieces could complete to one.
 /// Known limit: only the pieces of one link are looked at, not a link and what stands beside it.
 fn moved_name(pieces: &[&Bit], to: &Target, tried: &mut Tried) -> Option<String> {
     let named = |bit: &&&Bit| bit.text.contains(|c: char| c.is_alphanumeric() || c == '.');
@@ -2220,47 +2235,105 @@ fn moved_name(pieces: &[&Bit], to: &Target, tried: &mut Tried) -> Option<String>
         let start = word.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
         start.to_lowercase()
     };
-    let firsts: BTreeSet<&str> = pieces
+    let digits = |word: &str| word.chars().all(char::is_numeric);
+    // The first and last word of each piece without the spaces around it, and whether it has more than one.
+    let words: Vec<(&str, &str, bool)> = pieces
         .iter()
-        .map(|piece| &*piece.first)
-        .filter(|first| !first.is_empty())
+        .map(|piece| {
+            let text = piece.text.trim();
+            let first = text.split(between_words).next().unwrap_or("");
+            let last = text.rsplit(between_words).next().unwrap_or("");
+            let cut = |at: usize| first.floor_char_boundary(at);
+            let last = &last[last.ceil_char_boundary(last.len().saturating_sub(LONGEST_NAME))..];
+            (&first[..cut(LONGEST_NAME)], last, first.len() < text.len())
+        })
         .collect();
+    // Each first word once, with its piece if only one piece starts with it, because a piece does not complete itself.
+    let mut nexts: BTreeMap<(&str, bool), Option<usize>> = BTreeMap::new();
+    for (place, &(first, _, more)) in words.iter().enumerate() {
+        if !first.is_empty() {
+            nexts
+                .entry((first, more))
+                .and_modify(|only| *only = None)
+                .or_insert(Some(place));
+        }
+    }
     // An end can be spelled in several short pieces, as `n` and `et`.
-    let short = pieces.iter().any(|piece| {
-        let word = piece.text.trim();
-        (1..=3).contains(&word.chars().count()) && word.chars().all(|c| c.is_alphanumeric() && !c.is_uppercase())
-    });
-    for piece in pieces {
-        for (word, last) in [(&piece.first, false), (&piece.last, true)] {
-            let Some((_, end)) = word.rsplit_once('.') else {
+    let parts: BTreeSet<String> = words
+        .iter()
+        .filter(|(first, _, more)| !more && first.chars().count() <= 4 && first.chars().all(char::is_alphanumeric))
+        .filter(|(first, ..)| !digits(first))
+        .map(|(first, ..)| first.to_lowercase())
+        .collect();
+    for (place, &(first, last, more)) in words.iter().enumerate() {
+        for (word, at_end) in [(first, false), (last, true)] {
+            let Some((before, end)) = word.rsplit_once('.') else {
                 continue;
             };
+            let named = before.contains(char::is_alphanumeric);
+            let start = letters(end);
             // The address of the link itself can be in a piece.
             let reading = Reading::default();
-            if !sites_in(word, reading).is_empty() && to.other(word, reading).is_none() {
+            let found = !sites_in(word, reading).is_empty();
+            if found && to.other(word, reading).is_none() {
                 continue;
             }
-            let start = letters(end);
+            // `ASP.NET` is a whole word, which is no site. `bank.c` can still go on.
+            if !found && named && is_an_end(&start) {
+                continue;
+            }
             let shown = || Some(word.chars().take(100).collect());
-            if often_an_end(&start) || (end.contains('/') && is_an_end(&start)) {
+            if often_an_end(&start) || (is_an_end(&start) && (end.contains('/') || !in_list(CODE, &start))) {
                 return shown();
             }
             // Only a dot at the end of a piece can go on in another one.
-            if !last || start.len() != end.len() {
+            if !at_end || start.len() != end.len() {
                 continue;
             }
-            if short {
-                return shown();
-            }
-            for next in &firsts {
+            // After a sentence, `by` and `in` are words. After `bank.` alone, they are ends.
+            let alone = named && !more;
+            let is_word = |part: &str| !alone && in_list(WORDS, part);
+            for (&(next, more), &only) in &nexts {
+                if only == Some(place) {
+                    continue;
+                }
                 tried.moved += 1;
-                if tried.moved > MOST_STEPS {
+                if tried.moved > MOST_ENDS {
                     return shown();
                 }
-                let sentence = !to.small && new_sentence(word, next);
-                let next = letters(next);
-                if !sentence && !next.is_empty() && is_an_end(&format!("{start}{next}")) {
+                let part = letters(next);
+                // `App` after `bank.` alone can be its end. After a sentence, or if it is longer, it starts the next one.
+                let short = alone && !more && part.chars().count() <= 3;
+                let sentence =
+                    !short && !to.small && new_sentence(word, next) && (more || next.contains(char::is_lowercase));
+                // `kim_92` is one name.
+                let joined = next
+                    .to_lowercase()
+                    .strip_prefix(&part)
+                    .is_some_and(|rest| rest.starts_with('_'));
+                if part.is_empty() || digits(&part) || is_word(&part) || sentence || joined {
+                    continue;
+                }
+                let end = format!("{start}{part}");
+                if often_an_end(&end) || (next.contains('/') && is_an_end(&end)) {
                     return shown();
+                }
+            }
+            // Two short pieces, or three if the first two are very short.
+            let mut so_far = vec![(start, 0)];
+            while let Some((joined, count)) = so_far.pop() {
+                for part in parts.iter().filter(|part| !is_word(part)) {
+                    tried.moved += 1;
+                    if tried.moved > MOST_ENDS {
+                        return shown();
+                    }
+                    let end = format!("{joined}{part}");
+                    if count > 0 && often_an_end(&end) {
+                        return shown();
+                    }
+                    if count == 0 || (count == 1 && end.len() <= 3) {
+                        so_far.push((end, count + 1));
+                    }
                 }
             }
         }
@@ -2277,6 +2350,9 @@ fn new_sentence(before: &str, next: &str) -> bool {
         .to_lowercase();
     before.ends_with('.') && next.starts_with(char::is_uppercase) && !OLDEST.contains(&&*word)
 }
+
+/// Ordinary words that are also ends of sites.
+const WORDS: &str = "am as at be by do in is it me my no of so to us we you";
 
 /// These are the ends of sites, however they are written.
 const OLDEST: &[&str] = &["com", "net", "org", "edu", "gov"];
@@ -4632,6 +4708,160 @@ mod tests {
         assert_eq!(
             clean(&["<div dir=rtl>x</div>", "<p>Newsletter</p>"], pictures).dir,
             None
+        );
+    }
+
+    #[test]
+    fn everyday_links_do_not_ask_and_moved_names_do() {
+        let row = "<a href=https://example.com/ style=display:flex;flex-direction:row-reverse>";
+        let end =
+            "<a href=https://example.com/ style=display:flex;flex-direction:row-reverse;justify-content:flex-end>";
+        let narrow = "<a href=https://example.com/ style=display:inline-block;width:300px>";
+        let plain = "<a href=https://example.com/>";
+        let placed = "<a href=https://example.com/ style=position:relative>";
+        let spans = |open: &str, parts: &[&str]| format!("{open}<span>{}</span></a>", parts.join("</span><span>"));
+        let mut tricks: Vec<String> = [
+            &["DE", "DEUTSCHE-BANK."][..],
+            &["T", "NE", "BANK."],
+            &[".NET", "BANK"],
+            &["ices", "serv", "bank."],
+            &["/login", "app", "bank."],
+            &["App", "bank."],
+            &["&#8228;net", "bank"],
+            &[".n", "et", "bank"],
+            &[".photo", "graphy", "bank"],
+            &["graphy", ".photo", "bank"],
+            &[".zip", "bank"],
+            &[".net", "example.com-bank"],
+            &[".example.org", "bank"],
+        ]
+        .iter()
+        .map(|parts| spans(row, parts))
+        .collect();
+        tricks.extend(
+            [
+                &[" .net ", "bank"][..],
+                &["net ", "bank. "],
+                &[" .net", "bank"],
+                &[".net ", "bank"],
+                &["DE", "DEUTSCHE-BANK."],
+            ]
+            .iter()
+            .map(|parts| spans(end, parts)),
+        );
+        tricks.extend(
+            [
+                "<div style=height:0;padding-left:40px>.net</div><div>bank</div></a>",
+                "<div style=line-height:0;padding-left:40px>.net</div><div style=line-height:0>bank</div></a>",
+                "<div style=\"max-height:0;padding-left:40px\">.net</div><div>bank</div></a>",
+                "<div style=height:0;padding-left:40px>net</div><div>bank.</div></a>",
+                "<div style=height:0;margin-left:40px>.net</div>bank</a>",
+                "<span style=float:right>\u{3002}net</span><span>bank</span></a>",
+            ]
+            .map(|text| format!("{narrow}{text}")),
+        );
+        tricks.extend(
+            [
+                "<a href=https://example.com/ style=display:inline-block;width:72px><div style=height:0;text-align:right>.net</div><div>bank</div></a>",
+                "<a href=https://example.com/ style=display:inline-block;width:69px;font-family:arial;font-size:16px><div style=height:0;text-align:right>.net</div><div>bank</div></a>",
+                "<a href=https://example.com/ style=display:inline-block;width:300px;font-family:arial;font-size:16px><div style=height:0;padding-left:36px>.net</div><div>bank</div></a>",
+                "<a href=https://example.com/><fieldset><div>.net</div><legend>bank</legend></fieldset></a>",
+                "<a href=https://example.com/ style=position:relative><fieldset><div>.net</div><legend>bank</legend></fieldset></a>",
+                "<a href=https://example.com/><details><div>.net</div><summary>bank</summary></details></a>",
+                "<a href=https://example.com/ style=display:flex;flex-wrap:wrap-reverse><span>.net</span><span>bank</span></a>",
+                "<style>span:nth-child(1){float:right}</style><a href=https://example.com/><span>.net</span><span>bank</span></a>",
+                "<style>a:first-line{float:right}</style><a href=https://example.com/ style=\"--x:relative;position:var(--x)\"><span>.net</span><span>bank</span></a>",
+                "<a href=https://example.com/><div style=float:right> .net </div><div style=float:right>bank</div></a>",
+                "<a href=https://example.com/><table dir=rtl align=left cellpadding=0 cellspacing=0><tr><td>.net</td><td>bank</td></tr></table></a>",
+                "<a href=https://example.com/><table align=right cellpadding=0 cellspacing=0><tr><td>.net</td></tr></table><table align=right cellpadding=0 cellspacing=0><tr><td>bank</td></tr></table></a>",
+            ]
+            .map(String::from),
+        );
+
+        let float = "<div style=float:left></div>";
+        let mut everyday: Vec<String> = [
+            "<style>td{float:left}</style><a href=https://example.com/><strong>Anna</strong> and <strong>Ben</strong> commented on your post.</a>",
+            "<style>td{float:left}</style><a href=https://example.com/>You have <b>3</b> new messages.</a>",
+            "<style>.b{letter-spacing:-0.5px}</style><a href=https://example.com/><div>Save <b>20</b> today.</div></a>",
+            "<p>Order: 123456</p><a href=https://example.com/>You have <b>3</b> new messages.</a>",
+            "<div dir=rtl><a href=https://example.com/><b>\u{5e9}\u{5dc}\u{5d5}\u{5dd}</b> <span>\u{5dc}\u{5da}</span> <span style=color:red>\u{5d9}\u{5e9} \u{5d4}\u{5d5}\u{5d3}\u{5e2}\u{5d4}.</span></a></div>",
+            "<div dir=rtl><a href=https://example.com/><b style=color:red>\u{5e9}\u{5dc}\u{5d5}\u{5dd}</b> <span style=color:red>\u{5dc}\u{5da}</span> <span style=color:red>\u{5d9}\u{5e9} \u{5d4}\u{5d5}\u{5d3}\u{5e2}\u{5d4}.</span></a></div>",
+            "<div dir=rtl><a href=https://example.com/><b style=color:red>20</b> <span style=color:red>\u{5d4}\u{5d5}\u{5d3}\u{5e2}\u{5d5}\u{5ea} \u{5d7}\u{5d3}\u{5e9}\u{5d5}\u{5ea}.</span></a></div>",
+            "<style>p{letter-spacing:-0.2px}</style><a href=https://example.com/a/b/pull/1><b>#12</b> Fix the build. <i>by</i> sam</a>",
+            "<p>order: 5</p><a href=https://example.com/>Terms <b>of</b> Service.</a>",
+            "<style>.btn{margin:-1px}</style><a href=https://example.com/><p>Hello.</p><p>See it at 9.</p></a>",
+            "<style>img{float:left}</style><a href=https://shop.example.com/><span>Nike Inc.</span><span>Air 90</span><span>$99</span></a>",
+            "<style>@media screen and (max-width:600px){.c{display:table-cell}}</style><a href=https://example.com/>Get <strong>50%</strong> off <strong>all</strong> shoes.</a>",
+            "<a href=https://example.com/>You have <b>3</b> new messages.</a>",
+            // Controls of the tricks: one piece, two links, and pieces that stay in the order they are read.
+            "<style>.a{float:right}</style><a class=a href=https://example.com/>.net</a><a class=a href=https://example.com/>bank</a>",
+            "<a href=https://example.com/ style=\"display:grid\"><span>.net</span><span>bank</span></a>",
+            "<a href=https://example.com/><table><tr><td valign=bottom>.net</td></tr></table></a>",
+            "<a href=https://com.example/ style=display:flex;flex-direction:row-reverse><span>bank.com.example</span></a>",
+        ]
+        .map(String::from)
+        .into();
+        everyday.extend(
+            [
+                "<div>New</div><div>for you</div><div>Fresh bread.</div>",
+                "<div>Fresh bread.</div><div>new</div>",
+            ]
+            .map(|text| format!("{placed}{text}</a>")),
+        );
+        everyday.extend(
+            [
+                "<b>ASP.NET</b> <span>tutorial</span></a>",
+                "<b>Telefonica S.A</b> <span>report</span></a>",
+                "<b>News from the U.K</b> <span>and more</span></a>",
+                "<b>Read it.</b> <span>now</span></a>",
+                "<img src=https://example.com/a.png alt=\"Logo\"><b>24</b><span>Hours left.</span></a>",
+                "<div>$</div><div>9</div><div>Offer ends soon.</div></a>",
+                "Hello <b>you</b></a> text. <a href=https://example.com/>Read more.</a>",
+            ]
+            .map(|text| format!("{float}{plain}{text}")),
+        );
+        // Newsletters, shops, calendars, and social sites.
+        let style = "<style>td{float:left}a{position:relative}.gap{height:0;line-height:0;margin:-1px}</style>";
+        everyday.extend(
+            [
+                "<b>Read</b> the full story.",
+                "<span>View</span> this email in your <span>browser.</span>",
+                "<div>This week in the garden.</div><div>Five things to plant</div>",
+                "<b>Unsubscribe</b> or <b>manage</b> your preferences.",
+                "Issue <b>42</b>: what we learned.",
+                "<div>Thanks for reading.</div><div>See you next week</div>",
+                "<div>Your order has shipped.</div><div>Track package</div>",
+                "Save <b>up to 40%</b> on boots.",
+                "<div>Only <b>2</b> left in stock.</div><div>Buy soon</div>",
+                "<div>Total: $45.90</div><div>Paid by card.</div>",
+                "<span>Size</span> <span>M</span> <span>Qty</span> <span>1</span>",
+                "<img src=a.png alt=\"Blue mug\"><div>Blue mug, 12 oz.</div><div>$14</div>",
+                "<div>Free returns.</div><div>Free shipping.</div>",
+                "<div>Rate your purchase.</div><div><b>1</b> <b>2</b> <b>3</b> <b>4</b> <b>5</b></div>",
+                "<b>Team meeting</b> <span>Mon, Jan. 4</span>",
+                "<div>Dentist</div><div>10:30 a.m. to 11 a.m.</div>",
+                "<b>Yes</b> <b>No</b> <b>Maybe</b>",
+                "<div>Lunch with Sam.</div><div>Add to calendar</div>",
+                "<div>When: Fri, Feb. 12</div><div>Where: Room 3.</div>",
+                "<b>Ana</b> liked your photo.",
+                "<b>Sam Lee</b> wants to connect. <span>Accept</span>",
+                "<div><b>5</b> people viewed your profile.</div><div>See all</div>",
+                "<b>New</b> follower: <b>kim_92</b>.",
+                "Reply to <b>Jo</b> on the thread.",
+                "<div>Happy birthday to Max.</div><div>Say hi</div>",
+                "<b>@lee</b> mentioned you in <b>#general</b>.",
+                "<div>Your weekly summary is ready.</div><div>Open dashboard</div>",
+                "We miss <b>you</b>.",
+                "Log <b>in</b> to your account.",
+                "<div class=gap>&nbsp;</div><div>Winter sale ends Sunday.</div><div>Shop now</div>",
+            ]
+            .map(|text| format!("{style}{plain}{text}</a>")),
+        );
+        let missed: Vec<&String> = tricks.iter().filter(|html| !asks(html)).collect();
+        let wrong: Vec<&String> = everyday.iter().filter(|html| asks(html)).collect();
+        assert!(
+            missed.is_empty() && wrong.is_empty(),
+            "missed: {missed:#?}\nasked: {wrong:#?}"
         );
     }
 
