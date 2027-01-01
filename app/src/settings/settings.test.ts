@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyTheme } from '../theme/applyTheme';
-import { DEFAULT_SETTINGS as D, keepSame, parseSettings, saveSettings, type Settings } from './settings';
+import { DEFAULT_SETTINGS as D, keepSame, loadSettings, parseSettings, saveSettings, type Settings } from './settings';
 
 describe('parseSettings', () => {
   it('uses the defaults when nothing usable is stored', () => {
@@ -58,6 +58,27 @@ describe('saveSettings', () => {
     const stored = storage('{');
     saveSettings(D, { ...D, mode: 'dark' });
     expect(JSON.parse(stored.text)).toEqual({ mode: 'dark' });
+  });
+  it('keeps what a newer version stored inside the list, the layout, and the accounts', () => {
+    const newer = { color: '#112233', pattern: 12 };
+    const stored = storage(JSON.stringify({ list: { ...D.list, future: 1 }, layout: { ...D.layout, future: 2 }, accounts: { a: newer, b: { color: '#445566', pattern: 2 } } }));
+    const before = parseSettings(stored.text);
+    const look = { color: '#000000', pattern: 1 };
+    saveSettings(before, { ...before, list: { ...before.list, edges: false }, layout: { ...before.layout, view: 'single' }, accounts: { c: look } });
+    expect(JSON.parse(stored.text)).toEqual({ list: { ...D.list, edges: false, future: 1 }, layout: { ...D.layout, view: 'single', future: 2 }, accounts: { a: newer, c: look } });
+  });
+  it('goes on when settings cannot be read or stored', () => {
+    const fail = () => {
+      throw new Error('made up');
+    };
+    const setItem = vi.fn();
+    vi.stubGlobal('localStorage', { getItem: fail, setItem });
+    expect(loadSettings()).toEqual(D);
+    saveSettings(D, { ...D, mode: 'dark' });
+    // What could not be read is not written over.
+    expect(setItem).not.toHaveBeenCalled();
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: fail });
+    expect(() => saveSettings(D, { ...D, mode: 'dark' })).not.toThrow();
   });
 });
 

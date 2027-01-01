@@ -60,7 +60,7 @@ export function TrayDialog({ mailOpen, onShown, onRead, onHidden, onCloseWindow,
     <dialog ref={dialog} aria-labelledby="tray-title" onCancel={answer(onCancel)}>
       <h2 id="tray-title">Heron keeps running</h2>
       <div className="dialog-body" role="group" aria-labelledby="tray-title" tabIndex={0}>
-        <p>When you close the window, Heron stays in the tray beside the clock{mailOpen && ', so that mail can keep arriving'}. Windows may keep its icon behind the small arrow there.</p>
+        <p>When you close the window, Heron stays in the tray beside the clock{mailOpen && ', so that mail from your accounts can keep arriving'}. Windows may keep its icon behind the small arrow there.</p>
         <p>Click the icon to open the window again. To stop Heron, right-click the icon and choose Quit, or use the File menu.</p>
       </div>
       <div className="dialog-buttons">

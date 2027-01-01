@@ -20,6 +20,8 @@ const MISLEADING = { address: `https://${'accounts.'.repeat(6)}example.net/sign-
 /** Stands in for the part of the app that cleans messages, which a plain browser does not have. Runs in the page, before the app. */
 function standIn(document_) {
   if (window !== top) return;
+  // A state that breaks the page on purpose says so, or the words about it in the console would count as a fault.
+  if (location.protocol !== 'data:' && sessionStorage.getItem('ui-audit-crash')) console.error = () => {};
   const calls = [];
   const heard = new Map();
   let id = 0;
@@ -101,6 +103,8 @@ const STORED = [
   { is: 'unreadable' },
   { is: 'keyMissing' },
   { is: 'keyDamaged' },
+  { is: 'keyRefused' },
+  { is: 'diskUnreadable' },
   { is: 'aside', folders: [ASIDE], copies: [], older: false },
   { is: 'aside', folders: [ASIDE], copies: [`${ASIDE}\\heron.db.before-upgrade`], older: false, also: ' with a good copy' },
   { is: 'aside', folders: [ASIDE], copies: [], older: true, also: ' from an older copy' },
@@ -252,6 +256,15 @@ async function frameStates(page, open, state) {
     await page.getByRole('dialog').waitFor();
     await state(`dialog: stored mail ${stored.is}${stored.also ?? ''}`);
   }
+  // An answer without its folders cannot be drawn, so the error screen shows.
+  await page.evaluate(() => {
+    sessionStorage.setItem('ui-audit-stored', '{"is":"aside"}');
+    sessionStorage.setItem('ui-audit-crash', 'on');
+  });
+  await page.reload();
+  await page.getByRole('alertdialog').waitFor();
+  await state('dialog: Heron ran into a problem');
+  await page.evaluate(() => sessionStorage.removeItem('ui-audit-crash'));
   await page.evaluate(() => sessionStorage.removeItem('ui-audit-stored'));
   await page.evaluate(() => sessionStorage.setItem('ui-audit-startup', 'off'));
   await open();

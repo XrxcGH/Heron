@@ -1,4 +1,5 @@
 //! Brings the window back when a process of WebView2 ends or hangs. Without this it stays blank, because Tauri and wry leave that to the app.
+//! Also takes from WebView2 what belongs to a browser and not to Heron.
 
 use crate::{startup, storage};
 use std::{
@@ -7,7 +8,10 @@ use std::{
 };
 use tauri::{Manager, WebviewWindow};
 use webview2_com::{
+    take_pwstr, ContextMenuRequestedEventHandler,
     Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2, ICoreWebView2ContextMenuItem, ICoreWebView2Settings3, ICoreWebView2_11,
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
         COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
@@ -15,6 +19,23 @@ use webview2_com::{
     },
     ProcessFailedEventHandler,
 };
+use windows_core::Interface;
+
+/// What stays in the menu of the right button, by the names of WebView2. The rest reloads, prints, saves, or leaves the
+/// page, and a name that a later WebView2 adds stays out too. `spellCheck` is every spelling suggestion.
+const STAYS: [&str; 11] = [
+    "undo",
+    "redo",
+    "cut",
+    "copy",
+    "paste",
+    "pasteAndMatchStyle",
+    "selectAll",
+    "spellCheck",
+    "copyLinkLocation",
+    "copyImage",
+    "copyImageLocation",
+];
 
 /// A failure this soon after the last one is left alone, so that nothing loops.
 const SOON: Duration = Duration::from_secs(60);
@@ -80,6 +101,69 @@ impl Failures {
     }
 }
 
+/// Which entries of a menu to take out, the last one first, so that the others keep their places. `None` is a line. A
+/// line stays only between two entries that stay.
+fn taken_out(names: &[Option<String>]) -> Vec<usize> {
+    let (mut out, mut line, mut above) = (Vec::new(), None, false);
+    for (at, name) in names.iter().enumerate() {
+        match name {
+            None if above && line.is_none() => line = Some(at),
+            Some(name) if STAYS.contains(&name.as_str()) => (line, above) = (None, true),
+            _ => out.push(at),
+        }
+    }
+    out.extend(line);
+    out.sort_unstable_by(|a, b| b.cmp(a));
+    out
+}
+
+/// The name of an entry in a menu, or `None` for a line.
+///
+/// # Safety
+///
+/// Only on the thread of the page.
+unsafe fn entry(item: &ICoreWebView2ContextMenuItem) -> windows_core::Result<Option<String>> {
+    let mut kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND::default();
+    item.Kind(&mut kind)?;
+    if kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR {
+        return Ok(None);
+    }
+    let mut name = Default::default();
+    item.Name(&mut name)?;
+    Ok(Some(take_pwstr(name)))
+}
+
+/// Turns off the keys of a browser, such as F5 and Ctrl+P, and shortens the menu of the right button. The page still gets
+/// the keys, so its own shortcuts work, and the keys that edit text stay with WebView2.
+///
+/// # Safety
+///
+/// Only on the thread of the page.
+unsafe fn keep_to_heron(page: &ICoreWebView2) -> windows_core::Result<()> {
+    page.Settings()?
+        .cast::<ICoreWebView2Settings3>()?
+        .SetAreBrowserAcceleratorKeysEnabled(false)?;
+    let handler = ContextMenuRequestedEventHandler::create(Box::new(|_, asked| {
+        let Some(asked) = asked else { return Ok(()) };
+        // SAFETY: WebView2 gives these objects on the thread of the page, and `count` is there to be written.
+        unsafe {
+            let items = asked.MenuItems()?;
+            let mut count = 0;
+            items.Count(&mut count)?;
+            let names = (0..count)
+                .map(|at| entry(&items.GetValueAtIndex(at)?))
+                .collect::<windows_core::Result<Vec<_>>>()?;
+            for at in taken_out(&names) {
+                items.RemoveValueAtIndex(at as u32)?;
+            }
+        }
+        Ok(())
+    }));
+    let mut token = 0;
+    page.cast::<ICoreWebView2_11>()?
+        .add_ContextMenuRequested(&handler, &mut token)
+}
+
 /// Only for the main window, once.
 pub fn watch(window: &WebviewWindow) -> tauri::Result<()> {
     let mut failures = Failures::default();
@@ -115,6 +199,17 @@ pub fn watch(window: &WebviewWindow) -> tauri::Result<()> {
                 .CoreWebView2()
                 .and_then(|page| page.add_ProcessFailed(&handler, &mut token))
         };
+        // Development needs F5 and the whole menu.
+        if !tauri::is_dev() {
+            // Without this, the keys and the menu of a browser stay.
+            // SAFETY: as above, on the thread of the page.
+            let _ = unsafe {
+                webview
+                    .controller()
+                    .CoreWebView2()
+                    .and_then(|page| keep_to_heron(&page))
+            };
+        }
     })
 }
 
@@ -162,6 +257,33 @@ mod tests {
         assert_eq!(failures.answer(EXITED, start + HUNG), Some(Recovery::Reload));
         assert_eq!(failures.answer(MESSAGE, start + SOON), None);
         assert_eq!(failures.answer(EXITED, start + HUNG + SOON), Some(Recovery::Reload));
+    }
+
+    #[test]
+    fn the_menu_keeps_what_edits_text_and_no_line_at_an_end() {
+        let menu = |names: &str| {
+            let mut names: Vec<_> = names
+                .split(' ')
+                .map(|name| (name != "-").then(|| name.to_string()))
+                .collect();
+            for at in taken_out(&names) {
+                names.remove(at);
+            }
+            names
+                .into_iter()
+                .map(|name| name.unwrap_or("-".into()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(menu("back forward reload - saveAs print - createQrCode"), "");
+        assert_eq!(
+            menu("spellCheck spellCheck - emoji - undo redo - cut copy paste selectAll - print"),
+            "spellCheck spellCheck - undo redo - cut copy paste selectAll"
+        );
+        assert_eq!(
+            menu("- openLinkInNewWindow saveLinkAs copyLinkLocation - share"),
+            "copyLinkLocation"
+        );
     }
 
     #[test]

@@ -56,7 +56,7 @@ it('tells a new person once that Heron keeps running', async () => {
   expect(native.tray.explains).toHaveBeenLastCalledWith(false);
 });
 
-const PROMISE = 'so that mail can keep arriving';
+const PROMISE = 'so that mail from your accounts can keep arriving';
 
 it.each<[Stored, boolean]>([
   [{ is: 'ready' }, true],
