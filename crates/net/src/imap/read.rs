@@ -10,8 +10,10 @@ use tokio::{
 
 /// For each step that waits for the server.
 pub(super) const PATIENCE: Duration = Duration::from_secs(60);
-/// For one reply, also one with a large message on a slow line.
-const LONGEST_REPLY: Duration = Duration::from_secs(15 * 60);
+/// For each `STEP` of a reply. A large message on a slow line arrives as long as it grows, and a server cannot keep this
+/// waiting with a few bytes at a time.
+const LONGEST_STEP: Duration = Duration::from_secs(15 * 60);
+const STEP: usize = 1 << 20;
 /// The answer to a search is one line with all numbers.
 const MOST_LINE: usize = 16 << 20;
 /// Some servers say a smaller size than a message has, so this is above the largest message.
@@ -27,7 +29,8 @@ pub(super) trait Source {
 
 impl<S: AsyncBufRead + Unpin> Source for S {
     async fn response(&mut self) -> Result<Vec<u8>, ImapError> {
-        let end = Instant::now() + LONGEST_REPLY;
+        let mut end = Instant::now() + LONGEST_STEP;
+        let mut next = STEP;
         let mut all = vec![];
         // `Some` while a literal is read, with the bytes that are still to come.
         let mut literal: Option<usize> = None;
@@ -52,6 +55,9 @@ impl<S: AsyncBufRead + Unpin> Source for S {
             };
             all.extend_from_slice(&bytes[..used]);
             self.consume(used);
+            if all.len() >= next {
+                (end, next) = (Instant::now() + LONGEST_STEP, all.len() + STEP);
+            }
             if let Some(left) = &mut literal {
                 *left -= used;
                 if *left == 0 {
@@ -340,6 +346,38 @@ pub(super) fn vanished(reply: &[u8]) -> Option<Option<Vec<RangeInclusive<u32>>>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{
+        io::{duplex, AsyncWriteExt, BufReader},
+        time::sleep,
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_on_a_slow_line_arrives_as_long_as_it_grows() {
+        const SIZE: usize = 3 * STEP;
+        // Each half minute. The first takes 24 minutes for all of it, and the second hours for one step.
+        for (piece, arrives) in [(64 << 10, true), (1 << 10, false)] {
+            let (mut server, client) = duplex(STEP);
+            let write = async {
+                let start = format!("* 1 FETCH (X {{{SIZE}}}\r\n");
+                server.write_all(start.as_bytes()).await.unwrap();
+                for _ in 0..SIZE / piece {
+                    sleep(Duration::from_secs(30)).await;
+                    server.write_all(&vec![b'a'; piece]).await.unwrap();
+                }
+                server.write_all(b")\r\n").await.unwrap();
+                std::future::pending::<()>().await;
+            };
+            let mut client = BufReader::new(client);
+            let reply = tokio::select! {
+                reply = client.response() => reply,
+                () = write => unreachable!(),
+            };
+            match arrives {
+                true => assert!(reply.unwrap().len() > SIZE),
+                false => assert_eq!(reply, Err(CheckError::TooSlow.into())),
+            }
+        }
+    }
 
     #[test]
     fn dates_count_from_1970() {

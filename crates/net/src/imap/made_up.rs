@@ -117,8 +117,34 @@ pub struct State {
     pub mute: bool,
     /// IDLE says nothing until it ends.
     pub quiet: bool,
-    /// For a command that starts with the first text, the second is all that comes before its end.
+    /// For a command that starts with the first text, the second is all that comes before its end. One that starts with
+    /// `NO ` or `BAD ` is the end itself.
     pub answers: Vec<(&'static str, String)>,
+    pub fails: Option<Fails>,
+    /// A command was left without an end.
+    pub stalled: bool,
+}
+
+/// A fault at the commands for the folder `path` that hold `at`: `EXAMINE`, `INTERNALDATE`, or `BODY.PEEK[]`. With
+/// `uid`, only a FETCH that includes this number, after what comes before it.
+#[derive(Debug, Clone)]
+pub struct Fails {
+    pub at: &'static str,
+    pub path: String,
+    pub uid: Option<u32>,
+    pub how: How,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// Ends the connection without a word.
+    Drop,
+    /// Says nothing more.
+    Stall,
+    /// Starts a reply above every limit.
+    TooLarge,
+    /// This is the end of the command.
+    Says(&'static str),
 }
 
 impl State {
@@ -153,6 +179,8 @@ impl State {
             mute: false,
             quiet: false,
             answers: vec![],
+            fails: None,
+            stalled: false,
         }
     }
 
@@ -374,8 +402,15 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<Mutex<St
         let mut out = vec![];
         let limit_code;
         let mut end = "OK done";
+        let mut fails = None;
+        let said;
         if let Some(answer) = answer {
-            out = answer.into_bytes();
+            if answer.starts_with("NO ") || answer.starts_with("BAD ") {
+                said = answer;
+                end = &said;
+            } else {
+                out = answer.into_bytes();
+            }
         } else if up == "CAPABILITY" {
             let state = state.lock().unwrap();
             let offered = [
@@ -417,7 +452,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<Mutex<St
             // The path stands in quotes, with its own quotes and backslashes escaped.
             let quoted = command[8..].split(" (").next().unwrap_or_default();
             let path = quoted[1..quoted.len() - 1].replace("\\\"", "\"").replace("\\\\", "\\");
-            match examine(&state.lock().unwrap(), &path, &up) {
+            let state = state.lock().unwrap();
+            let fault = state
+                .fails
+                .as_ref()
+                .filter(|one| one.at == "EXAMINE" && one.path == path);
+            fails = fault.map(|one| one.how);
+            match examine(&state, &path, &up).filter(|_| fails.is_none()) {
                 Some(replies) => {
                     (out, open) = (replies, path);
                     news = news.resubscribe();
@@ -455,6 +496,16 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<Mutex<St
                 let fatal = wanted.iter().position(|uid| state.hangs_up.contains(uid));
                 let fatal = fatal.filter(|_| items.contains(state.hangs_up_at));
                 wanted.truncate(fatal.unwrap_or(wanted.len()));
+                let fault = state.fails.as_ref();
+                let fault = fault.filter(|one| one.path == open && items.contains(one.at));
+                let before = fault.and_then(|one| match one.uid {
+                    Some(uid) => wanted.iter().position(|number| *number == uid),
+                    None => Some(0),
+                });
+                if let Some(before) = before {
+                    wanted.truncate(before);
+                    fails = fault.map(|one| one.how);
+                }
                 out = fetches(&state, &open, &wanted, since, items);
                 (state.over_limit, fatal.is_some(), refused, code)
             };
@@ -515,6 +566,25 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<Mutex<St
             }
         } else if up != "ENABLE QRESYNC" {
             end = "BAD unknown command";
+        }
+        match fails {
+            None => {}
+            Some(How::Says(said)) => end = said,
+            Some(How::Drop) => {
+                send(&mut stream, &state, &out).await;
+                return close(&mut stream).await;
+            }
+            Some(how) => {
+                if how == How::TooLarge {
+                    out.extend(b"* 1 FETCH (X {999999999}\r\n");
+                } else {
+                    state.lock().unwrap().stalled = true;
+                }
+                send(&mut stream, &state, &out).await;
+                // Until the other side gives up.
+                while line(&mut stream).await.is_some() {}
+                return;
+            }
         }
         out.extend(format!("{tag} {end}\r\n").bytes());
         if !send(&mut stream, &state, &out).await {

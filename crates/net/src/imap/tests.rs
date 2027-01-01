@@ -406,14 +406,10 @@ fn the_words_of_a_server_are_told_apart() {
 #[tokio::test]
 async fn a_folder_with_such_words_in_its_name_is_only_refused() {
     let mut made = Made::gmail(0);
-    made.answers = vec![("EXAMINE", String::new())];
+    made.answers = vec![("EXAMINE", "NO Mailbox does not exist: Bandwidth limit".into())];
     let server = MadeUp::start(made).await;
     let mut imap = server.connect().await.unwrap();
-    // The made-up server says OK here, without what an opened folder says.
-    assert_eq!(
-        imap.open("Bandwidth limit", None).await,
-        Err(ImapError::Server(CheckError::Unexpected))
-    );
+    assert_eq!(imap.open("Bandwidth limit", None).await, Err(ImapError::Rejected));
 }
 
 #[tokio::test]

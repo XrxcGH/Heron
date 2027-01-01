@@ -362,8 +362,8 @@ impl<W: World> TaskHost<W> {
         }
     }
 
-    /// Stores the problem, unless it is there already. With `patient`, an account that synced before keeps what it
-    /// has, and this gives true.
+    /// Stores the problem, unless it is there already. With `patient`, an account that has mail keeps what it has,
+    /// and this gives true. A first sync can take days, so it need not have ended.
     // shortcut: when even this cannot be written, for example on a full disk, the page does not hear of the problem.
     // Keep it in memory beside the progress if people miss it.
     fn record(&self, problem: Problem, patient: bool) -> bool {
@@ -372,7 +372,7 @@ impl<W: World> TaskHost<W> {
             let Some(account) = self.account(store)? else {
                 return Ok((false, false));
             };
-            if patient && account.last_sync.is_some() {
+            if patient && (account.last_sync.is_some() || store.count_messages(&self.uid)? > 0) {
                 return Ok((true, false));
             }
             let new = account.problem.as_deref() != Some(code);
@@ -800,6 +800,27 @@ mod tests {
             start + SHORT * 3,
         );
         assert_eq!(shown().as_deref(), Some("reading.refused"));
+    }
+
+    #[test]
+    fn a_short_break_of_the_first_sync_is_shown_only_without_any_mail() {
+        let fake = fake(None);
+        let added = add(&fake, &password(nowhere()), PASSWORD);
+        let lost = heron_sync::Problem::Server(ImapError::Lost);
+        let host = || TaskHost::new(fake.clone(), added.uid.clone(), added.id);
+        host().failed(lost, Instant::now());
+        assert_eq!(account(&fake).problem.as_deref(), Some("reading.unreachable"));
+
+        let folder = fake.storage.with(|store, _| {
+            store.set_problem(added.id, None)?;
+            store.set_folders(added.id, &[("INBOX", Some("inbox"))])?;
+            let folder = store.folders(added.id)?.remove(0).id;
+            store.set_uid_validity(folder, 7)?;
+            Ok(folder)
+        });
+        crate::storage::tests::add(&fake.storage, added.id, folder.unwrap(), 1, "Subject: Hi\r\n\r\nHello");
+        host().failed(lost, Instant::now());
+        assert_eq!(account(&fake).problem, None);
     }
 
     #[tokio::test(start_paused = true)]

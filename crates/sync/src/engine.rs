@@ -22,13 +22,34 @@ const AGAIN: i64 = 5 * 60;
 const LATEST: i64 = 24 * 60 * 60;
 /// A message that was refused fewer times than this may be one that moved. Until it arrives, nothing is removed.
 const PATIENT: u32 = 3;
+//
+// One rule holds after a broken connection and after a folder got new numbers: nothing old goes until its new copy is
+// stored, and what was interrupted keeps its place in front. So removing is the third pass, which a sync that ends early
+// never reaches and `hold` skips. What did not arrive is asked for first, alone. It moves to the end only after it was
+// refused, or was alone when a connection ended, and only the server's own refusal ever lets removing go on without it.
 /// Messages that one step of `finish_renumbering` looks at.
 const FINISH: usize = 500;
 
 /// Syncs the account once.
 pub async fn sync_once<H: Host>(host: &H, connector: &Connector, account: &Account) -> Result<(), SyncError> {
     let mut imap = connect(host, connector, account).await?;
-    sync(host, &mut imap, account, Duration::MAX).await.map(drop)
+    let memory = &mut Memory::default();
+    sync(host, &mut imap, account, Duration::MAX, memory).await.map(drop)
+}
+
+/// What the watch keeps from one sync to the next.
+#[derive(Default)]
+pub(crate) struct Memory {
+    /// Folders whose first pass failed, by path.
+    failed: BTreeMap<String, Failed>,
+    /// A message arrived, or the server answered for a group of them, so the waits start again.
+    pub progressed: bool,
+}
+
+struct Failed {
+    times: u32,
+    until: Instant,
+    error: ImapError,
 }
 
 pub(crate) async fn connect<H: Host>(host: &H, connector: &Connector, account: &Account) -> Result<Imap, SyncError> {
@@ -62,10 +83,11 @@ pub(crate) async fn sync<H: Host>(
     imap: &mut Imap,
     account: &Account,
     limit: Duration,
+    memory: &mut Memory,
 ) -> Result<Seen, SyncError> {
     // A folder that is numbered again in the middle starts the sync over.
     for _ in 0..3 {
-        if let Some(seen) = passes(host, imap, account, limit).await? {
+        if let Some(seen) = passes(host, imap, account, limit, memory).await? {
             return Ok(seen);
         }
     }
@@ -101,6 +123,7 @@ async fn passes<H: Host>(
     imap: &mut Imap,
     account: &Account,
     limit: Duration,
+    memory: &mut Memory,
 ) -> Result<Option<Seen>, SyncError> {
     let id = account.id;
     let kind = host.with(|store| {
@@ -160,12 +183,37 @@ async fn passes<H: Host>(
     let mut plan = vec![];
     // Gmail keeps the id of a message that moves, so one that may be in a folder that stays closed is not removed.
     let mut hold = false;
+    // Why the inbox, or All Mail, was not looked at.
+    let mut unseen = None;
     for folder in &stored {
         if !listed.iter().any(|(path, _)| *path == folder.path) {
             continue;
         }
-        match look(host, imap, folder, all_mail, &mut report).await? {
+        let watched = folder.path == seen.path;
+        // One that ended or stalled the connection is left out for a while, so that the others arrive. The inbox gets a
+        // second try first, because a line that drops once must not delay new mail.
+        let failed = memory.failed.get(&folder.path);
+        let tries = if watched { 2 } else { 1 };
+        if let Some(failed) = failed.filter(|one| one.times >= tries && Instant::now() < one.until) {
+            hold = true;
+            unseen = unseen.or(watched.then_some(failed.error));
+            continue;
+        }
+        let looked = look(host, imap, folder, all_mail, &mut report).await;
+        if let Err(SyncError::Imap(error)) = looked {
+            // The daily limit says nothing about the folder.
+            if error != ImapError::Limit {
+                let times = failed.map_or(1, |one| one.times.saturating_add(1));
+                let wait = (AGAIN << (times - 1).min(16)).min(LATEST);
+                let until = Instant::now() + Duration::from_secs(wait as u64);
+                memory
+                    .failed
+                    .insert(folder.path.clone(), Failed { times, until, error });
+            }
+        }
+        match looked? {
             Some((found, exists, mod_seq)) => {
+                memory.failed.remove(&folder.path);
                 if found.path == seen.path {
                     (seen.exists, seen.mod_seq) = (Some(exists), mod_seq);
                 }
@@ -173,7 +221,10 @@ async fn passes<H: Host>(
                 hold |= found.server.len() < exists as usize;
                 plan.push(found);
             }
-            None => hold |= gmail,
+            None => {
+                hold |= gmail;
+                unseen = unseen.or(watched.then_some(ImapError::Rejected));
+            }
         }
         report.tick();
     }
@@ -222,11 +273,11 @@ async fn passes<H: Host>(
     report.total = plan.iter().map(count).sum();
     report.progress();
     let start = Instant::now();
-    // The groups of each folder, then its lost ones, each alone. The suspects of all folders come last, so that one that
+    // The lost ones of each folder, each alone, then its groups. The suspects of all folders come last, so that one that
     // ends the connection holds up nothing else.
     let first = plan.iter().flat_map(|folder| {
-        let groups = folder.wanted.chunks(GROUP).map(move |group| (folder, group, false));
-        groups.chain(folder.lost.chunks(1).map(move |one| (folder, one, true)))
+        let lost = folder.lost.chunks(1).map(move |one| (folder, one, true));
+        lost.chain(folder.wanted.chunks(GROUP).map(move |group| (folder, group, false)))
     });
     let last = plan
         .iter()
@@ -258,7 +309,10 @@ async fn passes<H: Host>(
             (seen.more, hold) = (true, true);
             break;
         }
-        download(host, imap, account, gmail, all_mail, folder, group, alone, &mut report).await?;
+        let done = report.done;
+        let loaded = download(host, imap, account, gmail, all_mail, folder, group, alone, &mut report).await;
+        memory.progressed |= report.done > done;
+        loaded?;
     }
     report.flush();
 
@@ -268,7 +322,8 @@ async fn passes<H: Host>(
         let mut refused = refused(host, folder)?;
         // One that has left the server never comes, so it holds nothing up.
         refused.retain(|one| folder.server.binary_search(&one.server_uid).is_ok());
-        hold |= refused.iter().any(|one| one.tries < PATIENT);
+        // A time below zero: the connection ended or the line was too slow, which is not the server's word. See `ended`.
+        hold |= refused.iter().any(|one| one.tries < PATIENT || one.last < 0);
         refused_in.push(!refused.is_empty());
     }
     for folder in &plan {
@@ -300,8 +355,15 @@ async fn passes<H: Host>(
         })?;
         report.folders(&stored, &after);
     }
-    let time = now();
-    host.with(|store| store.set_synced(id, time))?;
+    // Until nothing is left to download, there was no whole sync, and an empty folder may only be one not fetched yet.
+    if seen.more {
+        host.with(|store| store.set_problem(id, None))?;
+    } else if let Some(error) = unseen {
+        return Err(error.into());
+    } else {
+        let time = now();
+        host.with(|store| store.set_synced(id, time))?;
+    }
     Ok(Some(seen))
 }
 
@@ -526,8 +588,9 @@ async fn download<H: Host>(
     Ok(())
 }
 
-/// The connection ended while `group` was loaded, and one of these messages may be why. Those of a group that did not
-/// arrive are asked for alone next. One that was alone counts as refused, so that it waits, and then holds nothing up.
+/// The sync failed while `group` was loaded, and one of these messages may be why. Those of a group that did not arrive
+/// are asked for alone next. One that was alone counts as refused, so that it waits and comes last. Only an answer of
+/// the server about it, such as BAD or a reply above the limit, can stop it from holding up removals.
 fn ended<H: Host>(
     host: &H,
     folder: &Folder,
@@ -536,11 +599,20 @@ fn ended<H: Host>(
     alone: bool,
     error: ImapError,
 ) -> SyncError {
-    if !matches!(error, ImapError::Lost | ImapError::Server(CheckError::TooSlow)) {
+    let answered = error == ImapError::Server(CheckError::Unexpected);
+    // Busy is also NO [UNAVAILABLE], which a server in trouble says for every message.
+    let silent = matches!(
+        error,
+        ImapError::Lost | ImapError::Server(CheckError::TooSlow | CheckError::Busy)
+    );
+    if !answered && !silent {
         return error.into();
     }
     let left: Vec<u32> = group.iter().copied().filter(|uid| !arrived.contains(uid)).collect();
-    let (id, uid_validity, time) = (folder.id, folder.uid_validity, now());
+    let (id, uid_validity) = (folder.id, folder.uid_validity);
+    // shortcut: the sign of the time says whose word it was, so that the store needs no new column. Add one when
+    // something else reads the time.
+    let time = if alone && silent { -now() } else { now() };
     let stored = host.with(|store| match alone {
         true => left
             .iter()
@@ -559,7 +631,7 @@ fn due(refused: &Refused, now: i64) -> bool {
         0 | 1 => 0,
         tries => (AGAIN << (tries - 2).min(16)).min(LATEST),
     };
-    now >= refused.last.saturating_add(wait)
+    now >= refused.last.saturating_abs().saturating_add(wait)
 }
 
 /// In seconds since 1970 in UTC.

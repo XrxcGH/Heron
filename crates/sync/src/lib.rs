@@ -110,26 +110,35 @@ pub struct Account {
 /// also after an error that only the person can solve.
 pub async fn watch<H: Host>(host: &H, connector: &Connector, account: &Account, check: &Notify) {
     let mut wait = FIRST;
+    let mut memory = engine::Memory::default();
     loop {
-        let Err(error) = session(host, connector, account, check, &mut wait).await;
+        let Err(error) = session(host, connector, account, check, &mut memory, &mut wait).await;
         if matches!(error, SyncError::Mail(MailError::Removing)) {
             return;
         }
         host.event(Event::State(Some(error.problem())));
-        let pause = match error {
-            SyncError::Imap(ImapError::Limit) => Some(AFTER_LIMIT),
-            SyncError::Imap(error) if !error.retries() => None,
-            SyncError::Imap(_) => {
-                let pause = spread(wait);
-                wait = (wait * 2).min(LONGEST);
-                Some(pause)
-            }
-            SyncError::Mail(_) => Some(AFTER_STORAGE),
-        };
-        match pause {
+        match pause_after(&error, std::mem::take(&mut memory.progressed), &mut wait) {
             Some(pause) => drop(timeout(pause, check.notified()).await),
             None => check.notified().await,
         }
+    }
+}
+
+/// How long to wait after a failed sync, or `None` to wait until asked. With `progressed`, the sync got somewhere before
+/// it failed, so the waits start again.
+fn pause_after(error: &SyncError, progressed: bool, wait: &mut Duration) -> Option<Duration> {
+    if progressed {
+        *wait = FIRST;
+    }
+    match error {
+        SyncError::Imap(ImapError::Limit) => Some(AFTER_LIMIT),
+        SyncError::Imap(error) if !error.retries() => None,
+        SyncError::Imap(_) => {
+            let pause = spread(*wait);
+            *wait = (*wait * 2).min(LONGEST);
+            Some(pause)
+        }
+        SyncError::Mail(_) => Some(AFTER_STORAGE),
     }
 }
 
@@ -149,15 +158,16 @@ async fn session<H: Host>(
     connector: &Connector,
     account: &Account,
     check: &Notify,
+    memory: &mut engine::Memory,
     wait: &mut Duration,
 ) -> Result<Never, SyncError> {
     let mut imap = engine::connect(host, connector, account).await?;
     let mut again = false;
     let mut pause = Duration::ZERO;
     loop {
-        let seen = engine::sync(host, &mut imap, account, EVERY).await?;
+        let seen = engine::sync(host, &mut imap, account, EVERY, memory).await?;
         host.event(Event::State(None));
-        *wait = FIRST;
+        (*wait, memory.progressed) = (FIRST, false);
         if seen.more {
             continue;
         }
