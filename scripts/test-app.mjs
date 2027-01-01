@@ -122,11 +122,12 @@ try {
   page.setDefaultTimeout(10_000);
   const faults = [];
   page.on('pageerror', (error) => faults.push(error.stack ?? String(error)));
-  await page.getByRole('option').first().waitFor({ timeout: 60_000 });
+  const missing = page.getByRole('dialog', { name: 'The key to your stored mail is missing' });
+  await missing.waitFor({ timeout: 60_000 });
 
   step = 'set damaged mail aside';
-  const missing = page.getByRole('dialog', { name: 'The key to your stored mail is missing' });
-  await missing.waitFor();
+  // Nothing is known about the accounts, so there is no sample mail that could pass for the person's own.
+  assert.equal(await page.getByRole('option').count(), 0, 'sample mail shows although the accounts cannot be read');
   assert.deepEqual(readFileSync(join(mail, 'heron.db')), damaged, 'the damaged mail moved before the person chose that');
   await missing.getByRole('button', { name: 'Set aside and start again' }).click();
   const moved = page.getByRole('dialog', { name: 'Your old mail was set aside' });
@@ -135,6 +136,7 @@ try {
   assert.ok(existsSync(join(mail, 'heron.db')), 'there is no new database');
   await moved.getByRole('button', { name: 'Continue' }).click();
   await moved.waitFor({ state: 'detached' });
+  await page.getByRole('option').first().waitFor();
 
   step = 'start with Windows';
   const offer = page.getByRole('dialog', { name: 'Start Heron with Windows?' });
