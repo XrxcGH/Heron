@@ -30,6 +30,12 @@ export const SIGN_IN: Record<SignInError, Words> = {
   unexpected: { what: 'Google gave an answer that Heron does not understand.', todo: 'Try again. If it happens again, use an app password.' },
 };
 
+const SYNC: Record<Extract<Problem, { from: 'sync' }>['error'], Words> = {
+  limit: { what: 'The daily limit of your provider for getting mail is used up.', todo: 'You do not need to do anything. Heron goes on by itself later.' },
+  diskFull: { what: 'The disk is full.', todo: 'Free some space on this computer. Heron then goes on by itself.' },
+  database: { what: 'Heron cannot read or write its stored mail.', todo: 'Close Heron and open it again. If it happens again, check that the disk works.' },
+};
+
 export const NO_SERVERS: Words = {
   what: 'Heron did not find the servers for this address.',
   todo: 'Type them below. The help pages of your provider list them.',
@@ -54,6 +60,7 @@ export const SIDES: Record<Side, string> = { reading: 'Reading mail', sending: '
 
 export function problemWords(problem: Problem): Words {
   if (problem.from === 'signIn') return SIGN_IN[problem.error];
+  if (problem.from === 'sync') return SYNC[problem.error];
   const { what, todo } = CHECK[problem.error];
   return { what: `${SIDES[problem.side]}: ${what}`, todo };
 }

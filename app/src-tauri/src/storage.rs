@@ -1,6 +1,6 @@
 //! Opens Heron's mail database, and tells the window what is wrong when it cannot.
 
-use crate::tray;
+use crate::{sync, tray};
 use heron_store::{is_damage, KeyError, KeyStore, MailError, OpenError, Store, WindowsKeys};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -53,6 +53,11 @@ pub struct Storage {
     wide: AtomicBool,
     /// Tells the page about that.
     tell: Box<dyn Fn() + Send + Sync>,
+    /// Called after the database was opened.
+    ready: Box<dyn Fn() + Send + Sync>,
+    /// The database that opened is an older copy, or mail was set aside, so newer mail can still need files that it
+    /// does not know.
+    keep_files: AtomicBool,
 }
 
 /// How many damaged messages one use of the database sets aside. The store says that the damage is wide before that.
@@ -89,6 +94,8 @@ pub fn for_app(data: PathBuf, app: AppHandle) -> Storage {
         .map(|keys| Box::new(keys) as Box<dyn KeyStore>)
         .map_err(|error| error.to_string());
     let mut storage = Storage::new(dir, keys);
+    let handle = app.clone();
+    storage.ready = Box::new(move || sync::start(&handle));
     storage.tell = Box::new(move || {
         let _ = app.emit_to("main", "storage", Stored::Unreadable);
         // As in `open_mail`, because Heron may be without its window.
@@ -106,13 +113,15 @@ impl Storage {
             store: Mutex::new(None),
             wide: AtomicBool::new(false),
             tell: Box::new(|| {}),
+            ready: Box::new(|| {}),
+            keep_files: AtomicBool::new(false),
         }
     }
 
     /// Opens the database if it is not open yet. Also answers for an open one, because the page can reload.
     pub fn open(&self) -> Stored {
         match &self.keys {
-            Ok(keys) => self.opened(&mut self.store(), keys.as_ref()),
+            Ok(keys) => self.noticing(|store| self.opened(store, keys.as_ref())),
             Err(reason) => Stored::Failed { reason: reason.clone() },
         }
     }
@@ -124,18 +133,44 @@ impl Storage {
             Ok(keys) => keys.as_ref(),
             Err(reason) => return Stored::Failed { reason: reason.clone() },
         };
-        let mut store = self.store();
-        let made_room = match (self.opened(&mut store, keys), shown) {
-            (Stored::Unreadable, Shown::Unreadable) => Store::set_aside(&self.dir).map(drop),
-            (Stored::KeyMissing, Shown::KeyMissing) => new_key(&self.dir, keys),
-            (other, _) => return other,
-        };
-        match made_room {
-            Ok(()) => {
-                self.wide.store(false, Ordering::Relaxed);
-                self.opened(&mut store, keys)
+        self.noticing(|store| {
+            let made_room = match (self.opened(store, keys), shown) {
+                (Stored::Unreadable, Shown::Unreadable) => Store::set_aside(&self.dir).map(drop),
+                (Stored::KeyMissing, Shown::KeyMissing) => new_key(&self.dir, keys),
+                (other, _) => return other,
+            };
+            match made_room {
+                Ok(()) => {
+                    self.wide.store(false, Ordering::Relaxed);
+                    self.opened(store, keys)
+                }
+                Err(error) => problem(error),
             }
-            Err(error) => problem(error),
+        })
+    }
+
+    /// Runs `work`, and says when it opened the database.
+    fn noticing(&self, work: impl FnOnce(&mut Option<Store>) -> Stored) -> Stored {
+        let mut store = self.store();
+        let was_open = store.is_some();
+        let stored = work(&mut store);
+        let new = store.as_ref().filter(|_| !was_open);
+        if let Some(new) = new {
+            let keep = !new.aside.is_empty() || !new.copies.is_empty() || new.older;
+            self.keep_files.store(keep, Ordering::Relaxed);
+        }
+        let opened = new.is_some();
+        drop(store);
+        if opened {
+            (self.ready)();
+        }
+        stored
+    }
+
+    /// Deletes attachment files that no message uses, unless they can be the files of newer mail.
+    pub fn remove_leftovers(&self) {
+        if !self.keep_files.load(Ordering::Relaxed) {
+            let _ = self.with(|store, _| store.remove_leftovers().map(drop));
         }
     }
 
@@ -157,24 +192,38 @@ impl Storage {
 
     /// Uses the open database. Fails when it is not open. Every use goes through here, because after damage the
     /// database has to be opened again. Then `work` runs once more, so it has to be safe to repeat.
-    pub fn with<T>(&self, mut work: impl FnMut(&mut Store, &dyn KeyStore) -> Result<T, MailError>) -> Result<T, ()> {
-        let keys = self.keys.as_ref().map_err(drop)?.as_ref();
+    pub fn with<T>(&self, work: impl FnMut(&mut Store, &dyn KeyStore) -> Result<T, MailError>) -> Result<T, ()> {
+        self.try_with(work).map_err(drop)
+    }
+
+    /// The same, and says why it failed. `None` when the database is not open.
+    pub fn try_with<T>(
+        &self,
+        mut work: impl FnMut(&mut Store, &dyn KeyStore) -> Result<T, MailError>,
+    ) -> Result<T, Option<MailError>> {
+        let keys = self.keys.as_ref().map_err(|_| None)?.as_ref();
         let mut open = self.store();
+        let mut failed = None;
         for _ in 0..MOST_MARKED {
-            let store = open.as_mut().ok_or(())?;
+            let store = open.as_mut().ok_or(None)?;
             let error = match work(store, keys) {
                 Ok(done) => return Ok(done),
                 Err(error) => error,
             };
             if !store.is_damage(&error) {
-                return Err(());
+                return Err(Some(error));
             }
-            let MailError::MessageDamaged(id) = error else {
+            let damaged = match error {
+                MailError::MessageDamaged(id) => Some(id),
+                _ => None,
+            };
+            failed = Some(error);
+            let Some(id) = damaged else {
                 break;
             };
             // One that was marked before is refused without being read, and the database is still good.
             if !store.is_damage(&MailError::Unknown) {
-                return Err(());
+                return Err(failed);
             }
             if store.reopen(keys).is_err() || !matches!(store.mark_damaged(id), Ok(true)) {
                 break;
@@ -185,7 +234,7 @@ impl Storage {
         self.wide.store(true, Ordering::Relaxed);
         drop(open);
         (self.tell)();
-        Err(())
+        Err(failed)
     }
 
     fn opened(&self, store: &mut Option<Store>, keys: &dyn KeyStore) -> Stored {
@@ -246,6 +295,7 @@ fn problem(error: OpenError) -> Stored {
 
 /// Before Heron ends.
 pub fn close(app: &AppHandle) {
+    sync::stop(app);
     if let Some(storage) = app.try_state::<Storage>() {
         storage.close();
     }
@@ -474,6 +524,52 @@ pub(crate) mod tests {
             assert_eq!(opened_folder(data), data.join("opened"));
             assert_ne!(opened_folder(data), updates_folder(data));
         }
+    }
+
+    #[test]
+    fn opening_is_said_once_and_leftovers_stay_with_an_older_copy() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), Keys::default());
+        let told = Arc::new(AtomicUsize::new(0));
+        let count = told.clone();
+        let mut mail = storage(dir.path(), &keys);
+        mail.ready = Box::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(mail.open(), Stored::Ready);
+        assert_eq!(mail.open(), Stored::Ready);
+        assert_eq!(told.load(Ordering::Relaxed), 1);
+        let (row, _, boxes) = account(&mail, "ana@example.com", &[("INBOX", Some("inbox"))]);
+        let raw = "Message-ID: <f@example.com>\r\nContent-Type: application/pdf; name=a.pdf\r\n\r\nPDF";
+        add(&mail, row, boxes[0], 1, raw);
+        // The folder of the attachment is the one that has a file with a name that Heron makes.
+        let files = files_below(dir.path());
+        let used = files
+            .iter()
+            .find(|file| file.file_name().is_some_and(|name| name.len() == 32))
+            .unwrap();
+        let stray = used.with_file_name("0".repeat(32));
+        fs::write(&stray, "x").unwrap();
+        mail.keep_files.store(true, Ordering::Relaxed);
+        mail.remove_leftovers();
+        assert!(stray.exists());
+        mail.keep_files.store(false, Ordering::Relaxed);
+        mail.remove_leftovers();
+        assert!(!stray.exists() && used.exists());
+        drop(mail);
+        fs::rename(dir.path().join("heron.db"), dir.path().join("heron.db.before-upgrade")).unwrap();
+        let mail = storage(dir.path(), &keys);
+        assert!(matches!(mail.open(), Stored::Aside { older: true, .. }));
+        assert!(mail.keep_files.load(Ordering::Relaxed));
+    }
+
+    fn files_below(dir: &Path) -> Vec<PathBuf> {
+        let entries = fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path());
+        entries
+            .flat_map(|path| match path.is_dir() {
+                true => files_below(&path),
+                false => vec![path],
+            })
+            .collect()
     }
 
     #[test]

@@ -71,6 +71,8 @@ export type MailSource = {
   onChange(listener: (change: Change) => void): () => void;
   /** Only sample mail is marked read when it is opened, until real mail can be changed. */
   markRead?(id: string): void;
+  /** Looks for new mail now. Sample mail has nowhere to look. */
+  check?(): void;
   /** The originals of stored mail and their attachments. Sample mail has neither. */
   files?: Files;
 };
@@ -160,6 +162,7 @@ export function realMail(
     list: (folder, tab, from, count, keep) => invoke('list_mail', { folder, tab, from, count, keep }),
     conversation: (id, folder) => invoke('read_conversation', { id, folder }),
     onChange: (listener) => onEvent<Change>('mail', listener),
+    check: () => void invoke('check_mail', {}),
     files: {
       source: (uid) => invoke('message_source', { uid }),
       open: (uid, position, sure, download) => invoke('open_attachment', { uid, position, sure, download }),

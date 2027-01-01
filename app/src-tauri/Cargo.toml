@@ -18,6 +18,7 @@ tauri-build = { version = "2", features = [] }
 heron-core = { path = "../../crates/core" }
 heron-net = { path = "../../crates/net" }
 heron-store = { path = "../../crates/store" }
+heron-sync = { path = "../../crates/sync" }
 open = { version = "5", features = ["shellexecute-on-windows"] }
 # Only for the dialog of Save as, which the page cannot open.
 rfd = "0.16"
@@ -29,7 +30,7 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = { version = "2", default-features = false }
 # Without its own encryption library, because Heron already has one.
 tauri-plugin-updater = { version = "2.14", default-features = false, features = ["system-proxy"] }
-tokio = { version = "1", features = ["macros", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 url = { version = "2", features = ["serde"] }
 windows-registry = "0.101"
 zeroize = { version = "1", features = ["serde"] }
@@ -40,6 +41,7 @@ webview2-com = "=0.39.1"
 
 [dev-dependencies]
 base64 = "0.22"
+heron-net = { path = "../../crates/net", features = ["made-up-server"] }
 minisign = "0.7"
 tauri = { version = "2", features = ["test"] }
 sha2 = "0.10"

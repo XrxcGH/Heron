@@ -4,6 +4,7 @@ mod frame;
 mod mail;
 mod startup;
 mod storage;
+mod sync;
 mod tray;
 mod updates;
 // It calls WebView2, which has no safe way in.
@@ -37,6 +38,7 @@ pub fn run() {
         .manage(tray::Tray::default())
         .manage(accounts::SigningIn::default())
         .manage(mail::Syncing::default())
+        .manage(sync::Tasks::default())
         .manage(Frames::new().expect("Heron could not prepare its picture downloads"))
         .register_uri_scheme_protocol("mail", |app, request| {
             app.app_handle().state::<Frames>().document(request.uri().path())
@@ -84,7 +86,8 @@ pub fn run() {
             mail::mail_accounts,
             mail::mail_unread,
             mail::list_mail,
-            mail::read_conversation
+            mail::read_conversation,
+            sync::check_mail
         ])
         .setup(|app| {
             let window = app.config().app.windows[0].clone();
@@ -107,7 +110,7 @@ pub fn run() {
                         || (url.scheme() == "tauri" && host == "localhost")
                         || (tauri::is_dev() && host == "localhost")
                 })
-                // After F5, for example.
+                // After a reload, for example.
                 .on_page_load(|window, load| {
                     if load.event() == PageLoadEvent::Started {
                         window.state::<Frames>().clear();

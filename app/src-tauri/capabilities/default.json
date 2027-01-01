@@ -42,6 +42,7 @@
     "allow-mail-accounts",
     "allow-mail-unread",
     "allow-list-mail",
-    "allow-read-conversation"
+    "allow-read-conversation",
+    "allow-check-mail"
   ]
 }

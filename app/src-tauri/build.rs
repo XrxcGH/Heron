@@ -37,6 +37,7 @@ fn main() {
         "mail_unread",
         "list_mail",
         "read_conversation",
+        "check_mail",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(commands)).expect("Heron could not be built");
 }

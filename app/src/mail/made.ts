@@ -71,6 +71,7 @@ export function madeMail(accounts: MailAccount[] = [], rows: Row[] = []) {
       const row = data.rows.find((next) => next.id === id);
       return row ? mailConversation(row) : null;
     }),
+    check: vi.fn<() => void>(),
     onChange(listener: (change: Change) => void) {
       listeners.add(listener);
       return () => void listeners.delete(listener);

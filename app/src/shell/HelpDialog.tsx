@@ -36,7 +36,7 @@ export function HelpDialog({ topic, sample, onClose }: { topic: HelpTopic; /** W
       <div className="dialog-body" role="group" aria-labelledby="help-title" tabIndex={0}>
         {topic === 'keys' ? (
           <dl>
-            {KEYS.map(([key, action]) => (
+            {[...KEYS, ...(sample ? [] : [['F5', 'Check for new mail'] as const])].map(([key, action]) => (
               <div key={key} style={{ display: 'contents' }}>
                 <dt>{key}</dt>
                 <dd>{action}</dd>

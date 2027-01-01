@@ -51,6 +51,7 @@ describe('what a frame may report', () => {
     expect(readReport({ link: null }, [LINK])).toEqual({ link: null });
     expect(readReport({ key: 'find' }, [])).toEqual({ key: 'find' });
     expect(readReport({ key: 'in' }, [])).toEqual({ key: 'in' });
+    expect(readReport({ key: 'check' }, [])).toEqual({ key: 'check' });
     expect(readReport({ found: 3 }, [])).toEqual({ found: 3 });
     expect(readReport({ at: 10.5 }, [])).toEqual({ at: 10.5 });
     for (const bad of [{ found: -1 }, { found: 1.5 }, { found: 1001 }, { found: '2' }, { at: -1 }, { at: 1e9 }, { at: NaN }]) expect(readReport(bad, [])).toBe(null);

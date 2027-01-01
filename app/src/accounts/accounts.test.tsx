@@ -355,6 +355,16 @@ it('shows a problem in words, and signs in again', async () => {
   expect(app.edit).toHaveBeenCalledOnce();
 });
 
+it.each([
+  ['limit', 'The daily limit of your provider for getting mail is used up.'],
+  ['diskFull', 'The disk is full.'],
+  ['database', 'Heron cannot read or write its stored mail.'],
+] as const)('says what stops the %s sync, and asks for no new sign-in', async (error, words) => {
+  await start(made([account({ problem: { from: 'sync', error } })]));
+  expect(text()).toContain(words);
+  expect(text()).not.toContain('Sign in again');
+});
+
 it('signs in to Google again', async () => {
   const app = made([account({ kind: 'gmail', problem: { from: 'signIn', error: 'withdrawn' } })]);
   app.details.mockResolvedValue({ signIn: 'google' });

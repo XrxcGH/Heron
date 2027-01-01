@@ -28,7 +28,21 @@ const APART: Duration = Duration::from_millis(250);
 pub enum Problem {
     Check { side: Side, error: CheckError },
     SignIn { error: SignInError },
+    Sync { error: Trouble },
 }
+
+/// What stops a sync after the sign-in worked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Trouble {
+    /// The daily limit of the provider.
+    Limit,
+    DiskFull,
+    /// The stored mail cannot be read or written.
+    Database,
+}
+
+const TROUBLES: [Trouble; 3] = [Trouble::Limit, Trouble::DiskFull, Trouble::Database];
 
 const CHECKS: [CheckError; 10] = [
     CheckError::Unreachable,
@@ -58,8 +72,6 @@ const SIGN_INS: [SignInError; 11] = [
 
 impl Problem {
     /// What `Store::set_problem` takes. A code never changes once a release has it.
-    // The sync task calls this.
-    #[allow(dead_code)]
     pub fn code(self) -> &'static str {
         match self {
             Problem::Check { side, error } => {
@@ -93,6 +105,11 @@ impl Problem {
                 SignInError::NoReturn => "signIn.noReturn",
                 SignInError::Unexpected => "signIn.unexpected",
             },
+            Problem::Sync { error } => match error {
+                Trouble::Limit => "sync.limit",
+                Trouble::DiskFull => "sync.diskFull",
+                Trouble::Database => "sync.database",
+            },
         }
     }
 
@@ -100,7 +117,10 @@ impl Problem {
         let checks = [Side::Reading, Side::Sending]
             .into_iter()
             .flat_map(|side| CHECKS.map(|error| Problem::Check { side, error }));
-        checks.chain(SIGN_INS.map(|error| Problem::SignIn { error }))
+        let sign_ins = SIGN_INS.map(|error| Problem::SignIn { error });
+        checks
+            .chain(sign_ins)
+            .chain(TROUBLES.map(|error| Problem::Sync { error }))
     }
 
     /// A code of a newer version reads as unexpected.
@@ -162,8 +182,6 @@ pub fn changed(app: &AppHandle, lists: bool, conversations: Vec<String>) {
 }
 
 /// The account with this uid syncs, and has `done` of `total` messages.
-// The sync task calls this.
-#[allow(dead_code)]
 pub fn set_progress(app: &AppHandle, id: &str, done: usize, total: usize) {
     if app.state::<Syncing>().set(id, done, total, Instant::now()) {
         changed(app, false, vec![]);
@@ -171,8 +189,6 @@ pub fn set_progress(app: &AppHandle, id: &str, done: usize, total: usize) {
 }
 
 /// The account no longer syncs. Store its last sync or its problem first.
-// The sync task calls this.
-#[allow(dead_code)]
 pub fn clear_progress(app: &AppHandle, id: &str) {
     if app.state::<Syncing>().clear(id) {
         changed(app, false, vec![]);
@@ -605,11 +621,11 @@ mod tests {
             assert_eq!(Problem::read(problem.code()), problem);
             // The code has the words of the page, so that it says the same as the answer.
             let value = to_value(problem).unwrap();
-            let side = value["side"].as_str().unwrap_or("signIn");
+            let side = value["side"].as_str().or(value["from"].as_str()).unwrap();
             let code = format!("{side}.{}", value["error"].as_str().unwrap());
             assert_eq!(problem.code(), code);
         }
-        assert_eq!(Problem::all().count(), 31);
+        assert_eq!(Problem::all().count(), 34);
         let unexpected = json!({ "from": "check", "side": "reading", "error": "unexpected" });
         assert_eq!(to_value(Problem::read("reading.fromLater")).unwrap(), unexpected);
     }

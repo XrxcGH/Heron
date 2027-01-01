@@ -32,7 +32,7 @@ export type SignInError =
   | 'noReturn'
   | 'unexpected';
 
-export type Problem = { from: 'check'; side: Side; error: CheckError } | { from: 'signIn'; error: SignInError };
+export type Problem = { from: 'check'; side: Side; error: CheckError } | { from: 'signIn'; error: SignInError } | { from: 'sync'; error: 'limit' | 'diskFull' | 'database' };
 export type Account = {
   id: string;
   name: string;
