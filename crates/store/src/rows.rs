@@ -51,6 +51,8 @@ pub struct Person {
 pub struct Row {
     pub id: String,
     pub account: String,
+    /// The other accounts that have a copy, in a combined view. Then the row is unread or starred if any copy is.
+    pub also: Vec<String>,
     pub subject: String,
     /// The sender of the newest message in the view, or in sent and drafts the people it goes to.
     pub people: Vec<Person>,
@@ -170,18 +172,39 @@ fn junk(folder: &Folder) -> &'static str {
     }
 }
 
+/// The rows of account `at` that show in a view of `accounts`, as the end of a query whose parameter 3 + n is the box
+/// of account n. A row that an earlier account has a copy of does not show.
+fn shows(accounts: &[Shown], at: usize) -> String {
+    let mut sql = format!(
+        "FROM listing AS mine WHERE account_id = {} AND box = ?{}",
+        accounts[at].id,
+        at + 3
+    );
+    if at > 0 {
+        let earlier: Vec<String> = accounts[..at]
+            .iter()
+            .enumerate()
+            .map(|(n, one)| {
+                format!(
+                    "EXISTS (SELECT 1 FROM listing WHERE account_id = {} AND box = ?{} AND copy = mine.copy)",
+                    one.id,
+                    n + 3
+                )
+            })
+            .collect();
+        sql += &format!(" AND (copy IS NULL OR NOT ({}))", earlier.join(" OR "));
+    }
+    sql
+}
+
 /// Parameter 1 is how many rows, 2 how many to skip, and then the box of each account. SQLite merges the parts in
 /// order, and reads no more than it must.
 fn slice_sql(accounts: &[Shown]) -> String {
-    let parts: Vec<String> = accounts
-        .iter()
-        .enumerate()
-        .map(|(at, account)| {
+    let parts: Vec<String> = (0..accounts.len())
+        .map(|at| {
             format!(
-                "SELECT conversation_id, account_id, newest, message_id, unread FROM listing
-                 WHERE account_id = {} AND box = ?{}",
-                account.id,
-                at + 3
+                "SELECT conversation_id, account_id, newest, message_id, unread, copy {}",
+                shows(accounts, at)
             )
         })
         .collect();
@@ -197,23 +220,14 @@ impl Store {
         // One transaction, so the places, the rows, and the total are of the same moment. It changes nothing.
         let _read = self.db.unchecked_transaction()?;
         let accounts = self.shown(view.account.as_deref())?;
+        let keep = &keep[..keep.len().min(MOST_KEPT)];
         let mut slice = Slice {
             total: 0,
             rows: vec![],
-            kept: vec![],
+            kept: vec![None; keep.len()],
         };
-        for id in keep.iter().take(MOST_KEPT) {
-            slice.kept.push(self.position(&accounts, &view.folder, id)?);
-        }
         if accounts.is_empty() {
             return Ok(slice);
-        }
-        let mut total = self
-            .db
-            .prepare_cached("SELECT count(*) FROM listing WHERE account_id = ?1 AND box = ?2")?;
-        for account in &accounts {
-            let name = box_of(&view.folder, account.labels);
-            slice.total += total.query_row(params![account.id, name], |row| row.get::<_, i64>(0))? as usize;
         }
         let (most, skip) = (
             i64::try_from(count).unwrap_or(i64::MAX),
@@ -222,14 +236,42 @@ impl Store {
         let boxes: Vec<&str> = accounts.iter().map(|one| box_of(&view.folder, one.labels)).collect();
         let mut values: Vec<&dyn ToSql> = vec![&most, &skip];
         values.extend(boxes.iter().map(|name| name as &dyn ToSql));
-        let found: Vec<(i64, i64, i64, i64, bool)> = self
+        // One pass over the view counts it and, for each conversation to keep, what comes before it.
+        let mut sql = "SELECT count(*)".to_string();
+        let mut counted = vec![];
+        for (at, id) in keep.iter().enumerate() {
+            if let Some((newest, conversation)) = self.order_of(&accounts, &values, id)? {
+                sql += &format!(", count(*) FILTER (WHERE (newest, conversation_id) > ({newest}, {conversation}))");
+                counted.push(at);
+            }
+        }
+        let parts: Vec<String> = (0..accounts.len())
+            .map(|at| format!("SELECT newest, conversation_id {}", shows(&accounts, at)))
+            .collect();
+        sql += &format!(" FROM ({})", parts.join(" UNION ALL "));
+        self.db.prepare(&sql)?.query_row(params_from_iter(&values), |row| {
+            slice.total = row.get::<_, i64>(0)? as usize;
+            for (column, &at) in counted.iter().enumerate() {
+                slice.kept[at] = Some(row.get::<_, i64>(column + 1)? as usize);
+            }
+            Ok(())
+        })?;
+        type Found = (i64, i64, i64, i64, bool, Option<String>);
+        let found: Vec<Found> = self
             .db
             .prepare(&slice_sql(&accounts))?
-            .query_map(params_from_iter(values), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            .query_map(params_from_iter(&values), |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
             })?
             .collect::<Result<_, _>>()?;
-        for (conversation, account, date, newest, unread) in found {
+        for (conversation, account, date, newest, mut unread, copy) in found {
             let Some(account) = accounts.iter().find(|one| one.id == account) else {
                 continue;
             };
@@ -243,16 +285,36 @@ impl Store {
                 (Folder::Sent | Folder::Drafts, Some(newest)) if !newest.damaged => self.recipients(newest.id)?,
                 (_, newest) => newest.map(|one| one.from.clone()).into_iter().collect(),
             };
+            let mut starred = members.iter().any(|one| one.starred);
+            let mut also = vec![];
+            if let Some(copy) = copy {
+                let mut twin = self.db.prepare_cached(
+                    "SELECT conversation_id, unread FROM listing WHERE account_id = ?1 AND box = ?2 AND copy = ?3",
+                )?;
+                for other in accounts.iter().filter(|other| other.id != account.id) {
+                    let values = params![other.id, box_of(&view.folder, other.labels), copy];
+                    let found: Option<(i64, bool)> = twin
+                        .query_row(values, |row| Ok((row.get(0)?, row.get(1)?)))
+                        .optional()?;
+                    if let Some((conversation, theirs)) = found {
+                        also.push(other.uid.clone());
+                        unread |= theirs;
+                        let theirs = self.members(conversation, junk(&view.folder))?;
+                        starred |= theirs.iter().any(|one| one.starred);
+                    }
+                }
+            }
             slice.rows.push(Row {
                 id,
                 account: account.uid.clone(),
+                also,
                 subject: members.first().map_or_else(String::new, |one| one.subject.clone()),
                 people,
                 preview: newest.map_or_else(String::new, |one| one.preview.clone()),
                 date,
                 count: members.len(),
                 unread,
-                starred: members.iter().any(|one| one.starred),
+                starred,
                 attachment: members.iter().any(|one| one.attachment),
             });
         }
@@ -282,10 +344,12 @@ impl Store {
         let mut counts = vec![];
         for folder in &FIXED {
             let mut all = 0;
+            let mut earlier = vec![];
             for account in &accounts {
                 let unread = count(account, folder);
-                all += unread;
                 if unread > 0 {
+                    all += unread - self.counted_before(&earlier, account, folder)?;
+                    earlier.push(account);
                     counts.push((view(Some(account), folder), unread));
                 }
             }
@@ -470,8 +534,9 @@ impl Store {
         Ok(people)
     }
 
-    /// How many conversations of the view come before this one, in the order of `slice_sql`.
-    fn position(&self, accounts: &[Shown], folder: &Folder, id: &str) -> Result<Option<usize>, MailError> {
+    /// What orders the row of a conversation in the view. `None` if the view does not show it. `values` are those of
+    /// `slice_sql`.
+    fn order_of(&self, accounts: &[Shown], values: &[&dyn ToSql], id: &str) -> Result<Option<(i64, i64)>, MailError> {
         let found: Option<(i64, i64)> = self
             .db
             .prepare_cached("SELECT id, account_id FROM conversation WHERE uid = ?1")?
@@ -480,27 +545,52 @@ impl Store {
         let Some((conversation, owner)) = found else {
             return Ok(None);
         };
-        let Some(owner) = accounts.iter().find(|one| one.id == owner) else {
+        let Some(at) = accounts.iter().position(|one| one.id == owner) else {
             return Ok(None);
         };
+        let sql = format!(
+            "SELECT newest {} AND conversation_id = {conversation}",
+            shows(accounts, at)
+        );
         let newest: Option<i64> = self
             .db
-            .prepare_cached("SELECT newest FROM listing WHERE conversation_id = ?1 AND box = ?2")?
-            .query_row(params![conversation, box_of(folder, owner.labels)], |row| row.get(0))
+            .prepare(&sql)?
+            .query_row(params_from_iter(&values[..at + 3]), |row| row.get(0))
             .optional()?;
-        let Some(newest) = newest else {
-            return Ok(None);
-        };
-        // Counted in the index alone, which is fast also at the far end.
-        let mut before = self.db.prepare_cached(
-            "SELECT count(*) FROM listing WHERE account_id = ?1 AND box = ?2 AND (newest, conversation_id) > (?3, ?4)",
-        )?;
-        let mut position = 0;
-        for account in accounts {
-            let values = params![account.id, box_of(folder, account.labels), newest, conversation];
-            position += before.query_row(values, |row| row.get::<_, i64>(0))? as usize;
+        Ok(newest.map(|newest| (newest, conversation)))
+    }
+
+    /// How many unread conversations of `account` have an unread copy in one of the `earlier` accounts, which the count
+    /// of all accounts already has.
+    fn counted_before(&self, earlier: &[&Shown], account: &Shown, folder: &Folder) -> Result<usize, MailError> {
+        if earlier.is_empty() {
+            return Ok(0);
         }
-        Ok(Some(position))
+        let copies: Vec<String> = earlier
+            .iter()
+            .enumerate()
+            .map(|(at, one)| {
+                format!(
+                    "EXISTS (SELECT 1 FROM listing
+                     WHERE account_id = {} AND box = ?{} AND copy = mine.copy AND unread)",
+                    one.id,
+                    at + 2
+                )
+            })
+            .collect();
+        let sql = format!(
+            "SELECT count(*) FROM listing AS mine INDEXED BY listing_unread
+             WHERE unread AND account_id = {} AND box = ?1 AND copy IS NOT NULL AND ({})",
+            account.id,
+            copies.join(" OR ")
+        );
+        let mut boxes = vec![box_of(folder, account.labels)];
+        boxes.extend(earlier.iter().map(|one| box_of(folder, one.labels)));
+        let count: i64 = self
+            .db
+            .prepare(&sql)?
+            .query_row(params_from_iter(boxes), |row| row.get(0))?;
+        Ok(count as usize)
     }
 }
 
@@ -898,11 +988,14 @@ mod tests {
                 let rows = found.query_map([], |row| row.get(0)).unwrap();
                 rows.collect::<Result<_, _>>().unwrap()
             };
-            let kept =
-                read("SELECT concat_ws(' ', account_id, box, conversation_id, newest, unread) FROM listing ORDER BY 1");
+            let kept = read(
+                "SELECT concat_ws(' ', account_id, box, conversation_id, newest, unread, copy) FROM listing ORDER BY 1",
+            );
             let fresh = read(
-                "SELECT concat_ws(' ', account_id, box, conversation_id, max(received), sum(unread) > 0) FROM boxed
-                 GROUP BY conversation_id, box ORDER BY 1",
+                "SELECT concat_ws(' ', account_id, box, conversation_id, newest, unread,
+                   (SELECT copy FROM copy_key WHERE copy_key.message_id = found.message_id))
+                 FROM (SELECT account_id, box, conversation_id, max(received) AS newest, message_id,
+                   sum(unread) > 0 AS unread FROM boxed GROUP BY conversation_id, box) AS found ORDER BY 1",
             );
             assert_eq!(kept, fresh);
             kept.len()
@@ -932,6 +1025,137 @@ mod tests {
         assert_eq!(check(&store), 1);
         store.remove_messages("work", 10).unwrap();
         assert_eq!(check(&store), 0);
+
+        // Rows know their message in whichever account it comes first, while it is the only one like it there.
+        let copied = |store: &Store| -> (i64, i64) {
+            check(store);
+            let sql = "SELECT count(copy), count(DISTINCT copy) FROM listing";
+            store
+                .db
+                .query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+        };
+        let text = raw(
+            "x",
+            "From: Ana <ana@example.com>\r\nDate: Mon, 5 Jan 2026 10:00:00 +0000\r\n",
+        );
+        let first = add(&mut store, 1, 0, &text, 50, false);
+        assert_eq!(copied(&store), (1, 1));
+        add(&mut store, 21, 1, &text, 60, true);
+        assert_eq!(copied(&store), (2, 1));
+        let second = add(&mut store, 5, 0, &text, 70, true);
+        assert_eq!(copied(&store), (1, 1));
+        store.db.execute("DELETE FROM message WHERE id = ?1", [second]).unwrap();
+        assert_eq!(copied(&store), (2, 1));
+        let sql = "UPDATE place SET folder_id = 5 WHERE message_id = ?1";
+        store.db.execute(sql, [first]).unwrap();
+        assert_eq!(copied(&store), (2, 1));
+        store.db.execute("DELETE FROM message WHERE id = ?1", [first]).unwrap();
+        assert_eq!(copied(&store), (1, 1));
+    }
+
+    #[test]
+    fn a_message_in_two_accounts_shows_once_in_the_combined_views() {
+        let (_dir, mut store) = store();
+        let mail = |id: &str, subject: &str, day: u8| {
+            let head = "From: Ana <ana@example.com>\r\nDate: ";
+            raw(
+                id,
+                &format!("{head}{day} Jan 2026 10:00:00 +0000\r\nSubject: {subject}\r\n"),
+            )
+        };
+        // It arrives in Home first, which changes nothing about which row stays.
+        let theirs = add(&mut store, 11, 1, &mail("a", "Both", 5), 30, false);
+        label(&store, theirs, 1);
+        let ours = add(&mut store, 1, 0, &mail("a", "Both", 5), 10, false);
+        add(&mut store, 1, 0, &mail("b", "Work only", 5), 20, true);
+        let only = add(&mut store, 11, 2, &mail("c", "Home only", 5), 40, false);
+        label(&store, only, 1);
+
+        let all = view(None, Folder::Inbox);
+        // Subject, account, the other accounts, and whether it is unread.
+        let seen = |store: &Store| -> Vec<(String, String, Vec<String>, bool)> {
+            let rows = rows(store, None, Folder::Inbox);
+            rows.into_iter()
+                .map(|row| (row.subject, row.account, row.also, row.unread))
+                .collect()
+        };
+        let row = |subject: &str, account: &str, also: &[&str], unread| {
+            let also: Vec<String> = also.iter().map(|one| one.to_string()).collect();
+            (subject.to_string(), account.to_string(), also, unread)
+        };
+        let unread = |store: &Store| {
+            let counts = store.unread_counts().unwrap();
+            counts
+                .iter()
+                .find(|(found, _)| *found == all)
+                .map_or(0, |(_, count)| *count)
+        };
+        let merged = [
+            row("Home only", "home", &[], true),
+            row("Work only", "work", &[], false),
+            row("Both", "work", &["home"], true),
+        ];
+        assert_eq!(seen(&store), merged);
+        // Both copies and Home only are unread, and that is two rows.
+        assert_eq!(unread(&store), 2);
+
+        let both = rows(&store, Some("work"), Folder::Inbox).remove(1).id;
+        let home = rows(&store, Some("home"), Folder::Inbox);
+        assert_eq!(
+            home.iter().map(|row| row.subject.as_str()).collect::<Vec<_>>(),
+            ["Home only", "Both"]
+        );
+        assert!(home[1].also.is_empty());
+        let keep = [both.clone(), home[1].id.clone(), home[0].id.clone()];
+        let slice = store.list(&all, 2, 5, &keep).unwrap();
+        assert_eq!((slice.total, slice.rows.len(), slice.rows[0].id == both), (3, 1, true));
+        assert_eq!(slice.kept, [Some(2), None, Some(0)]);
+        assert_eq!(store.list(&all, 1, 1, &[]).unwrap().rows[0].subject, "Work only");
+
+        // Unread or starred in either account counts for the row.
+        let seen_here = "UPDATE place SET seen = 1 WHERE message_id = ?1";
+        store.db.execute(seen_here, [ours]).unwrap();
+        let sql = "UPDATE place SET flagged = 1 WHERE message_id = ?1";
+        store.db.execute(sql, [theirs]).unwrap();
+        assert_eq!(seen(&store), merged);
+        assert!(rows(&store, None, Folder::Inbox)[2].starred);
+        assert!(!rows(&store, Some("work"), Folder::Inbox)[1].starred);
+        assert_eq!(unread(&store), 2);
+        store.db.execute(seen_here, [theirs]).unwrap();
+        assert_eq!(unread(&store), 1);
+
+        // A third account with the same message, and the order that the person gives the accounts.
+        add(&mut store, 21, 3, &mail("a", "Both", 5), 50, true);
+        assert_eq!(rows(&store, None, Folder::Inbox)[2].also, ["home", "hidden"]);
+        assert_eq!(store.list(&all, 0, 10, &[]).unwrap().total, 3);
+        let first = "UPDATE account SET position = 0 WHERE uid = 'home'";
+        store.db.execute(first, []).unwrap();
+        let now = seen(&store);
+        assert_eq!(now[1], row("Both", "home", &["work", "hidden"], false));
+        let back = "UPDATE account SET position = 2 WHERE uid = 'home'";
+        store.db.execute(back, []).unwrap();
+
+        // Two like it in one account are no clear match, and neither is one with another date or without one.
+        let second = add(&mut store, 5, 0, &mail("a", "Both", 5), 60, true);
+        let count = |store: &Store| store.list(&all, 0, 10, &[]).unwrap().total;
+        // Home and Hidden still match each other.
+        assert_eq!(count(&store), 4);
+        store.db.execute("DELETE FROM message WHERE id = ?1", [second]).unwrap();
+        assert_eq!(count(&store), 3);
+        add(&mut store, 1, 0, &mail("d", "Changed", 5), 1, true);
+        let changed = add(&mut store, 11, 4, &mail("d", "Changed", 6), 2, true);
+        label(&store, changed, 1);
+        add(&mut store, 1, 0, &raw("e", "From: Ana <ana@example.com>\r\n"), 3, true);
+        let undated = add(&mut store, 11, 5, &raw("e", "From: Ana <ana@example.com>\r\n"), 4, true);
+        label(&store, undated, 1);
+        assert_eq!(count(&store), 7);
+
+        // An account that is being removed counts nowhere, so the other copy shows at once.
+        store.begin_removing("work").unwrap();
+        let left = seen(&store);
+        assert_eq!(left.len(), 4);
+        assert_eq!(left[1], row("Both", "home", &["hidden"], false));
     }
 
     #[test]
@@ -963,7 +1187,8 @@ mod tests {
                    preview, size, headers) SELECT i, 1, i, i, 'Ana', 'ana@example.com', 's' || i, 'p', 1, x'' FROM n;
                  INSERT INTO place (account_id, folder_id, server_uid, message_id, received, seen, flagged, answered)
                    SELECT 1, 1, i, i, i, i % 10 != 0, 0, 0 FROM n;
-                 INSERT INTO listing SELECT account_id, box, conversation_id, max(received), message_id, sum(unread) > 0
+                 INSERT INTO listing
+                   SELECT account_id, box, conversation_id, max(received), message_id, sum(unread) > 0, NULL
                    FROM boxed GROUP BY conversation_id, box;
                  COMMIT;",
             )
@@ -1013,5 +1238,75 @@ mod tests {
         let counts = store.unread_counts().unwrap();
         assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
         assert_eq!(counts[0], (view(Some("work"), Folder::Inbox), 10_000));
+    }
+
+    /// The same for two accounts where each message of one is a copy of one in the other, which is the most work to
+    /// leave out. The limits leave room for SQLite without optimizations, as the tests build it.
+    #[test]
+    fn a_large_inbox_of_copies_is_listed_fast() {
+        let (_dir, store) = store();
+        store
+            .db
+            .execute_batch(
+                "BEGIN;
+                 DROP TRIGGER place_listed;
+                 CREATE TEMP TABLE n AS
+                   WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+                   SELECT i, account, i + iif(account = 1, 0, 100000) AS id, iif(account = 1, 1, 21) AS folder
+                   FROM n, (SELECT 1 AS account UNION ALL SELECT 3);
+                 INSERT INTO conversation (id, account_id) SELECT id, account FROM n;
+                 INSERT INTO message (id, account_id, conversation_id, message_id, received, sent, sender_name,
+                   sender_address, subject, preview, size, headers) SELECT id, account, id, i || '@example.com', i, i,
+                   'Ana', 'ana@example.com', 's' || i, 'p', 1, x'' FROM n;
+                 INSERT INTO place (account_id, folder_id, server_uid, message_id, received, seen, flagged, answered)
+                   SELECT account, folder, i, id, i, i % 10 != 0, 0, 0 FROM n;
+                 INSERT INTO listing SELECT account_id, box, conversation_id, newest, message_id, unread,
+                   (SELECT copy FROM copy_key WHERE copy_key.message_id = found.message_id)
+                   FROM (SELECT account_id, box, conversation_id, max(received) AS newest, message_id,
+                     sum(unread) > 0 AS unread FROM boxed GROUP BY conversation_id, box) AS found;
+                 COMMIT;",
+            )
+            .unwrap();
+
+        let accounts = store.shown(None).unwrap();
+        let explain = format!("EXPLAIN QUERY PLAN {}", slice_sql(&accounts));
+        let values = params![200, 0, "inbox", "\\Inbox", "inbox"];
+        let plan: Vec<String> = store
+            .db
+            .prepare(&explain)
+            .unwrap()
+            .query_map(values, |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let plan = plan.join("\n");
+        assert!(plan.contains("listing_copy") && !plan.contains("TEMP B-TREE"), "{plan}");
+
+        let keep: Vec<String> = store
+            .db
+            .prepare("SELECT uid FROM conversation WHERE id IN (1, 2, 3, 100001) ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let all = view(None, Folder::Inbox);
+        let start = Instant::now();
+        let slice = store.list(&all, 0, 1, &keep).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        assert_eq!(slice.kept, [Some(99_999), Some(99_998), Some(99_997), None]);
+        for from in [0, 99_800] {
+            let start = Instant::now();
+            let slice = store.list(&all, from, 200, &[]).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+            assert_eq!((slice.total, slice.rows.len()), (100_000, 200));
+            assert_eq!(slice.rows[0].subject, format!("s{}", 100_000 - from));
+            let copied = |row: &Row| row.account == "work" && row.also == ["hidden"];
+            assert!(slice.rows.iter().all(copied));
+        }
+        let start = Instant::now();
+        let counts = store.unread_counts().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        assert!(counts.contains(&(view(None, Folder::Inbox), 10_000)));
     }
 }

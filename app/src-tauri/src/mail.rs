@@ -229,6 +229,8 @@ impl From<heron_store::Person> for Person {
 struct MailRow {
     id: String,
     account_id: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    also: Vec<String>,
     subject: String,
     people: Vec<Person>,
     preview: String,
@@ -371,6 +373,7 @@ fn list(
     let rows = slice.rows.into_iter().map(|row| MailRow {
         id: row.id,
         account_id: row.account,
+        also: row.also,
         subject: row.subject,
         people: row.people.into_iter().map(Person::from).collect(),
         preview: row.preview,
@@ -563,6 +566,23 @@ mod tests {
         assert_eq!(unread(&mail).unwrap(), HashMap::new());
         assert_eq!(rows(&mail, "all", "inbox")["total"], 0);
         assert_eq!(shown(&mail, &id, "inbox"), Value::Null);
+    }
+
+    #[test]
+    fn a_row_for_a_message_in_two_accounts_names_both() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), Keys::default());
+        let mail = storage(dir.path(), &keys);
+        assert_eq!(mail.open(), Opened::Ready);
+        let folders = [("INBOX", Some("inbox"))];
+        let (first, uid, boxes) = account(&mail, "sam@example.com", &folders);
+        let (second, also, others) = account(&mail, "sam@example.net", &folders);
+        let dated = format!("Date: Mon, 5 Jan 2026 10:00:00 +0000\r\n{NOTE}");
+        add(&mail, first, boxes[0], 1, &dated);
+        add(&mail, second, others[0], 1, &dated);
+        let inbox = rows(&mail, "all", "inbox");
+        assert_eq!(inbox["total"], 1);
+        assert_eq!(inbox["rows"][0]["accountId"], uid.as_str());
+        assert_eq!(inbox["rows"][0]["also"], json!([also]));
     }
 
     #[test]

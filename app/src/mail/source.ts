@@ -16,6 +16,8 @@ export type MailAccount = Account & {
 export type Row = {
   id: string;
   accountId: string;
+  /** In All inboxes and other combined views, the other accounts that have a copy of the message. */
+  also?: string[];
   subject: string;
   /** Whom the row names: who the newest message is from, or in Sent and Drafts whom it is to. */
   people: Person[];
