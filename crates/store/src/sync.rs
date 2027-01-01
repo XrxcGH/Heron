@@ -378,6 +378,23 @@ impl Store {
         Ok(())
     }
 
+    /// Remembers messages that had not arrived when the connection ended, with no tries yet. One of them may be why it
+    /// ended. One that is remembered already stays as it is.
+    pub fn add_lost(&mut self, folder: i64, uid_validity: u32, numbers: &[u32], time: i64) -> Result<(), MailError> {
+        let work = self.db.transaction()?;
+        let account = numbered(&work, folder, Some(uid_validity))?;
+        for number in numbers {
+            work.execute(
+                "INSERT INTO refused (account_id, folder_id, server_uid, tries, last) VALUES (?1, ?2, ?3, 0, ?4)
+                 ON CONFLICT (folder_id, server_uid) DO NOTHING",
+                params![account, folder, number, time],
+            )?;
+        }
+        intact(&work)?;
+        work.commit()?;
+        Ok(())
+    }
+
     pub fn refused(&self, folder: i64, uid_validity: u32) -> Result<Vec<Refused>, MailError> {
         numbered(&self.db, folder, Some(uid_validity))?;
         let refused = self
@@ -758,6 +775,7 @@ mod tests {
             store.remove_numbers(1, 7, &[1]).map(drop),
             store.set_mod_seq(1, 7, 5),
             store.add_refused(1, 7, 2, 0),
+            store.add_lost(1, 7, &[2], 0),
             store.set_synced(1, 5),
             store.set_problem(1, Some("offline")),
             store.remove_attachments(&old).map(drop),
@@ -780,7 +798,11 @@ mod tests {
             tries: 2,
             last: 20,
         };
-        assert_eq!(store.refused(1, 7).unwrap()[0], three);
+        // One that was lost with its connection has no tries yet, and changes nothing that is known.
+        store.add_lost(1, 7, &[3, 5], 30).unwrap();
+        let refused = store.refused(1, 7).unwrap();
+        assert_eq!((refused[0], refused[2].server_uid, refused[2].tries), (three, 5, 0));
+        store.remove_numbers(1, 7, &[5]).unwrap();
         add(&mut store, &mail("a", ""), 7, 3);
         store.remove_numbers(1, 7, &[4]).unwrap();
         assert_eq!(store.refused(1, 7).unwrap(), []);
