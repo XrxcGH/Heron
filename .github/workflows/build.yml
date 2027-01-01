@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      update:
+        description: Only the test of a real update
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,6 +21,7 @@ concurrency:
 jobs:
   text:
     name: Text check
+    if: ${{ !inputs.update }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -33,6 +39,7 @@ jobs:
   # Syncs with a real mail server. Dovecot and the tests run on this one computer.
   mail-server:
     name: Mail server test
+    if: ${{ !inputs.update }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -61,6 +68,7 @@ jobs:
 
   windows:
     name: Windows checks
+    if: ${{ !inputs.update }}
     runs-on: windows-2025
     timeout-minutes: 45
     defaults:
@@ -96,6 +104,7 @@ jobs:
   # At the same time as the checks. A release takes the installer only from a run where both passed.
   installer:
     name: Installer and app test
+    if: ${{ !inputs.update }}
     runs-on: windows-2025
     timeout-minutes: 45
     defaults:
@@ -140,3 +149,61 @@ jobs:
           path: target/release/bundle/nsis/*.exe
           if-no-files-found: error
           retention-days: 7
+
+  # Only by hand. It builds two versions of Heron with a key that is thrown away, and updates the one to the other. It keeps
+  # nothing, so that no installer of a test can become a release.
+  update:
+    name: Update test
+    if: ${{ inputs.update }}
+    runs-on: windows-2025
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      # No cache of the Rust build, so that nothing of a test gets into the one of a release.
+      - name: Install the Rust version in rust-toolchain.toml
+        run: rustup toolchain install
+      - run: npm ci
+      - name: Make a key for this run
+        run: |
+          password=$(node -p "require('crypto').randomBytes(24).toString('hex')")
+          echo "::add-mask::$password"
+          echo "HERON_TEST_KEY_PASSWORD=$password" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/update"
+          npx tauri signer generate --ci -w "$RUNNER_TEMP/update/key" -p "$password" > /dev/null
+      # The page reads the version from tauri.conf.json, so the file changes, and not only the settings of one build.
+      - name: Build 0.0.1 and 0.0.2
+        run: |
+          for version in 0.0.1 0.0.2; do
+            node -e '
+              const fs = require("fs");
+              const [file, version, key] = ["app/src-tauri/tauri.conf.json", ...process.argv.slice(1)];
+              const config = JSON.parse(fs.readFileSync(file, "utf8"));
+              config.version = version;
+              config.plugins.updater.pubkey = fs.readFileSync(key, "utf8").trim();
+              fs.writeFileSync(file, JSON.stringify(config, null, 2));
+            ' "$version" "$RUNNER_TEMP/update/key.pub"
+            npx tauri build --ci -- --locked
+            cp "target/release/bundle/nsis/Heron_${version}_x64-setup.exe" "$RUNNER_TEMP/update/"
+          done
+        env:
+          HERON_UPDATES: 'on'
+      - name: Open a port for the test
+        shell: pwsh
+        run: |
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item -Path $policy -Force | Out-Null
+          New-ItemProperty -Path $policy -Name heron.exe -Value '--remote-debugging-port=9333' | Out-Null
+      - name: Update 0.0.1 to 0.0.2
+        run: node scripts/test-update.mjs "$RUNNER_TEMP/update"
+        timeout-minutes: 15
+        env:
+          HERON_DEBUG_PORT: 9333
