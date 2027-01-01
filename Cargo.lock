@@ -1760,6 +1760,7 @@ dependencies = [
  "heron-core",
  "heron-net",
  "heron-store",
+ "heron-sync",
  "minisign",
  "open",
  "rfd",

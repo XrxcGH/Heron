@@ -45,8 +45,8 @@ export const TALLEST = 50_000;
 /** No more places than this are found in one message. The same number as in frame.js. */
 const MOST_FOUND = 1000;
 
-/** The keys that a frame passes on: Escape, Ctrl+F, and the three of zoom. */
-const KEYS = ['back', 'find', 'in', 'out', 'actual'] as const;
+/** The keys that a frame passes on: Escape, the refresh key, Ctrl+F, and the three of zoom. */
+const KEYS = ['back', 'check', 'find', 'in', 'out', 'actual'] as const;
 export type Key = (typeof KEYS)[number];
 
 type Report = { height: number } | { link: string | null } | { key: Key } | { found: number } | { at: number };

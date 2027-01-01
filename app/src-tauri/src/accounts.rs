@@ -5,6 +5,7 @@ use crate::{
     frame::open_in_browser,
     mail::{self, Problem},
     storage::Storage,
+    sync,
 };
 use heron_net::{
     setup::{self, CheckError, Found, Servers, Side},
@@ -229,7 +230,7 @@ fn remove(storage: &Storage, id: &str, mut tell: impl FnMut(usize, usize)) -> Re
 }
 
 /// `None` also when what Windows has is not a client file, so that the person can choose it again.
-fn client(keys: &dyn KeyStore) -> Result<Option<ClientFile>, KeyError> {
+pub(crate) fn client(keys: &dyn KeyStore) -> Result<Option<ClientFile>, KeyError> {
     let stored = keys.get(CLIENT)?;
     Ok(stored.and_then(|stored| ClientFile::read(std::str::from_utf8(stored.bytes()).ok()?).ok()))
 }
@@ -335,13 +336,26 @@ pub fn stop_google_sign_in(signing: State<SigningIn>) {
 #[tauri::command]
 pub async fn add_account(app: AppHandle, account: NewAccount) -> Result<bool, ()> {
     let added = away(app.clone(), move |storage, signing| add(storage, signing, account)).await;
+    sync::start(&app);
     mail::changed(&app, true, vec![]);
     added
 }
 
 #[tauri::command]
 pub async fn edit_account(app: AppHandle, id: String, change: Change) -> Result<(), ()> {
-    let edited = away(app.clone(), move |storage, signing| edit(storage, signing, &id, change)).await;
+    let tasks = app.clone();
+    let edited = away(app.clone(), move |storage, signing| {
+        if change.sign_in.is_none() && !change.google {
+            return edit(storage, signing, &id, change);
+        }
+        // Its task ends first, because it could still store what the old server says.
+        let mut edited = Err(());
+        let tasks = tasks.state::<sync::Tasks>();
+        tasks.remove_after(&id, || edited = edit(storage, signing, &id, change));
+        edited
+    })
+    .await;
+    sync::start(&app);
     mail::changed(&app, true, vec![]);
     edited
 }
@@ -350,6 +364,10 @@ pub async fn edit_account(app: AppHandle, id: String, change: Change) -> Result<
 pub async fn remove_account(app: AppHandle, id: String, progress: Channel<(usize, usize)>) -> Result<(), ()> {
     let page = app.clone();
     let removed = away(app.clone(), move |storage, _| {
+        // Its task ends first, so that no new mail arrives while the old goes.
+        page.state::<sync::Tasks>().remove_after(&id, || {
+            let _ = storage.with(|store, _| store.begin_removing(&id));
+        });
         let mut told = false;
         remove(storage, &id, |done, total| {
             // The account is out of the mail from the first step on, also while the rest of it takes a while.
@@ -360,6 +378,8 @@ pub async fn remove_account(app: AppHandle, id: String, progress: Channel<(usize
         })
     })
     .await;
+    // One that could not be removed at all syncs again.
+    sync::start(&app);
     // Also after an error, because the account shows nowhere once its removal began.
     mail::changed(&app, true, vec![]);
     removed

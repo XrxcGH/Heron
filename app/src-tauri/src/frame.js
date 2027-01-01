@@ -20,10 +20,15 @@ addEventListener('resize', measure);
 document.addEventListener('load', measure, true);
 document.addEventListener('toggle', measure, true);
 measure();
-// The app does not hear what is done here. It needs only Escape, Ctrl+F, and the keys and the wheel of zoom.
+// The app does not hear what is done here. It needs only Escape, the refresh key, Ctrl+F, and the keys and the wheel of zoom.
 const zooms = { '+': 'in', '=': 'in', '-': 'out', _: 'out', 0: 'actual' };
 addEventListener('keydown', (event) => {
   if (event.key === 'Escape') tell({ key: 'back' });
+  // This key looks for new mail, and must not load the page again.
+  if (event.key === 'F5') {
+    event.preventDefault();
+    tell({ key: 'check' });
+  }
   if (!event.ctrlKey || event.altKey) return;
   const key = event.key.toLowerCase() === 'f' ? 'find' : zooms[event.key];
   if (!key) return;

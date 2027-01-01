@@ -20,6 +20,7 @@ const many = (count: number) => Array.from({ length: count }, (_, number) => mai
 beforeEach(async () => {
   localStorage.clear();
   for (const call of [source.accounts, source.unread, source.list, source.conversation]) call.mockReset();
+  source.check.mockClear();
   source.data.accounts = [mailAccount()];
   source.data.rows = many(3);
   document.title = 'Heron';
@@ -265,4 +266,33 @@ it('has no accessibility violations with real mail', async () => {
   await new Promise((done) => setTimeout(done, 200));
   const { violations } = await axe.run(document, { runOnly: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-practice'] });
   expect(violations.map((next) => `${next.id}: ${next.nodes.map((node) => node.target.join(' ')).slice(0, 3).join(' | ')}`)).toEqual([]);
+});
+
+/** Presses F5, and says whether the page kept the key, so that nothing loads again. */
+function f5() {
+  const pressed = new KeyboardEvent('keydown', { key: 'F5', bubbles: true, cancelable: true });
+  document.body.dispatchEvent(pressed);
+  return pressed.defaultPrevented;
+}
+
+it('checks for new mail from the search box and with F5, and says so in the keyboard shortcuts', async () => {
+  await start();
+  await userEvent.keyboard('{Control>}f{/Control}check for new mail{Enter}');
+  expect(source.check).toHaveBeenCalledTimes(1);
+  expect(f5()).toBe(true);
+  expect(source.check).toHaveBeenCalledTimes(2);
+  await button('Help').click();
+  await page.getByRole('menu').getByText('Keyboard shortcuts', { exact: true }).click();
+  await settle();
+  expect(document.querySelector('dialog[open]')!.textContent).toContain('F5Check for new mail');
+});
+
+it('has nothing to check with sample mail only, and F5 still loads nothing again', async () => {
+  source.data.accounts = [];
+  await render(<App />);
+  await vi.waitFor(() => expect(status()).toContain('Sample mail.'));
+  await page.getByRole('combobox').fill('check for new mail');
+  expect(document.querySelector('.search-results')!.textContent).not.toContain('Check for new mail');
+  expect(f5()).toBe(true);
+  expect(source.check).not.toHaveBeenCalled();
 });

@@ -120,7 +120,8 @@ impl Store {
         let (account, old_kind) = old.optional()?.ok_or(MailError::Unknown)?;
         work.execute(STRAY, [uid])?;
         let sql =
-            "UPDATE account SET name = ?2, kind = ?3, servers = ?4, sign_in = ?5, changed = unixepoch() WHERE uid = ?1";
+            "UPDATE account SET name = ?2, kind = ?3, servers = ?4, sign_in = ?5, problem = NULL, changed = unixepoch()
+             WHERE uid = ?1";
         found(work.execute(sql, params![uid, name, kind, servers, sign_in])?)?;
         work.execute("DELETE FROM stray_sign_in WHERE name = ?1", [&sign_in])?;
         if moved || old_kind != kind {

@@ -269,6 +269,7 @@ export function App() {
   /** Before the app has answered, neither shows. */
   const pending = real.accounts === null && !real.failed;
   const source: MailSource = isReal ? mail! : sample;
+  const checkMail = isReal ? mail!.check : undefined;
   const sampleAccounts = useMemo(() => box.accounts.map((a) => ({ ...a, others: [], state: { is: 'ready' }, lastSync: null }) satisfies MailAccount), [box]);
   const mailAccounts = isReal ? real.accounts! : pending ? [] : sampleAccounts;
   const tabs = TABS.filter((id) => !hiddenTabs.includes(id));
@@ -387,7 +388,11 @@ export function App() {
   }
 
   function onKeyDown(event: KeyboardEvent) {
-    if (event.ctrlKey && event.key.toLowerCase() === 'f') {
+    // In the app, this key never loads the page again.
+    if (event.key === 'F5' && mail) {
+      event.preventDefault();
+      checkMail?.();
+    } else if (event.ctrlKey && event.key.toLowerCase() === 'f') {
       event.preventDefault();
       document.getElementById('search')?.focus();
     } else if (event.key === 'Escape' && !event.defaultPrevented && help === null && question === null && !closing && !offers && (stored === null || stored.is === 'ready')) escape(event.target);
@@ -486,6 +491,7 @@ export function App() {
       { id: 'settings', title: 'Settings', group: 'Command', keywords: 'options preferences', run: () => openSettings(null) },
       { id: 'keys', title: 'Keyboard shortcuts', group: 'Command', keywords: 'help keys', run: () => setHelp('keys') },
       { id: 'about', title: 'About Heron', group: 'Command', keywords: 'help version license', run: () => setHelp('about') },
+      ...(checkMail ? [{ id: 'check-mail', title: 'Check for new mail', group: 'Command', keywords: 'get sync refresh f5', run: checkMail } satisfies Command] : []),
       ...(check ? [{ id: 'check', title: 'Check for updates', group: 'Command', keywords: 'upgrade new version', run: check } satisfies Command] : []),
       ...(quit ? [{ id: 'quit', title: 'Quit', group: 'Command', keywords: 'exit close stop', run: quit } satisfies Command] : []),
       ...(Object.keys(ROWS) as RowId[]).filter((id) => (startup || id !== 'startup') && (accounts || id !== 'manage')).map((id): Command => ({ id: `row-${id}`, title: ROWS[id].title, group: 'Setting', keywords: ROWS[id].words, run: () => (id === 'manage' ? openAccounts() : openSettings(id)) })),
@@ -506,7 +512,7 @@ export function App() {
         },
       })),
     ];
-  }, [mailAccounts, change, cramped, fit.tight, goTo, openAccounts, openSettings, roomRight, roomBottom, setLayout, single]);
+  }, [mailAccounts, change, cramped, fit.tight, goTo, openAccounts, openSettings, roomRight, roomBottom, setLayout, single, checkMail]);
 
   function paneMenu(id: PaneId): MenuItem[] {
     const [before, after] = drawn.stacked && id !== 'nav' ? ['Move up', 'Move down'] : ['Move left', 'Move right'];

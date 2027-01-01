@@ -15,6 +15,7 @@ export type Find = {
 /** A key that was pressed in a frame, as if it was pressed here, so that the rest of the app does not need to know about frames. */
 const PRESSED: Record<Key, KeyboardEventInit> = {
   back: { key: 'Escape' },
+  check: { key: 'F5' },
   find: { key: 'f', ctrlKey: true },
   in: { key: '+', ctrlKey: true },
   out: { key: '-', ctrlKey: true },

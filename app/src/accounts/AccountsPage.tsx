@@ -83,7 +83,7 @@ export function AccountsPage({ accounts, onClose }: { accounts: Accounts; onClos
                     )}
                   </div>
                   <div className="account-actions">
-                    {problem && !account.removing && account.kind !== 'local' && (
+                    {problem && !account.removing && account.kind !== 'local' && account.problem?.from !== 'sync' && (
                       <button type="button" className="btn" aria-label={`Sign in again to ${account.name}`} onClick={() => setOpen({ is: 'signIn', account })}>
                         Sign in again
                       </button>
