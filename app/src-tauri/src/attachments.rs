@@ -7,6 +7,7 @@ use serde::Serialize;
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 use tauri::{State, WebviewWindow};
 
@@ -74,15 +75,22 @@ fn risk(name: &str) -> Risk {
         | "opus" | "mp4" | "mov" | "avi" | "mkv" | "webm" | "docx" | "dotx" | "xlsx" | "xltx" | "pptx" | "potx"
         | "ppsx" | "odt" | "ods" | "odp" | "zip" | "epub" => Risk::Open,
         "exe" | "com" | "scr" | "pif" | "cpl" | "dll" | "jar" | "jnlp" | "msc" | "gadget" | "application"
-        | "appref-ms" | "mde" | "accde" | "accdr" => Risk::Never("a program"),
+        | "appref-ms" | "mde" | "accde" | "accdr" | "app" | "xbap" => Risk::Never("a program"),
+        "accda" | "mda" | "ade" | "adp" | "mdb" | "mdt" | "mdw" | "mdz" => Risk::Never("a database that can run code"),
         "bat" | "cmd" | "ps1" | "psm1" | "psd1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "ws" | "hta"
-        | "py" | "pyw" | "pyc" | "pyz" | "pyzw" | "rb" | "pl" | "sh" | "chm" => Risk::Never("a script"),
-        "lnk" | "url" | "website" | "scf" | "library-ms" | "search-ms" | "settingcontent-ms" => {
-            Risk::Never("a shortcut")
-        }
+        | "py" | "pyw" | "pyc" | "pyo" | "pyz" | "pyzw" | "rb" | "pl" | "sh" | "csh" | "ksh" | "chm" | "hlp"
+        | "its" | "sct" | "wsc" | "ps1xml" | "ps2" | "ps2xml" | "psc1" | "psc2" | "psdm1" | "cdxml" | "msh"
+        | "msh1" | "msh2" | "mshxml" | "msh1xml" | "msh2xml" | "bgi" | "fxp" | "prg" | "pcd" | "vsmacros" | "ahk"
+        | "au3" => Risk::Never("a script"),
+        "lnk" | "url" | "website" | "scf" | "library-ms" | "search-ms" | "settingcontent-ms" | "appcontent-ms"
+        | "shb" | "shs" | "grp" | "xnk" | "mad" | "maf" | "mag" | "mam" | "maq" | "mar" | "mas" | "mat" | "mau"
+        | "mav" | "maw" => Risk::Never("a shortcut"),
         "msi" | "msp" | "mst" | "msix" | "msixbundle" | "appx" | "appxbundle" | "appinstaller" | "diagcab" | "msu"
-        | "vsto" | "xll" | "wll" | "xla" | "xlam" | "ppa" | "ppam" => Risk::Never("an installer or add-in"),
-        "reg" | "inf" => Risk::Never("a file that changes Windows settings"),
+        | "vsto" | "xll" | "wll" | "xla" | "xlam" | "ppa" | "ppam" | "diagpkg" | "diagcfg" | "osd" | "webpnp"
+        | "printerexport" => Risk::Never("an installer or add-in"),
+        "reg" | "inf" | "ins" | "isp" | "prf" | "ops" | "ppkg" | "theme" | "themepack" | "deskthemepack" => {
+            Risk::Never("a file that changes Windows settings")
+        }
         "iso" | "img" | "vhd" | "vhdx" => Risk::Ask("a disk image"),
         "htm" | "html" | "xht" | "xhtml" | "mht" | "mhtml" | "shtml" | "svg" | "svgz" => {
             Risk::Ask("a web page or drawing that can run scripts")
@@ -179,39 +187,76 @@ fn copy(temp: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     };
     let path = own.join(name);
     fs::write(&path, bytes)?;
-    // Read-only, so that an editor asks where to save, because the copy goes away. The mark comes first, because a
-    // read-only file takes none.
-    if let Err(error) = mark(&path).and_then(|()| set_read_only(&path, true)) {
-        // Without both, it must not open.
+    // Read-only, so that an editor asks where to save, because the copy goes away. The mark and the note come first,
+    // because a read-only file takes none.
+    let kept = mark(&path).and_then(|()| keep_note(&path));
+    if let Err(error) = kept.and_then(|()| set_read_only(&path, true)) {
+        // Without all three, it must not open.
         let _ = fs::remove_file(&path);
         return Err(error);
     }
     Ok(path)
 }
 
-/// Deletes the temporary copies, at the start and before Heron ends. One that another program holds stays until the next time.
+/// A second stream of a copy, where Heron notes what it wrote.
+fn note_stream(path: &Path) -> PathBuf {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Heron");
+    stream.into()
+}
+
+/// The length, the time of the last change, and the name of a file, as they are now.
+fn note(path: &Path) -> Option<String> {
+    let file = fs::symlink_metadata(path).ok()?;
+    let changed = file.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    let name = path.file_name()?.to_str()?;
+    Some(format!("{} {} {name}", file.len(), changed.as_nanos()))
+}
+
+fn keep_note(path: &Path) -> io::Result<()> {
+    let changed = fs::metadata(path)?.modified()?;
+    let note = note(path).ok_or(io::ErrorKind::InvalidData)?;
+    fs::write(note_stream(path), note)?;
+    // Writing a stream counts as a change of the file.
+    fs::File::options().write(true).open(path)?.set_modified(changed)
+}
+
+/// Whether Heron wrote this file and it is still as it was: a plain read-only file whose note fits it. A file that
+/// another program saved has no note, a changed one has another time, and a copy under another name does not fit.
+fn unchanged_copy(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|file| file.is_file() && file.permissions().readonly())
+        && fs::read_to_string(note_stream(path))
+            .ok()
+            .is_some_and(|kept| Some(kept) == note(path))
+}
+
+/// Deletes the temporary copies, at the start and before Heron ends. Everything else stays, and its folder with it,
+/// because a person can save their work there. A copy that another program holds stays until the next time.
 pub fn clean(temp: &Path) {
-    let Ok(entries) = fs::read_dir(temp) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let inside = fs::read_dir(&path).map_or_else(
-            |_| vec![path.clone()],
-            |files| files.flatten().map(|file| file.path()).collect(),
-        );
-        // Windows does not delete a read-only file.
-        let read_only: Vec<PathBuf> = inside
-            .into_iter()
-            .filter(|file| fs::metadata(file).is_ok_and(|file| file.permissions().readonly()))
-            .collect();
-        for file in &read_only {
-            let _ = set_read_only(file, false);
+    // Never through a junction or a link, because what is behind it is not Heron's.
+    if !fs::symlink_metadata(temp).is_ok_and(|temp| temp.is_dir()) {
+        return;
+    }
+    for folder in fs::read_dir(temp).into_iter().flatten().flatten() {
+        // The folders that `copy` makes have numbers for names.
+        let numbered = folder
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.parse::<u32>().is_ok());
+        if !numbered || !folder.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
         }
-        if fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path)).is_err() {
-            // One that stays is read-only again.
-            for file in &read_only {
-                let _ = set_read_only(file, true);
+        let folder = folder.path();
+        for file in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let path = file.path();
+            // Windows does not delete a read-only file.
+            if unchanged_copy(&path) && set_read_only(&path, false).is_ok() && fs::remove_file(&path).is_err() {
+                // One that stays is read-only again.
+                let _ = set_read_only(&path, true);
             }
         }
+        // Only an empty folder goes.
+        let _ = fs::remove_dir(&folder);
     }
 }
 
@@ -409,6 +454,19 @@ mod tests {
             "a.mde",
             "a.accde",
             "a.accdr",
+            "a.accda",
+            "a.mda",
+            "a.ade",
+            "a.adp",
+            "a.sct",
+            "a.wsc",
+            "a.mdb",
+            "a.maw",
+            "a.appcontent-ms",
+            "a.psc1",
+            "a.hlp",
+            "a.diagpkg",
+            "a.theme",
         ] {
             assert!(matches!(risk(name), Risk::Never(_)), "{name}");
         }
@@ -493,6 +551,51 @@ mod tests {
         assert!(!first.exists() && !second.exists());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn cleaning_keeps_what_a_person_saved_or_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (temp, outside) = (dir.path().join("opened"), dir.path().join("outside"));
+        let first = copy(&temp, "plan.txt", b"one").unwrap();
+        let folder = first.parent().unwrap();
+        // Saved beside the copy, also as read-only.
+        let saved = folder.join("mine.txt");
+        fs::write(&saved, "work").unwrap();
+        set_read_only(&saved, true).unwrap();
+        // Windows takes the note and the read-only mark along.
+        let duplicate = folder.join("plan - Copy.txt");
+        fs::copy(&first, &duplicate).unwrap();
+        let changed = copy(&temp, "plan.txt", b"one").unwrap();
+        set_read_only(&changed, false).unwrap();
+        fs::write(&changed, "two").unwrap();
+        set_read_only(&changed, true).unwrap();
+        // A junction to a folder with a copy in it. Making one needs no rights of an administrator.
+        let behind = copy(&outside, "plan.txt", b"one").unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(temp.join("9"))
+            .arg(behind.parent().unwrap())
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        clean(&temp);
+        assert!(!first.exists(), "an unchanged copy goes");
+        for path in [&saved, &duplicate, &changed, &behind, &temp.join("9")] {
+            assert!(path.exists(), "{path:?}");
+        }
+        // Nor when the folder of the copies is itself a junction.
+        let linked = dir.path().join("linked");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&linked)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        clean(&linked);
+        assert!(behind.exists());
+    }
+
     #[test]
     fn cleaning_deletes_every_copy_and_keeps_the_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -500,7 +603,6 @@ mod tests {
         clean(&dir.path().join("opened"));
         copy(dir.path(), "a.txt", b"a").unwrap();
         copy(dir.path(), "a.txt", b"b").unwrap();
-        fs::write(dir.path().join("loose"), "c").unwrap();
         clean(dir.path());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }

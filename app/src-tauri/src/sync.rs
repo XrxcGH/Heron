@@ -404,6 +404,24 @@ impl<W: World> TaskHost<W> {
         }
     }
 
+    /// Messages arrive, so what was wrong before is over. A sync can take minutes, so its end is too late to say that.
+    fn arriving(&self) {
+        // One that is held back is not shown any more. The next break still counts from its start.
+        if let Some((since, _)) = self.held.get() {
+            self.held.set(Some((since, None)));
+        }
+        let cleared = self.world.storage().try_with(|store, _| {
+            let stored = self.account(store)?.is_some_and(|account| account.problem.is_some());
+            if stored {
+                store.set_problem(self.id, None)?;
+            }
+            Ok(stored)
+        });
+        if cleared.unwrap_or_default() {
+            self.world.changed(false, vec![]);
+        }
+    }
+
     /// Shows a problem that is held back once it has lasted long enough, also while the engine waits. Never returns.
     async fn overdue(&self) {
         loop {
@@ -443,7 +461,10 @@ impl<W: World> Host for TaskHost<W> {
 
     fn event(&self, event: Event) {
         match event {
-            Event::Progress { done, total } => self.world.progress(&self.uid, done, total),
+            Event::Progress { done, total } => {
+                self.arriving();
+                self.world.progress(&self.uid, done, total);
+            }
             Event::Changed { lists, conversations } => self.world.changed(lists, conversations),
             Event::State(None) => {
                 self.why.set(None);
@@ -800,6 +821,37 @@ mod tests {
             start + SHORT * 3,
         );
         assert_eq!(shown().as_deref(), Some("reading.refused"));
+    }
+
+    #[test]
+    fn a_problem_goes_as_soon_as_messages_arrive_again() {
+        use heron_sync::Problem as Engine;
+        let fake = fake(None);
+        let added = add(&fake, &password(nowhere()), PASSWORD);
+        let host = TaskHost::new(fake.clone(), added.uid, added.id);
+        host.failed(Engine::Server(ImapError::Server(CheckError::Refused)), Instant::now());
+        assert_eq!(account(&fake).problem.as_deref(), Some("reading.refused"));
+        let changes = fake.changes.load(Ordering::Relaxed);
+        host.event(Event::Progress { done: 0, total: 3 });
+        assert_eq!(account(&fake).problem, None);
+        assert_eq!(fake.changes.load(Ordering::Relaxed), changes + 1);
+        host.event(Event::Progress { done: 1, total: 3 });
+        assert_eq!(fake.changes.load(Ordering::Relaxed), changes + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_break_that_ended_is_not_shown_later() {
+        let fake = fake(None);
+        let added = add(&fake, &password(nowhere()), PASSWORD);
+        fake.storage.with(|store, _| store.set_synced(added.id, 50)).unwrap();
+        let host = TaskHost::new(fake.clone(), added.uid, added.id);
+        host.failed(heron_sync::Problem::Server(ImapError::Lost), Instant::now());
+        host.event(Event::Progress { done: 0, total: 3 });
+        select! {
+            () = host.overdue() => {}
+            () = sleep(SHORT + Duration::from_secs(1)) => {}
+        }
+        assert_eq!(account(&fake).problem, None);
     }
 
     #[tokio::test(start_paused = true)]
