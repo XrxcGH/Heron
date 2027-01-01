@@ -17,6 +17,7 @@ use tauri::{
     webview::{NewWindowResponse, PageLoadEvent},
     Emitter, Manager, RunEvent, WebviewWindowBuilder,
 };
+use tauri_plugin_window_state::WindowExt;
 
 /// Tauri's own settings for WebView2, which these replace, and two more: no address outside the app can be reached, also not for calls. Pictures come
 /// through Heron. The content policy alone is not enough, because WebView2 can open a connection for a tag that the policy blocks.
@@ -37,7 +38,10 @@ pub fn run() {
         // The size and place of the window. Not whether it shows, because a hidden start must stay hidden.
         .plugin(
             tauri_plugin_window_state::Builder::new()
-                .with_state_flags(tray::KEPT)
+                .with_state_flags(tray::PLACE)
+                .with_filename(storage::window_file())
+                // `setup` restores it, also whether it was maximized.
+                .skip_initial_state("main")
                 .build(),
         )
         .manage(updates::Updates::default())
@@ -132,6 +136,9 @@ pub fn run() {
                     NewWindowResponse::Deny
                 })
                 .build()?;
+            // A window that cannot be put back where it was starts where Windows puts it.
+            let _ = main.restore_state(tray::KEPT);
+            startup::follow_this_copy();
             #[cfg(windows)]
             webview::watch(&main)?;
             tray::add(app.handle())?;

@@ -18,10 +18,11 @@ use tokio::{sync::oneshot, time::sleep};
 
 const ICON: Image<'static> = tauri::include_image!("icons/32x32.png");
 const ID: &str = "tray";
+/// Where the window is. The plugin saves only this by itself, because a minimized window no longer says that it was
+/// maximized, and Heron would come back small, in the corner.
+pub const PLACE: StateFlags = StateFlags::SIZE.union(StateFlags::POSITION);
 /// What is kept of the window between two runs.
-pub const KEPT: StateFlags = StateFlags::SIZE
-    .union(StateFlags::POSITION)
-    .union(StateFlags::MAXIMIZED);
+pub const KEPT: StateFlags = PLACE.union(StateFlags::MAXIMIZED);
 
 /// Digits of 4 by 7 dots, and the plus sign. Each number is one row, and its highest bit is on the left.
 const DIGITS: [[u8; 7]; 11] = [
@@ -61,6 +62,8 @@ pub struct Tray {
     questions: AtomicU32,
     /// Whether the page was told that nobody sees it.
     asleep: AtomicBool,
+    /// Whether the window was maximized when it last was not minimized.
+    maximized: AtomicBool,
 }
 
 /// What the close button does.
@@ -134,6 +137,11 @@ impl Tray {
         if !self.asleep.swap(true, Ordering::Relaxed) {
             let _ = window.draw_page(false);
         }
+    }
+
+    /// Whether the window is maximized now and was not before, or the other way around.
+    fn maximized_changed(&self, minimized: bool, maximized: bool) -> bool {
+        !minimized && self.maximized.swap(maximized, Ordering::Relaxed) != maximized
     }
 
     /// Nobody sees a minimized window either.
@@ -251,7 +259,18 @@ pub fn hide(app: &AppHandle) -> bool {
 
 /// Writes the size and place of the window to disk. Only for the main thread, as the plugin's own events are.
 pub fn keep_window(app: &AppHandle) {
-    let _ = app.save_window_state(KEPT);
+    let window = app.get_webview_window("main");
+    let minimized = window.is_some_and(|window| window.is_minimized().unwrap_or(false));
+    let _ = app.save_window_state(saved(minimized));
+}
+
+/// What a save takes from the window. The rest stays as it was saved last.
+fn saved(minimized: bool) -> StateFlags {
+    if minimized {
+        PLACE
+    } else {
+        KEPT
+    }
 }
 
 /// Leaves a window that was made hidden as a closed one is. It shows when nothing could bring it back.
@@ -327,11 +346,23 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         WindowEvent::Resized(_) => {
             if let Some(main) = app.get_webview_window("main") {
                 let minimized = window.is_minimized().unwrap_or(false);
-                app.state::<Tray>().resized(&main, minimized);
+                let tray = app.state::<Tray>();
+                tray.resized(&main, minimized);
+                if tray.maximized_changed(minimized, window.is_maximized().unwrap_or(false)) {
+                    keep_soon(app.clone());
+                }
             }
         }
         _ => {}
     }
+}
+
+/// Saves after this event, because the plugin can be in the middle of restoring the window, and would wait for itself.
+fn keep_soon(app: AppHandle) {
+    spawn(async move {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || keep_window(&handle));
+    });
 }
 
 fn close(app: &AppHandle) {
@@ -509,6 +540,19 @@ mod tests {
         fn focus(&self) -> tauri::Result<()> {
             self.note("focus")
         }
+    }
+
+    #[test]
+    fn a_minimized_window_stays_saved_as_maximized() {
+        let tray = Tray::default();
+        assert!(!tray.maximized_changed(false, false));
+        assert!(tray.maximized_changed(false, true));
+        assert!(!tray.maximized_changed(false, true));
+        // Minimized, it no longer says that it is maximized.
+        assert!(!tray.maximized_changed(true, false));
+        assert!(!tray.maximized_changed(false, true));
+        assert!(tray.maximized_changed(false, false));
+        assert!(!saved(true).contains(StateFlags::MAXIMIZED) && saved(false).contains(StateFlags::MAXIMIZED));
     }
 
     #[test]
