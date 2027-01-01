@@ -48,7 +48,7 @@ export const mailConversation = (row: Row, messages = [storedMessage({ id: `${ro
 });
 
 /** The most rows that one read gives. Keep it the same as MOST_ROWS in the app. */
-const MOST_ROWS = 200;
+const MOST_ROWS = 1000;
 
 /** Change `data`, and then `tell` the page, as the app does. Every folder holds the same rows. */
 export function madeMail(accounts: MailAccount[] = [], rows: Row[] = []) {
