@@ -1230,6 +1230,27 @@ async fn what_is_held_back_stays_so_until_its_folder_says_otherwise() {
 }
 
 #[tokio::test]
+async fn a_message_that_was_lost_on_its_way_to_a_closed_folder_stays() {
+    for drops in [1, 2] {
+        let rig = Rig::new(two_folders()).await;
+        rig.sync().await.unwrap();
+        let new = rig.server.move_mail("INBOX", 2, "Sent");
+        rig.server.state().fails = fails("BODY.PEEK[]", "Sent", Some(new), How::Drop);
+        for _ in 0..drops {
+            assert!(rig.sync().await.is_err());
+        }
+        rig.server.state().fails = fails("EXAMINE", "Sent", None, How::Says("NO [NONEXISTENT] no"));
+        let mut memory = engine::Memory::default();
+        assert!(held(&rig, &mut memory).await, "{drops}");
+        let mail = rig.host.content();
+        assert!(rig.host.message(2).is_some(), "{drops}");
+        rig.server.state().fails = None;
+        assert!(!held(&rig, &mut memory).await, "{drops}");
+        assert_eq!(rig.host.content().len(), mail.len(), "{drops}");
+    }
+}
+
+#[tokio::test]
 async fn a_folder_that_always_counts_more_than_it_lists_is_said() {
     let rig = Rig::new(two_folders()).await;
     rig.sync().await.unwrap();

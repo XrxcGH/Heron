@@ -358,7 +358,8 @@ async fn passes<H: Host>(
         seen.held |= refused.iter().any(stuck);
         refused_in.push(!refused.is_empty());
     }
-    // A folder that was not looked at still keeps back what it kept back before.
+    // A folder that was not looked at still keeps back what it kept back before. One that the server does not open can
+    // stay so for long, so a message there that may have moved is said at once. One that was left out is soon tried again.
     for folder in host.with(|store| store.folders(id))? {
         let looked = plan.iter().any(|one| one.id == folder.id);
         if looked || !listed.iter().any(|(path, _)| *path == folder.path) {
@@ -366,7 +367,10 @@ async fn passes<H: Host>(
         }
         if let Some(uid_validity) = folder.uid_validity {
             let refused = host.with(|store| store.refused(folder.id, uid_validity))?;
-            let found = refused.iter().any(stuck);
+            let left_out = memory.failed.contains_key(&folder.path);
+            let found = refused
+                .iter()
+                .any(|one| stuck(one) || (!left_out && one.tries < PATIENT));
             (hold, seen.held) = (hold || found, seen.held || found);
         }
     }
