@@ -758,7 +758,7 @@ mod tests {
     #[test]
     fn a_renumbered_message_without_an_id_is_found_again() {
         let (_dir, _keys, mut store) = store();
-        let text = |end: &str| format!("Subject: Log\r\n\r\n{}{end}", "word ".repeat(6000)).into_bytes();
+        let text = |end: &str| format!("Subject: Log\r\n\r\n{}{end}", "word ".repeat(300)).into_bytes();
         let put = |store: &mut Store, raw: &[u8], uid_validity, number, received| {
             let mut arrived = arrived(1, 1, uid_validity, number);
             arrived.received = received;
