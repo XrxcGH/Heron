@@ -565,6 +565,8 @@ mod tests {
         /// The refresh tokens that Google got.
         asked: Mutex<Vec<String>>,
         changes: AtomicUsize,
+        /// The problem that was stored when the page last heard that a sync stopped.
+        told: Mutex<Option<String>>,
         _dir: tempfile::TempDir,
     }
 
@@ -585,7 +587,9 @@ mod tests {
             answer.map(|token| (Zeroizing::new(token.to_string()), Duration::from_secs(3600)))
         }
         fn progress(&self, _: &str, _: usize, _: usize) {}
-        fn stopped(&self, _: &str) {}
+        fn stopped(&self, _: &str) {
+            *self.told.lock().unwrap() = account(self).problem;
+        }
         fn changed(&self, _: bool, _: Vec<String>) {
             self.changes.fetch_add(1, Ordering::Relaxed);
         }
@@ -601,6 +605,7 @@ mod tests {
             google: Mutex::default(),
             asked: Mutex::default(),
             changes: AtomicUsize::new(0),
+            told: Mutex::default(),
             _dir: dir,
         })
     }
@@ -852,6 +857,7 @@ mod tests {
         assert_eq!(fake.changes.load(Ordering::Relaxed), changes + 1);
         // Said at the end of a sync, and only the end of another one takes it back.
         host.event(Event::State(Some(Engine::Held)));
+        assert_eq!(fake.told.lock().unwrap().as_deref(), Some("sync.held"));
         host.event(Event::Progress { done: 1, total: 3 });
         assert_eq!(account(&fake).problem.as_deref(), Some("sync.held"));
     }
