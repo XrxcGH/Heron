@@ -16,6 +16,7 @@ An open-source desktop email app for people with several accounts from different
 ## Known limits
 
 - A few messages never show in Heron, and it does not say so: messages larger than 64 MB, messages that the mail server always refuses to send, and messages without a date that can be read. They stay on the server.
+- While a mail server keeps a message or a folder back without saying why, mail that you deleted or moved elsewhere can still show in Heron. The status bar says so, and it ends by itself once the server gives everything again.
 - A picture that shows in the text of a message cannot be saved as a file.
 
 ## Closing the window

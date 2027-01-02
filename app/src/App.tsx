@@ -819,7 +819,7 @@ export function App() {
     const words = real.failed
       ? 'Heron could not read your accounts. Try again, or close Heron and open it again.'
       : broken.length
-        ? `Heron cannot get mail for ${allOf.format(broken.map((a) => a.name))}.`
+        ? `Heron cannot get ${broken.every((a) => a.state.is === 'problem' && a.state.problem.from === 'sync' && a.state.problem.error === 'held') ? 'all ' : ''}mail for ${allOf.format(broken.map((a) => a.name))}.`
         : uncounted
           ? 'Heron could not count your unread mail. Try again, or close Heron and open it again.'
           : mailAccounts.some((a) => a.lastSync === null)

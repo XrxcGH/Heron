@@ -1,6 +1,6 @@
 use crate::{engine, *};
 use heron_net::imap::{
-    made_up::{Fails, How, MadeUp, Mail, State as Made, ALL_MAIL, NAME, PASSWORD, TOKEN},
+    made_up::{Change, Fails, How, MadeFolder, MadeUp, Mail, State as Made, ALL_MAIL, NAME, PASSWORD, TOKEN},
     MOST_MESSAGE,
 };
 use heron_net::setup::CheckError;
@@ -28,6 +28,8 @@ pub(crate) struct TestHost {
     /// Signs in as with Google, with a token that is too old at first.
     token: bool,
     sign_ins: Cell<usize>,
+    /// So many seconds are added to the time.
+    later: Cell<i64>,
 }
 
 impl Host for TestHost {
@@ -51,6 +53,10 @@ impl Host for TestHost {
 
     fn event(&self, event: Event) {
         self.events.borrow_mut().push(event);
+    }
+
+    fn now(&self) -> i64 {
+        engine::now() + self.later.get()
     }
 }
 
@@ -89,6 +95,7 @@ impl TestHost {
             room: Cell::new(None),
             token: false,
             sign_ins: Cell::new(0),
+            later: Cell::new(0),
         }
     }
 
@@ -559,7 +566,7 @@ async fn until_synced(rig: &Rig) {
     for _ in 0..3 {
         match rig.sync().await {
             Ok(()) => return,
-            Err(error) => assert_eq!(error.problem(), Problem::Server(ImapError::Lost)),
+            Err(error) => assert_eq!(error.problem(), Problem::Server(ImapError::Unreadable)),
         }
     }
     rig.sync().await.unwrap();
@@ -589,17 +596,15 @@ async fn a_message_that_ends_the_connection_holds_nothing_else_up() {
         rig.server.delete(path, 4);
         rig.sync().await.unwrap();
         assert!(rig.host.message(4).is_some());
-        // The third time. It is asked for once more, and a connection that ends is still not the server's word, so nothing
-        // is removed. A time below zero is how such a try is stored.
-        rig.host.store.borrow_mut().add_refused(folder, 7, 60, -1).unwrap();
+        // The third time. These words are the server's own, so from then on it holds nothing up.
+        rig.host.later.set(5 * 60 + 1);
         assert!(rig.sync().await.is_err());
         rig.sync().await.unwrap();
-        assert!(rig.host.message(4).is_some());
+        assert!(rig.host.message(4).is_none());
 
         rig.server.state().hangs_up.clear();
-        rig.host.store.borrow_mut().add_refused(folder, 7, 60, -1).unwrap();
+        rig.host.later.set(24 * 60 * 60);
         rig.sync().await.unwrap();
-        assert!(rig.host.message(4).is_none());
         assert!(rig.host.message(60).is_some());
         assert_eq!(waiting(), []);
     }
@@ -973,6 +978,7 @@ async fn each_way_a_server_fails_at_each_step() {
     let no = How::Says("NO [NONEXISTENT] no");
     let ways = [
         (How::Drop, ImapError::Lost),
+        (How::Bye("FETCH failed"), ImapError::Unreadable),
         (How::Stall, ImapError::Server(TooSlow)),
         (How::Says("BAD no"), ImapError::Server(Unexpected)),
         (no, ImapError::Rejected),
@@ -1142,6 +1148,9 @@ async fn a_server_in_trouble_for_everything_gives_up_no_message() {
 async fn only_a_refusal_of_the_server_lets_removing_go_on() {
     let ways = [
         (How::Drop, true),
+        (How::Bye("Server shutting down."), true),
+        (How::Bye("Disconnected for inactivity."), true),
+        (How::Bye("FETCH failed"), false),
         (How::Says("NO [UNAVAILABLE] later"), true),
         (How::Says("BAD no"), false),
     ];
@@ -1158,13 +1167,98 @@ async fn only_a_refusal_of_the_server_lets_removing_go_on() {
         let folder = rig.host.folder("INBOX");
         let one = rig.host.store.borrow().refused(folder, 7).unwrap()[0];
         assert_eq!((one.tries, one.last < 0), (2, holds), "{how:?}");
-        // Due at once, and asked for a third and a fourth time.
-        let time = one.last.signum();
-        rig.host.store.borrow_mut().add_refused(folder, 7, new, time).unwrap();
+        // Due for the third time, and then not again.
+        rig.host.later.set(5 * 60 + 1);
         assert!(rig.sync().await.is_err(), "{how:?}");
-        rig.sync().await.unwrap();
+        // What is held back for good is said.
+        let end = Event::State(holds.then_some(Problem::Held));
+        let check = Notify::new();
+        watching(&rig, &check, until(|| rig.host.events.borrow().contains(&end))).await;
         assert_eq!(rig.host.message(2).is_some(), holds, "{how:?}");
+        // Until the message arrives.
+        rig.server.state().fails = None;
+        rig.host.later.set(24 * 60 * 60);
+        rig.host.events.take();
+        let well = Event::State(None);
+        watching(&rig, &check, until(|| rig.host.events.borrow().contains(&well))).await;
+        assert!(
+            rig.host.message(2).is_none() && rig.host.message(new).is_some(),
+            "{how:?}"
+        );
     }
+}
+
+/// One sync, and whether something was held back at its end.
+async fn held(rig: &Rig, memory: &mut engine::Memory) -> bool {
+    let mut imap = engine::connect(&rig.host, &rig.connector, &rig.account).await.unwrap();
+    let seen = engine::sync(&rig.host, &mut imap, &rig.account, Duration::MAX, memory).await;
+    seen.unwrap().held
+}
+
+#[tokio::test]
+async fn what_is_held_back_stays_so_until_its_folder_says_otherwise() {
+    let rig = Rig::new(two_folders()).await;
+    rig.sync().await.unwrap();
+    let new = rig.server.arrive("Sent");
+    rig.server.delete("INBOX", 2);
+    rig.server.state().fails = fails("BODY.PEEK[]", "Sent", Some(new), How::Drop);
+    for later in [0, 0, 0, 5 * 60 + 1] {
+        rig.host.later.set(later);
+        assert!(rig.sync().await.is_err());
+    }
+    let mut memory = engine::Memory::default();
+    // Mail that arrives beside it changes nothing.
+    for _ in 0..3 {
+        let other = rig.server.arrive("INBOX");
+        assert!(held(&rig, &mut memory).await);
+        assert!(rig.host.message(other).is_some() && rig.host.message(2).is_some());
+    }
+    // Nor does a folder that stays closed, or that is left out after it ended the connection.
+    rig.server.state().fails = fails("EXAMINE", "Sent", None, How::Says("NO [NONEXISTENT] no"));
+    assert!(held(&rig, &mut memory).await, "closed");
+    assert!(rig.host.message(2).is_some(), "closed");
+    rig.server.state().fails = fails("EXAMINE", "Sent", None, How::Drop);
+    assert!(watched(&rig, &mut memory, Duration::MAX).await.is_err());
+    assert!(held(&rig, &mut memory).await, "left out");
+    assert!(rig.host.message(2).is_some(), "left out");
+    // It leaves the server.
+    rig.server.state().fails = None;
+    rig.server.delete("Sent", new);
+    memory.retry();
+    assert!(!held(&rig, &mut memory).await);
+    assert!(rig.host.message(2).is_none());
+}
+
+#[tokio::test]
+async fn the_word_of_the_server_counts_from_one_after_a_drop() {
+    let rig = Rig::new(two_folders()).await;
+    rig.sync().await.unwrap();
+    let new = rig.server.arrive("INBOX");
+    rig.server.delete("INBOX", 2);
+    let folder = rig.host.folder("INBOX");
+    let tries = || rig.host.store.borrow().refused(folder, 7).unwrap()[0].tries;
+    let day = 24 * 60 * 60;
+    // With the others, and then alone three times.
+    rig.server.state().fails = fails("BODY.PEEK[]", "INBOX", Some(new), How::Drop);
+    for later in [0, 0, 0, day] {
+        rig.host.later.set(later);
+        assert!(rig.sync().await.is_err());
+    }
+    assert_eq!(tries(), 3);
+    rig.server.state().fails = fails("BODY.PEEK[]", "INBOX", Some(new), How::Bye("FETCH failed"));
+    for (count, later) in [(1, 2 * day), (2, 3 * day)] {
+        rig.host.later.set(later);
+        assert!(rig.sync().await.is_err());
+        assert_eq!(tries(), count);
+        assert!(rig.host.message(2).is_some(), "{count}");
+    }
+    // Not due, so this one ends well, and still removes nothing.
+    rig.sync().await.unwrap();
+    assert!(rig.host.message(2).is_some());
+    rig.host.later.set(4 * day);
+    assert!(rig.sync().await.is_err());
+    rig.sync().await.unwrap();
+    assert!(rig.host.message(2).is_none());
 }
 
 /// What a person did elsewhere before the sync that is cut.
@@ -1173,6 +1267,18 @@ enum Before {
     Nothing,
     Renumbered,
     Moved,
+    /// Only at Gmail: All Mail was hidden, or shown again.
+    Hidden,
+    Shown,
+}
+
+/// Its mail is then in the inbox only. Gives the folders from before.
+fn hide_all_mail(rig: &Rig) -> Vec<MadeFolder> {
+    let mut state = rig.server.state();
+    let folders = state.folders.clone();
+    let all = state.folders.remove(2);
+    state.folders[0].mail = all.mail;
+    folders
 }
 
 /// An account whose next sync has this to do.
@@ -1192,6 +1298,12 @@ async fn about_to_sync(gmail: bool, before: Before) -> Rig {
         Before::Nothing => {}
         Before::Renumbered => rig.server.renumber(inbox),
         Before::Moved => drop(rig.server.move_mail(inbox, 4, trash)),
+        Before::Hidden => drop(hide_all_mail(&rig)),
+        Before::Shown => {
+            let folders = hide_all_mail(&rig);
+            rig.sync().await.unwrap();
+            rig.server.state().folders = folders;
+        }
     }
     rig
 }
@@ -1203,23 +1315,29 @@ fn paths(rig: &Rig) -> Vec<String> {
 
 #[tokio::test]
 async fn a_cut_at_every_step_takes_nothing_away_and_shows_nothing_twice() {
-    for gmail in [false, true] {
-        for before in [Before::Nothing, Before::Renumbered, Before::Moved] {
+    let both = [Before::Nothing, Before::Renumbered, Before::Moved];
+    let only_gmail = [Before::Hidden, Before::Shown];
+    for (gmail, all) in [(false, both.to_vec()), (true, [&both[..], &only_gmail].concat())] {
+        for before in all {
             let rig = about_to_sync(gmail, before).await;
+            rig.server.state().sent.clear();
             rig.sync().await.unwrap();
             let whole = (rig.host.content(), paths(&rig));
+            // After each reply, also a short one, and at many places inside the long ones.
+            let (mut end, mut steps) = (0, BTreeSet::new());
+            for sent in &rig.server.state().sent {
+                steps.insert(end);
+                end += sent;
+            }
+            steps.extend((0..end).step_by(97));
             let mut cuts = 0;
-            for at in (0..).step_by(97) {
+            for at in steps {
                 let case = format!("gmail {gmail}, {before:?}, cut at {at}");
                 let rig = about_to_sync(gmail, before).await;
                 let shown = rig.host.mail();
                 rig.server.state().cut = Some(at);
                 let first = rig.sync().await;
-                // Still there, so the whole exchange is shorter.
-                if rig.server.state().cut.take().is_some() {
-                    first.unwrap();
-                    break;
-                }
+                assert!(first.is_err() && rig.server.state().cut.is_none(), "{case}");
                 // Elsewhere than at Gmail, a moved message is a new one, and both show until the old one goes.
                 let moved = |raw: &[u8]| !gmail && before == Before::Moved && raw == Mail::new(4).body;
                 let check = |now: &[Seen]| {
@@ -1236,12 +1354,182 @@ async fn a_cut_at_every_step_takes_nothing_away_and_shows_nothing_twice() {
                     }
                 };
                 check(&rig.host.mail());
+                // A second cut somewhere else, which can come when a lost message is asked for alone.
+                rig.server.state().cut = Some((at * 7 + 31) % end);
+                let _ = rig.sync().await;
+                rig.server.state().cut = None;
+                check(&rig.host.mail());
                 rig.sync().await.unwrap();
                 check(&rig.host.mail());
                 assert_eq!((rig.host.content(), paths(&rig)), whole, "{case}");
                 cuts += 1;
             }
             assert!(cuts > 5, "gmail {gmail}, {before:?}: {cuts}");
+        }
+    }
+}
+
+/// What people can do elsewhere at any moment, and whether it moves a message to a folder that Heron looks at earlier.
+fn changes(gmail: bool) -> [(&'static str, Change, bool); 7] {
+    match gmail {
+        true => [
+            (
+                "new",
+                |made| {
+                    made.arrive(ALL_MAIL);
+                },
+                false,
+            ),
+            ("deleted", |made| drop(made.delete(ALL_MAIL, 4)), false),
+            (
+                "read",
+                |made| made.change(ALL_MAIL, 4, |mail| mail.flags.push("\\Seen".into())),
+                false,
+            ),
+            (
+                "moved on",
+                |made| {
+                    made.move_mail(ALL_MAIL, 4, TRASH);
+                },
+                false,
+            ),
+            (
+                "moved back",
+                |made| {
+                    made.move_mail(TRASH, 1, ALL_MAIL);
+                },
+                true,
+            ),
+            (
+                "no folder",
+                |made| made.folders.retain(|one| one.path != "[Gmail]/Spam"),
+                false,
+            ),
+            ("renumbered", |made| made.renumber(ALL_MAIL), false),
+        ],
+        false => [
+            (
+                "new",
+                |made| {
+                    made.arrive("INBOX");
+                },
+                false,
+            ),
+            ("deleted", |made| drop(made.delete("INBOX", 4)), false),
+            (
+                "read",
+                |made| made.change("INBOX", 4, |mail| mail.flags.push("\\Seen".into())),
+                false,
+            ),
+            (
+                "moved on",
+                |made| {
+                    made.move_mail("INBOX", 4, "Trash");
+                },
+                false,
+            ),
+            (
+                "moved back",
+                |made| {
+                    made.move_mail("INBOX", 4, "Archive");
+                },
+                true,
+            ),
+            ("no folder", |made| made.folders.retain(|one| one.path != "Sent"), false),
+            ("renumbered", |made| made.renumber("INBOX"), false),
+        ],
+    }
+}
+
+/// Syncs while `change` happens at the command `at`, or, with `cut`, after a connection that ended at the byte `at`.
+/// Gives `false` when the sync was over before.
+async fn changed_at(gmail: bool, (name, change, back): (&str, Change, bool), at: usize, cut: bool) -> bool {
+    let case = format!("gmail {gmail}, {name}, at {at}, cut {cut}");
+    let (mut made, inbox) = match gmail {
+        true => (Made::gmail(4), ALL_MAIL),
+        false => (two_folders(), "INBOX"),
+    };
+    if gmail {
+        made.folder(TRASH).mail = [(1, Mail::new(1001))].into();
+    }
+    let mut rig = Rig::new(made).await;
+    rig.sync().await.unwrap();
+    let shown = rig.host.mail();
+    // So that each of the three passes has something to do.
+    rig.server.arrive(inbox);
+    rig.server.delete(inbox, 2);
+    {
+        let mut state = rig.server.state();
+        match cut {
+            true => state.cut = Some(at),
+            false => state.then = Some((at, change)),
+        }
+    }
+    let first = rig.sync().await;
+    let happened = {
+        let mut state = rig.server.state();
+        let happened = state.cut.take().is_none() && state.then.take().is_none();
+        if cut {
+            change(&mut state);
+        }
+        happened
+    };
+    match first {
+        Ok(()) => {}
+        Err(SyncError::Imap(error)) if happened && error.retries() => {}
+        Err(error) => panic!("{case}: {error}"),
+    }
+    // What the server still has does not go from here. Heron looks at one folder after the other, so a message that moves
+    // to an earlier one in that moment goes, and the next whole sync brings it back.
+    let check = || {
+        let now = rig.host.mail();
+        let state = rig.server.state();
+        let there = |raw: &[u8]| {
+            state
+                .folders
+                .iter()
+                .any(|one| one.mail.values().any(|mail| mail.body == raw))
+        };
+        for old in shown.iter().filter(|old| !back && there(&old.raw)) {
+            assert!(now.iter().any(|one| one.raw == old.raw), "{case}: {old:?} is gone");
+        }
+    };
+    check();
+    // The next sync is cut too.
+    rig.server.state().cut = Some((at * 389 + 97) % 4000);
+    let _ = rig.sync().await;
+    rig.server.state().cut = None;
+    check();
+    rig.sync().await.unwrap();
+    let after = (rig.host.content(), paths(&rig));
+    rig.forget(gmail);
+    rig.sync().await.unwrap();
+    assert_eq!(after, (rig.host.content(), paths(&rig)), "{case}");
+    happened
+}
+
+#[tokio::test]
+async fn a_change_at_every_command_of_a_sync_loses_nothing() {
+    for gmail in [false, true] {
+        for change in changes(gmail) {
+            let mut at = 0;
+            while changed_at(gmail, change, at, false).await {
+                at += 1;
+            }
+            assert!(at > 8, "gmail {gmail}, {}: {at}", change.0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_change_between_a_cut_and_the_next_sync_loses_nothing() {
+    for gmail in [false, true] {
+        for change in changes(gmail) {
+            let mut at = 0;
+            while changed_at(gmail, change, at, true).await {
+                at += 211;
+            }
+            assert!(at > 1000, "gmail {gmail}, {}: {at}", change.0);
         }
     }
 }

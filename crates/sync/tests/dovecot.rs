@@ -11,7 +11,7 @@ use heron_net::{
 use heron_store::{Folder, KeyError, KeyStore, MailError, Secret, Store};
 use heron_sync::{sync_once, watch, Account, Credential, Event, Host, Problem, SyncError};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     env, fmt,
     fs::{self, File},
@@ -24,7 +24,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -72,6 +72,8 @@ struct TestHost {
     events: RefCell<Vec<Event>>,
     /// Says each use of the store on standard output, for the process that will kill this one.
     steps: bool,
+    /// So many seconds are added to the time.
+    later: Cell<i64>,
 }
 
 impl TestHost {
@@ -80,6 +82,7 @@ impl TestHost {
             store: RefCell::new(Store::open(dir, keys).unwrap()),
             events: RefCell::default(),
             steps: false,
+            later: Cell::new(0),
         }
     }
 
@@ -122,6 +125,11 @@ impl Host for TestHost {
 
     fn event(&self, event: Event) {
         self.events.borrow_mut().push(event);
+    }
+
+    fn now(&self) -> i64 {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        since.as_secs() as i64 + self.later.get()
     }
 }
 
@@ -801,7 +809,7 @@ async fn a_message_that_dovecot_cannot_read_holds_nothing_else_up() {
         stored["INBOX"].iter().map(|one| one.uid).collect()
     };
     let lost = |result: Result<(), SyncError>, when: &str| match result {
-        Err(SyncError::Imap(ImapError::Lost)) => {}
+        Err(SyncError::Imap(ImapError::Unreadable)) => {}
         other => panic!("{when}: Dovecot should have hung up at the message, and the sync gave {other:?}"),
     };
 
@@ -835,24 +843,20 @@ async fn a_message_that_dovecot_cannot_read_holds_nothing_else_up() {
     assert_eq!(numbers(), [1, 2, 4, 5, 6], "all but the unreadable one");
     assert_eq!(stored(&rig.host, &rig.account)["Sent"].len(), 1, "the folder after it");
 
-    // As if the server had refused it in words, which a connection that ends is not. It is not due again. Then mail that is deleted elsewhere goes here too.
-    let folders = rig.host.store.borrow().folders(rig.account.id).unwrap();
-    let inbox = folders.iter().find(|one| one.path == "INBOX").unwrap();
-    let (id, validity) = (inbox.id, inbox.uid_validity.unwrap());
-    let again = |time| {
-        let mut store = rig.host.store.borrow_mut();
-        store.add_refused(id, validity, 3, time).unwrap();
-    };
-    again(i64::MAX / 2);
+    // Until the third try it may be one that moved, so nothing goes. Then mail that is deleted elsewhere goes here too.
     doveadm(&["expunge", "-u", user, "mailbox", "INBOX", "uid", "5"], b"");
     server = Own::snapshot(user);
+    sync_without(&rig, bad).await.unwrap();
+    assert_eq!(numbers(), [1, 2, 4, 5, 6], "nothing goes yet");
+    rig.host.later.set(5 * 60 + 1);
+    lost(sync_without(&rig, bad).await, "the third try");
     let result = sync_without(&rig, bad).await;
     assert!(result.is_ok(), "nothing asks for the unreadable one now: {result:?}");
     assert_eq!(numbers(), [1, 2, 4, 6], "removals work again");
     assert_eq!(Own::snapshot(user), server, "the server changed");
 
     // Readable again, and due.
-    again(0);
+    rig.host.later.set(24 * 60 * 60);
     rig.sync_completely().await;
 }
 

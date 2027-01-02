@@ -42,9 +42,11 @@ pub enum Trouble {
     DiskFull,
     /// The stored mail cannot be read or written.
     Database,
+    /// The server keeps something back, so nothing is removed.
+    Held,
 }
 
-const TROUBLES: [Trouble; 3] = [Trouble::Limit, Trouble::DiskFull, Trouble::Database];
+const TROUBLES: [Trouble; 4] = [Trouble::Limit, Trouble::DiskFull, Trouble::Database, Trouble::Held];
 
 const CHECKS: [CheckError; 10] = [
     CheckError::Unreachable,
@@ -113,6 +115,7 @@ impl Problem {
                 Trouble::Limit => "sync.limit",
                 Trouble::DiskFull => "sync.diskFull",
                 Trouble::Database => "sync.database",
+                Trouble::Held => "sync.held",
             },
         }
     }
@@ -739,7 +742,7 @@ mod tests {
             let code = format!("{side}.{}", value["error"].as_str().unwrap());
             assert_eq!(problem.code(), code);
         }
-        assert_eq!(Problem::all().count(), 35);
+        assert_eq!(Problem::all().count(), 36);
         let unexpected = json!({ "from": "check", "side": "reading", "error": "unexpected" });
         assert_eq!(to_value(Problem::read("reading.fromLater")).unwrap(), unexpected);
     }

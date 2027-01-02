@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    time::{Duration, UNIX_EPOCH},
 };
 use tauri::{State, WebviewWindow};
 
@@ -214,11 +214,14 @@ fn note(path: &Path) -> Option<String> {
 }
 
 fn keep_note(path: &Path) -> io::Result<()> {
-    let changed = fs::metadata(path)?.modified()?;
+    // A second back, because the clock of Windows moves in steps, and a change right after this must have another time.
+    let changed = fs::metadata(path)?.modified()? - Duration::from_secs(1);
+    let set = || fs::File::options().write(true).open(path)?.set_modified(changed);
+    set()?;
     let note = note(path).ok_or(io::ErrorKind::InvalidData)?;
     fs::write(note_stream(path), note)?;
     // Writing a stream counts as a change of the file.
-    fs::File::options().write(true).open(path)?.set_modified(changed)
+    set()
 }
 
 /// Whether Heron wrote this file and it is still as it was: a plain read-only file whose note fits it. A file that
@@ -565,22 +568,29 @@ mod tests {
         // Windows takes the note and the read-only mark along.
         let duplicate = folder.join("plan - Copy.txt");
         fs::copy(&first, &duplicate).unwrap();
-        let changed = copy(&temp, "plan.txt", b"one").unwrap();
-        set_read_only(&changed, false).unwrap();
-        fs::write(&changed, "two").unwrap();
-        set_read_only(&changed, true).unwrap();
+        // As long as before, and changed at once. More than one, because the clock can move just then.
+        let changed = [(); 20].map(|()| {
+            let changed = copy(&temp, "plan.txt", b"one").unwrap();
+            set_read_only(&changed, false).unwrap();
+            fs::write(&changed, "two").unwrap();
+            set_read_only(&changed, true).unwrap();
+            changed
+        });
         // A junction to a folder with a copy in it. Making one needs no rights of an administrator.
         let behind = copy(&outside, "plan.txt", b"one").unwrap();
         let made = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
-            .arg(temp.join("9"))
+            .arg(temp.join("99"))
             .arg(behind.parent().unwrap())
             .output()
             .unwrap();
         assert!(made.status.success());
         clean(&temp);
         assert!(!first.exists(), "an unchanged copy goes");
-        for path in [&saved, &duplicate, &changed, &behind, &temp.join("9")] {
+        for path in [&saved, &duplicate, &behind, &temp.join("99")]
+            .into_iter()
+            .chain(&changed)
+        {
             assert!(path.exists(), "{path:?}");
         }
         // Nor when the folder of the copies is itself a junction.

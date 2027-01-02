@@ -281,6 +281,13 @@ it('says that a folder loads in the middle of the list', async () => {
   expect(middle('.list-body > .pane-empty')).toBeCloseTo(middle('.list-body'), 0);
 });
 
+it('does not say that no mail arrives when the server only keeps some back', async () => {
+  const held = { is: 'problem', problem: { from: 'sync', error: 'held' } } as const;
+  source.data.accounts = [mailAccount({ name: 'Work', state: held })];
+  await start();
+  expect(announced()).toBe('Heron cannot get all mail for Work.');
+});
+
 it('names the account that has a problem, with a way to the accounts', async () => {
   const problem = { from: 'check', side: 'reading', error: 'refused' } as const;
   source.data.accounts = [mailAccount({ name: 'Work', state: { is: 'problem', problem } }), mailAccount({ id: '2', name: 'Home' })];

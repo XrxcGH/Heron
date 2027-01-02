@@ -38,6 +38,7 @@ const SYNC: Record<Extract<Problem, { from: 'sync' }>['error'], Words> = {
   limit: { what: 'The daily limit of your provider for getting mail is used up.', todo: 'You do not need to do anything. Heron goes on by itself later.' },
   diskFull: { what: 'The disk is full.', todo: 'Free some space on this computer. Heron then goes on by itself.' },
   database: { what: 'Heron cannot read or write its stored mail.', todo: 'Close Heron and open it again. If it happens again, check that the disk works.' },
+  held: { what: 'The server does not give Heron all of your mail.', todo: 'Heron tries again by itself. Until then, new mail arrives, but mail that you deleted or moved elsewhere can still show here.' },
 };
 
 export const NO_SERVERS: Words = {

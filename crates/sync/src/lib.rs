@@ -52,6 +52,11 @@ pub trait Host {
     async fn sign_in(&self, fresh: bool) -> Result<Credential, ImapError>;
 
     fn event(&self, event: Event);
+
+    /// In seconds since 1970 in UTC. A test can move it.
+    fn now(&self) -> i64 {
+        engine::now()
+    }
 }
 
 /// It has no `Debug`, so it cannot end up in a log.
@@ -67,7 +72,7 @@ pub enum Event {
     Progress { done: usize, total: usize },
     /// What to read again. Conversations are named by their uids.
     Changed { lists: bool, conversations: Vec<String> },
-    /// `None` after a sync that worked.
+    /// `None` after a sync that worked, or `Held`.
     State(Option<Problem>),
 }
 
@@ -77,6 +82,9 @@ pub enum Problem {
     DiskFull,
     /// The stored mail cannot be read or written.
     Database,
+    /// The sync worked, but the server keeps back a message or a folder. So nothing is removed, and mail that was deleted
+    /// or moved elsewhere still shows.
+    Held,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -174,7 +182,7 @@ async fn session<H: Host>(
     let mut pause = Duration::ZERO;
     loop {
         let seen = engine::sync(host, &mut imap, account, EVERY, memory).await?;
-        host.event(Event::State(None));
+        host.event(Event::State(seen.held.then_some(Problem::Held)));
         (*wait, memory.progressed) = (FIRST, false);
         if seen.more {
             continue;
