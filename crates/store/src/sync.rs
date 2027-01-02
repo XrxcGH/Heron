@@ -775,6 +775,27 @@ mod tests {
         assert!(!twins.contains(&put(&mut store, &text("1"), 8, 15, 50)));
     }
 
+    /// Comparing every text with every other took over a minute.
+    #[test]
+    fn many_messages_that_are_alike_but_for_their_text_are_found_soon() {
+        let (_dir, _keys, mut store) = store();
+        let text = |number: u32| format!("Subject: Log\r\n\r\n{}{number:04}", "word ".repeat(300)).into_bytes();
+        let put = |store: &mut Store, number, uid_validity| {
+            let mut arrived = arrived(1, 1, uid_validity, number);
+            arrived.received = 50;
+            store.add_message(&parse(&text(number)), arrived, &[]).unwrap()
+        };
+        let old: Vec<i64> = (1..=500).map(|number| put(&mut store, number, 7)).collect();
+        store.set_uid_validity(1, 8).unwrap();
+        let start = std::time::Instant::now();
+        for number in (1..=500).rev() {
+            assert_eq!(put(&mut store, number, 8), old[number as usize - 1]);
+        }
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+        assert!(store.texts.is_empty());
+    }
+
     #[test]
     fn mail_of_an_account_that_moved_to_gmail_is_not_stored_twice() {
         for (path, role) in [("INBOX", "inbox"), ("All Mail", "all")] {

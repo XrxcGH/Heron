@@ -11,6 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::{
     collections::{BTreeSet, HashSet},
     fs::{self, File},
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -119,7 +120,8 @@ const PLACES: &str = "SELECT folder_id, uid_validity, server_uid FROM place CROS
 /// of this one. Without a Message-ID, also the time of arrival. The copy of a message from a mailing list has more
 /// headers, and so another size. With a Gmail id (?8), it can be in any folder, as long as it has no other Gmail id. One
 /// that waits in All Mail can arrive in any folder, because the account may have left Gmail.
-const RENUMBERED: &str = "SELECT message.id FROM message CROSS JOIN renumbered
+const RENUMBERED: &str =
+    "SELECT message.id, message.id IN (SELECT message_id FROM damaged) FROM message CROSS JOIN renumbered
     ON renumbered.message_id = message.id AND (?8 OR renumbered.folder_id = ?1
       OR EXISTS (SELECT 1 FROM folder WHERE folder.id = renumbered.folder_id AND role = 'all'))
     WHERE message.account_id = ?2 AND message.message_id IS ?3 AND sender_address = ?4 AND sent IS ?5
@@ -198,6 +200,8 @@ impl Store {
         });
         match result {
             Ok((id, old)) => {
+                // It has a new text, or no longer waits.
+                self.texts.remove(&id);
                 self.delete_files(old)?;
                 Ok(id)
             }
@@ -216,7 +220,7 @@ impl Store {
     }
 
     /// The id of a message that is already stored, and whether it has this place.
-    fn known(&self, message: &Parsed, arrived: Arrived) -> Result<Option<(i64, bool)>, MailError> {
+    fn known(&mut self, message: &Parsed, arrived: Arrived) -> Result<Option<(i64, bool)>, MailError> {
         let place = arrived.place;
         let here = "SELECT message_id FROM place WHERE account_id = ?1 AND folder_id = ?2 AND server_uid = ?3";
         let here = self
@@ -244,7 +248,7 @@ impl Store {
         if place.server_uid.is_none() {
             return Ok(None);
         }
-        let waiting: Vec<i64> = self
+        let waiting: Vec<(i64, bool)> = self
             .db
             .prepare_cached(RENUMBERED)?
             .query_map(
@@ -259,13 +263,23 @@ impl Store {
                     arrived.gmail.is_some(),
                     arrived.received
                 ],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?
             .collect::<Result<_, _>>()?;
+        let new = digest(&message.stored);
         // Messages that are alike are taken one to one: one that is found no longer waits.
-        for id in waiting {
+        for (id, damaged) in waiting {
             // The text of a damaged one cannot be compared, and this is how it comes back.
-            if self.marked(id)? || self.has_text(id, &message.stored)? {
+            if damaged {
+                return Ok(Some((id, false)));
+            }
+            // Many can be alike in all but the text, so each text is read once, and not for every message that arrives.
+            let old = match self.texts.get(&id) {
+                Some(old) => *old,
+                None => digest(&self.load(id, None)?),
+            };
+            self.texts.insert(id, old);
+            if old == new && self.has_text(id, &message.stored)? {
                 return Ok(Some((id, false)));
             }
         }
@@ -684,6 +698,16 @@ fn insert(work: &Transaction, message: &Parsed, arrived: Arrived) -> Result<i64,
         )?;
     }
     Ok(id)
+}
+
+/// Messages with other digests have other texts. Only for this run of Heron.
+fn digest(message: &Stored) -> u64 {
+    let mut digest = DefaultHasher::new();
+    message.headers.hash(&mut digest);
+    for part in message.parts.iter().filter(|part| part.attachment.is_none()) {
+        part.body.hash(&mut digest);
+    }
+    digest.finish()
 }
 
 fn size(message: &Stored) -> usize {

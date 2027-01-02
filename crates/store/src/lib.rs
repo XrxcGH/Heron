@@ -15,6 +15,7 @@ use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension,
 };
 use std::{
+    collections::HashMap,
     fs::{self, File, TryLockError},
     io,
     path::{Path, PathBuf},
@@ -108,6 +109,8 @@ pub struct Store {
     pub older: bool,
     /// A commit failed, and it can still be in the log. Until the database is opened again, no file is a leftover.
     unsure: bool,
+    /// Digests of the texts of messages that wait to be found again, by id. See `known`.
+    texts: HashMap<i64, u64>,
     /// The files that say so at the next start.
     untold: Vec<PathBuf>,
     /// Held until the database is closed.
@@ -286,6 +289,7 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
         copies,
         older,
         unsure: false,
+        texts: HashMap::new(),
         untold,
         _lock: lock,
     };
