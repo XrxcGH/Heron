@@ -758,7 +758,7 @@ mod tests {
     #[test]
     fn a_renumbered_message_without_an_id_is_found_again() {
         let (_dir, _keys, mut store) = store();
-        let text = |end: &str| format!("Subject: Log\r\n\r\n{}{end}", "word ".repeat(300)).into_bytes();
+        let text = |end: &str| format!("Subject: Log\r\n\r\n{}{end}", "word ".repeat(6000)).into_bytes();
         let put = |store: &mut Store, raw: &[u8], uid_validity, number, received| {
             let mut arrived = arrived(1, 1, uid_validity, number);
             arrived.received = received;
@@ -775,11 +775,11 @@ mod tests {
         assert!(!twins.contains(&put(&mut store, &text("1"), 8, 15, 50)));
     }
 
-    /// Comparing every text with every other took over a minute.
+    /// Comparing every text with every other took 40 seconds, and this takes 3. Short texts would not show it.
     #[test]
     fn many_messages_that_are_alike_but_for_their_text_are_found_soon() {
         let (_dir, _keys, mut store) = store();
-        let text = |number: u32| format!("Subject: Log\r\n\r\n{}{number:04}", "word ".repeat(300)).into_bytes();
+        let text = |number: u32| format!("Subject: Log\r\n\r\n{}{number:04}", "word ".repeat(6000)).into_bytes();
         let put = |store: &mut Store, number, uid_validity| {
             let mut arrived = arrived(1, 1, uid_validity, number);
             arrived.received = 50;
