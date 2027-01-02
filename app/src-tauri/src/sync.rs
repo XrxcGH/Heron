@@ -412,10 +412,9 @@ impl<W: World> TaskHost<W> {
             self.held.set(Some((since, None)));
         }
         let cleared = self.world.storage().try_with(|store, _| {
-            let stored = self.account(store)?.is_some_and(|account| {
-                let held = Problem::Sync { error: Trouble::Held }.code();
-                account.problem.is_some_and(|code| code != held)
-            });
+            let stored = self
+                .account(store)?
+                .is_some_and(|account| account.problem.is_some_and(|code| code != mail::HELD));
             if stored {
                 store.set_problem(self.id, None)?;
             }
@@ -481,8 +480,9 @@ impl<W: World> Host for TaskHost<W> {
                 self.world.changed(false, vec![]);
             }
             Event::State(Some(problem)) => {
-                self.world.stopped(&self.uid);
+                // Stored first, so that the page does not hear that all is well in between.
                 self.failed(problem, Instant::now());
+                self.world.stopped(&self.uid);
             }
         }
     }

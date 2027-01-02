@@ -46,6 +46,9 @@ pub enum Trouble {
     Held,
 }
 
+/// The code of `Trouble::Held`.
+pub const HELD: &str = "sync.held";
+
 const TROUBLES: [Trouble; 4] = [Trouble::Limit, Trouble::DiskFull, Trouble::Database, Trouble::Held];
 
 const CHECKS: [CheckError; 10] = [
@@ -115,7 +118,7 @@ impl Problem {
                 Trouble::Limit => "sync.limit",
                 Trouble::DiskFull => "sync.diskFull",
                 Trouble::Database => "sync.database",
-                Trouble::Held => "sync.held",
+                Trouble::Held => HELD,
             },
         }
     }
@@ -368,6 +371,10 @@ fn accounts(storage: &Storage, syncing: &Syncing) -> Result<Vec<MailAccount>, ()
     let progress = syncing.lock();
     let listed = found.into_iter().map(|(account, others)| {
         let state = match (progress.accounts.get(&account.uid), &account.problem) {
+            // Said all the time, because each sync ends with it again. A first sync says how far it is.
+            (Some(_), Some(code)) if code == HELD && account.last_sync.is_some() => AccountState::Problem {
+                problem: Problem::read(code),
+            },
             (Some(&(done, total)), _) => AccountState::Syncing { done, total },
             (None, Some(code)) => AccountState::Problem {
                 problem: Problem::read(code),
@@ -727,6 +734,12 @@ mod tests {
         assert!(!syncing.set(&uid, 1, 9, start + APART / 2));
         assert_eq!(state(&syncing), json!({ "is": "syncing", "done": 1, "total": 9 }));
         assert!(syncing.set(&uid, 2, 9, start + APART));
+        // What the server keeps back is said while new mail arrives too.
+        mail.with(|store, _| store.set_problem(row, Some(HELD))).unwrap();
+        let held = json!({ "from": "sync", "error": "held" });
+        assert_eq!(state(&syncing), json!({ "is": "problem", "problem": held }));
+        mail.with(|store, _| store.set_problem(row, Some(refused.code())))
+            .unwrap();
         assert!(syncing.clear(&uid));
         assert!(!syncing.clear(&uid));
         assert_eq!(state(&syncing), json!({ "is": "problem", "problem": problem }));
