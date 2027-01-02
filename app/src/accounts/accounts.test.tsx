@@ -360,6 +360,7 @@ it.each([
   ['limit', 'The daily limit of your provider for getting mail is used up.'],
   ['diskFull', 'The disk is full.'],
   ['database', 'Heron cannot read or write its stored mail.'],
+  ['held', 'The server does not give Heron all of your mail.'],
 ] as const)('says what stops the %s sync, and asks for no new sign-in', async (error, words) => {
   await start(made([account({ problem: { from: 'sync', error } })]));
   expect(text()).toContain(words);

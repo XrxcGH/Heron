@@ -405,13 +405,17 @@ impl<W: World> TaskHost<W> {
     }
 
     /// Messages arrive, so what was wrong before is over. A sync can take minutes, so its end is too late to say that.
+    /// Only its end tells whether the server still keeps something back.
     fn arriving(&self) {
         // One that is held back is not shown any more. The next break still counts from its start.
         if let Some((since, _)) = self.held.get() {
             self.held.set(Some((since, None)));
         }
         let cleared = self.world.storage().try_with(|store, _| {
-            let stored = self.account(store)?.is_some_and(|account| account.problem.is_some());
+            let stored = self.account(store)?.is_some_and(|account| {
+                let held = Problem::Sync { error: Trouble::Held }.code();
+                account.problem.is_some_and(|code| code != held)
+            });
             if stored {
                 store.set_problem(self.id, None)?;
             }
@@ -462,7 +466,10 @@ impl<W: World> Host for TaskHost<W> {
     fn event(&self, event: Event) {
         match event {
             Event::Progress { done, total } => {
-                self.arriving();
+                // The first one comes before anything arrived.
+                if done > 0 {
+                    self.arriving();
+                }
                 self.world.progress(&self.uid, done, total);
             }
             Event::Changed { lists, conversations } => self.world.changed(lists, conversations),
@@ -503,7 +510,7 @@ fn problem_of(problem: heron_sync::Problem) -> Problem {
     let sync = |error| Problem::Sync { error };
     match problem {
         Engine::Server(ImapError::Server(error)) => reading(error),
-        Engine::Server(ImapError::Lost) => reading(CheckError::Unreachable),
+        Engine::Server(ImapError::Lost | ImapError::Unreadable) => reading(CheckError::Unreachable),
         Engine::Server(ImapError::Rejected) => reading(CheckError::Unexpected),
         Engine::Server(ImapError::Token) => Problem::SignIn {
             error: SignInError::Withdrawn,
@@ -511,6 +518,7 @@ fn problem_of(problem: heron_sync::Problem) -> Problem {
         Engine::Server(ImapError::Limit) => sync(Trouble::Limit),
         Engine::DiskFull => sync(Trouble::DiskFull),
         Engine::Database => sync(Trouble::Database),
+        Engine::Held => sync(Trouble::Held),
     }
 }
 
@@ -771,6 +779,7 @@ mod tests {
             (Engine::Server(ImapError::Limit), "sync.limit"),
             (Engine::DiskFull, "sync.diskFull"),
             (Engine::Database, "sync.database"),
+            (Engine::Held, "sync.held"),
         ] {
             assert_eq!(problem_of(error).code(), code);
         }
@@ -832,11 +841,18 @@ mod tests {
         host.failed(Engine::Server(ImapError::Server(CheckError::Refused)), Instant::now());
         assert_eq!(account(&fake).problem.as_deref(), Some("reading.refused"));
         let changes = fake.changes.load(Ordering::Relaxed);
+        // Nothing arrived yet, and the next failure would bring it back.
         host.event(Event::Progress { done: 0, total: 3 });
+        assert_eq!(account(&fake).problem.as_deref(), Some("reading.refused"));
+        host.event(Event::Progress { done: 1, total: 3 });
         assert_eq!(account(&fake).problem, None);
         assert_eq!(fake.changes.load(Ordering::Relaxed), changes + 1);
-        host.event(Event::Progress { done: 1, total: 3 });
+        host.event(Event::Progress { done: 2, total: 3 });
         assert_eq!(fake.changes.load(Ordering::Relaxed), changes + 1);
+        // Said at the end of a sync, and only the end of another one takes it back.
+        host.event(Event::State(Some(Engine::Held)));
+        host.event(Event::Progress { done: 1, total: 3 });
+        assert_eq!(account(&fake).problem.as_deref(), Some("sync.held"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -846,7 +862,7 @@ mod tests {
         fake.storage.with(|store, _| store.set_synced(added.id, 50)).unwrap();
         let host = TaskHost::new(fake.clone(), added.uid, added.id);
         host.failed(heron_sync::Problem::Server(ImapError::Lost), Instant::now());
-        host.event(Event::Progress { done: 0, total: 3 });
+        host.event(Event::Progress { done: 1, total: 3 });
         select! {
             () = host.overdue() => {}
             () = sleep(SHORT + Duration::from_secs(1)) => {}

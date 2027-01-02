@@ -42,9 +42,11 @@ pub enum Trouble {
     DiskFull,
     /// The stored mail cannot be read or written.
     Database,
+    /// The server keeps something back, so nothing is removed.
+    Held,
 }
 
-const TROUBLES: [Trouble; 3] = [Trouble::Limit, Trouble::DiskFull, Trouble::Database];
+const TROUBLES: [Trouble; 4] = [Trouble::Limit, Trouble::DiskFull, Trouble::Database, Trouble::Held];
 
 const CHECKS: [CheckError; 10] = [
     CheckError::Unreachable,
@@ -113,6 +115,7 @@ impl Problem {
                 Trouble::Limit => "sync.limit",
                 Trouble::DiskFull => "sync.diskFull",
                 Trouble::Database => "sync.database",
+                Trouble::Held => "sync.held",
             },
         }
     }

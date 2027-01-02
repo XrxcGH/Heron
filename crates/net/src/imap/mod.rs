@@ -72,6 +72,9 @@ pub enum ImapError {
     Limit,
     #[error("the connection was lost")]
     Lost,
+    /// Dovecot says this and hangs up when it cannot read a message that was asked for.
+    #[error("the server could not read a message, and ended the connection")]
+    Unreadable,
     #[error("the server refused the request")]
     Rejected,
 }
@@ -726,7 +729,14 @@ impl Imap {
             }
             if let Some(reply) = reply.strip_prefix(b"* ") {
                 if let Some(why) = reply.strip_prefix(b"BYE") {
-                    return Err(trouble(why, folder).unwrap_or(ImapError::Lost));
+                    // Any other goodbye, such as a shutdown, says nothing about a message.
+                    let unreadable = why.to_ascii_lowercase().starts_with(b" fetch failed");
+                    let other = if unreadable {
+                        ImapError::Unreadable
+                    } else {
+                        ImapError::Lost
+                    };
+                    return Err(trouble(why, folder).unwrap_or(other));
                 }
                 let data = read::fetch(reply).is_some() || reply.starts_with(b"SEARCH") || reply.starts_with(b"LIST ");
                 if data {

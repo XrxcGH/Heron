@@ -91,6 +91,8 @@ pub struct State {
     pub commands: Vec<String>,
     /// Ends the connection after this many more bytes, once.
     pub cut: Option<usize>,
+    /// How many bytes each reply had.
+    pub sent: Vec<usize>,
     /// A FETCH that includes one of these is refused after half of the others.
     pub refused: BTreeSet<u32>,
     /// Their flags come under a name that nobody knows.
@@ -123,6 +125,8 @@ pub struct State {
     pub fails: Option<Fails>,
     /// A command was left without an end.
     pub stalled: bool,
+    /// After this many more commands, this happens on the server, once, before the next one is answered.
+    pub then: Option<(usize, fn(&mut State))>,
 }
 
 /// A fault at the commands for the folder `path` that hold `at`: `EXAMINE`, `INTERNALDATE`, or `BODY.PEEK[]`. With
@@ -139,6 +143,8 @@ pub struct Fails {
 pub enum How {
     /// Ends the connection without a word.
     Drop,
+    /// Says BYE with these words, and ends the connection.
+    Bye(&'static str),
     /// Says nothing more.
     Stall,
     /// Starts a reply above every limit.
@@ -165,6 +171,7 @@ impl State {
             mod_seq: 1,
             commands: vec![],
             cut: None,
+            sent: vec![],
             refused: BTreeSet::new(),
             partial: BTreeSet::new(),
             broken: BTreeSet::new(),
@@ -181,6 +188,7 @@ impl State {
             answers: vec![],
             fails: None,
             stalled: false,
+            then: None,
         }
     }
 
@@ -273,65 +281,78 @@ impl MadeUp {
     /// New mail in a folder. Gives its number.
     pub fn arrive(&self, path: &str) -> u32 {
         let mut state = self.state();
-        state.mod_seq += 1;
-        let mod_seq = state.mod_seq;
-        let folder = state.folder(path);
-        let uid = folder.mail.keys().last().map_or(1, |last| last + 3);
-        folder.mail.insert(
-            uid,
-            Mail {
-                mod_seq,
-                ..Mail::new(uid)
-            },
-        );
-        let _ = self.news.send(format!("* {} EXISTS\r\n", folder.mail.len()));
+        let uid = state.arrive(path);
+        let _ = self
+            .news
+            .send(format!("* {} EXISTS\r\n", state.folder(path).mail.len()));
         uid
     }
 
     pub fn change(&self, path: &str, uid: u32, change: impl FnOnce(&mut Mail)) {
         let mut state = self.state();
-        state.mod_seq += 1;
-        let mod_seq = state.mod_seq;
-        let mail = state.folder(path).mail.get_mut(&uid).expect("the message exists");
-        change(mail);
-        mail.mod_seq = mod_seq;
-        let flags = mail.flags.join(" ");
+        state.change(path, uid, change);
+        let flags = state.folder(path).mail[&uid].flags.join(" ");
         let _ = self.news.send(format!("* 1 FETCH (UID {uid} FLAGS ({flags}))\r\n"));
     }
 
     pub fn delete(&self, path: &str, uid: u32) {
-        let mut state = self.state();
-        state.mod_seq += 1;
-        let mod_seq = state.mod_seq;
-        let folder = state.folder(path);
-        folder.mail.remove(&uid).expect("the message exists");
-        folder.gone.push((uid, mod_seq));
+        self.state().delete(path, uid);
         let _ = self.news.send("* 1 EXPUNGE\r\n".to_string());
     }
-}
 
-impl MadeUp {
     /// Moves a message, which keeps everything but its number. Gives the new one.
     pub fn move_mail(&self, from: &str, uid: u32, to: &str) -> u32 {
-        let mut state = self.state();
-        state.mod_seq += 1;
-        let mod_seq = state.mod_seq;
-        let folder = state.folder(from);
-        let mut mail = folder.mail.remove(&uid).expect("the message exists");
-        folder.gone.push((uid, mod_seq));
-        mail.mod_seq = mod_seq;
-        let folder = state.folder(to);
-        let new = folder.mail.keys().last().map_or(1, |last| last + 3);
-        folder.mail.insert(new, mail);
+        let new = self.state().move_mail(from, uid, to);
         let _ = self.news.send("* 1 EXPUNGE\r\n".to_string());
         new
     }
 
     /// Gives every message of a folder a new number, under a new UIDVALIDITY.
     pub fn renumber(&self, path: &str) {
-        let mut state = self.state();
-        state.mod_seq += 1;
-        let folder = state.folder(path);
+        self.state().renumber(path);
+    }
+}
+
+/// What people do elsewhere. `MadeUp` also tells a client that waits.
+impl State {
+    pub fn arrive(&mut self, path: &str) -> u32 {
+        self.mod_seq += 1;
+        let mod_seq = self.mod_seq;
+        let mail = &mut self.folder(path).mail;
+        let uid = mail.keys().last().map_or(1, |last| last + 3);
+        let new = Mail::new(uid);
+        mail.insert(uid, Mail { mod_seq, ..new });
+        uid
+    }
+
+    pub fn change(&mut self, path: &str, uid: u32, change: impl FnOnce(&mut Mail)) {
+        self.mod_seq += 1;
+        let mod_seq = self.mod_seq;
+        let mail = self.folder(path).mail.get_mut(&uid).expect("the message exists");
+        change(mail);
+        mail.mod_seq = mod_seq;
+    }
+
+    pub fn delete(&mut self, path: &str, uid: u32) -> Mail {
+        self.mod_seq += 1;
+        let mod_seq = self.mod_seq;
+        let folder = self.folder(path);
+        folder.gone.push((uid, mod_seq));
+        folder.mail.remove(&uid).expect("the message exists")
+    }
+
+    pub fn move_mail(&mut self, from: &str, uid: u32, to: &str) -> u32 {
+        let mail = self.delete(from, uid);
+        let mod_seq = self.mod_seq;
+        let there = &mut self.folder(to).mail;
+        let new = there.keys().last().map_or(1, |last| last + 3);
+        there.insert(new, Mail { mod_seq, ..mail });
+        new
+    }
+
+    pub fn renumber(&mut self, path: &str) {
+        self.mod_seq += 1;
+        let folder = self.folder(path);
         folder.validity += 1;
         let mail = std::mem::take(&mut folder.mail);
         folder.mail = mail.into_iter().map(|(uid, mail)| (uid + 1000, mail)).collect();
@@ -347,6 +368,7 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> bool {
     let cut = {
         let mut state = state.lock().unwrap();
+        state.sent.push(bytes.len());
         match state.cut {
             Some(left) if left < bytes.len() => {
                 state.cut = None;
@@ -385,17 +407,30 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<Mutex<St
         return;
     }
     let mut open = String::new();
+    let mut validity = None;
     while let Some(full) = line(&mut stream).await {
         let Some((tag, command)) = full.split_once(' ') else {
             return;
         };
         let up = command.to_uppercase();
-        let (mute, answer) = {
+        let (mute, answer, lost) = {
             let mut state = state.lock().unwrap();
             state.commands.push(command.to_string());
+            match state.then.take() {
+                Some((0, change)) => change(&mut state),
+                Some((left, change)) => state.then = Some((left - 1, change)),
+                None => {}
+            }
             let answer = state.answers.iter().find(|a| command.starts_with(a.0));
-            (state.mute, answer.map(|a| a.1.clone()))
+            let now = state.folders.iter().find(|one| one.path == open);
+            let lost = validity.is_some() && now.map(|one| one.validity) != validity;
+            (state.mute, answer.map(|a| a.1.clone()), lost)
         };
+        // No server goes on with a folder that was deleted or numbered again while it was open.
+        if lost {
+            send(&mut stream, &state, b"* BYE The folder changed.\r\n").await;
+            return close(&mut stream).await;
+        }
         if mute {
             continue;
         }
@@ -460,6 +495,11 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<Mutex<St
             fails = fault.map(|one| one.how);
             match examine(&state, &path, &up).filter(|_| fails.is_none()) {
                 Some(replies) => {
+                    validity = state
+                        .folders
+                        .iter()
+                        .find(|one| one.path == path)
+                        .map(|one| one.validity);
                     (out, open) = (replies, path);
                     news = news.resubscribe();
                     end = "OK [READ-ONLY] done";
@@ -570,7 +610,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, state: Arc<Mutex<St
         match fails {
             None => {}
             Some(How::Says(said)) => end = said,
-            Some(How::Drop) => {
+            Some(how @ (How::Drop | How::Bye(_))) => {
+                if let How::Bye(words) = how {
+                    out.extend(format!("* BYE {words}\r\n").bytes());
+                }
                 send(&mut stream, &state, &out).await;
                 return close(&mut stream).await;
             }
