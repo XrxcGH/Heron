@@ -252,6 +252,8 @@ async fn passes<H: Host>(
                 plan.push(found);
             }
             None => {
+                // The server answered, so the folder is closed, and not left out any more.
+                memory.failed.remove(&folder.path);
                 hold |= gmail;
                 seen.held |= gmail;
                 unseen = unseen.or(watched.then_some(ImapError::Rejected));

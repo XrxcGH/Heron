@@ -1231,7 +1231,7 @@ async fn what_is_held_back_stays_so_until_its_folder_says_otherwise() {
 
 #[tokio::test]
 async fn a_message_that_was_lost_on_its_way_to_a_closed_folder_stays() {
-    for drops in [1, 2] {
+    for (drops, broke) in [(1, false), (2, false), (1, true)] {
         let rig = Rig::new(two_folders()).await;
         rig.sync().await.unwrap();
         let new = rig.server.move_mail("INBOX", 2, "Sent");
@@ -1239,9 +1239,17 @@ async fn a_message_that_was_lost_on_its_way_to_a_closed_folder_stays() {
         for _ in 0..drops {
             assert!(rig.sync().await.is_err());
         }
-        rig.server.state().fails = fails("EXAMINE", "Sent", None, How::Says("NO [NONEXISTENT] no"));
         let mut memory = engine::Memory::default();
-        assert!(held(&rig, &mut memory).await, "{drops}");
+        if broke {
+            // The folder ends the connection first, and is left out until its wait is over.
+            rig.server.state().fails = fails("EXAMINE", "Sent", None, How::Drop);
+            assert!(watched(&rig, &mut memory, Duration::MAX).await.is_err());
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(5 * 60 + 1)).await;
+            tokio::time::resume();
+        }
+        rig.server.state().fails = fails("EXAMINE", "Sent", None, How::Says("NO [NONEXISTENT] no"));
+        assert!(held(&rig, &mut memory).await, "{drops} {broke}");
         let mail = rig.host.content();
         assert!(rig.host.message(2).is_some(), "{drops}");
         rig.server.state().fails = None;
