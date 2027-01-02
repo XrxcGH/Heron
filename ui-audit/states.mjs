@@ -6,6 +6,9 @@ import { SETTINGS_KEY } from './limits.mjs';
 const settle = (page) =>
   page.evaluate(async () => {
     await document.fonts.ready;
+    // A message has no height until its frame says it, and then everything below it moves.
+    const end = performance.now() + 5000;
+    while (performance.now() < end && [...document.querySelectorAll('iframe')].some((frame) => !frame.clientHeight)) await new Promise(requestAnimationFrame);
     const running = document.getAnimations().filter((a) => a.effect?.getTiming().iterations !== Infinity);
     await Promise.race([Promise.allSettled(running.map((a) => a.finished)), new Promise((done) => setTimeout(done, 1000))]);
     await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
@@ -20,9 +23,20 @@ const MISLEADING = { address: `https://${'accounts.'.repeat(6)}example.net/sign-
 /** Stands in for the part of the app that cleans messages, which a plain browser does not have. Runs in the page, before the app. */
 function standIn(document_) {
   if (window !== top) return;
+  // A state that breaks the page on purpose says so, or the words about it in the console would count as a fault.
+  if (location.protocol !== 'data:' && sessionStorage.getItem('ui-audit-crash')) console.error = () => {};
   const calls = [];
   const heard = new Map();
   let id = 0;
+  const server = (host, port) => ({ host, port, security: 'tls', login: 'address' });
+  const servers = { imap: server('imap.example.com', 993), smtp: server('smtp.example.com', 465) };
+  const account = (id, name, address, more) => ({ id, name, address, kind: 'imap', lastSync: Date.UTC(2026, 0, 5, 12), problem: null, removing: false, ...more });
+  const accounts = [
+    account('1', 'Studio', 'ana@example.com', { problem: { from: 'check', side: 'reading', error: 'refused' } }),
+    account('2', 'Home', `${'ana.'.repeat(12)}long@${'mail.'.repeat(8)}example.com`, { kind: 'gmail' }),
+    account('3', 'Garden club', 'garden@example.org', { lastSync: null }),
+    account('4', 'Old shop', 'shop@example.net', { removing: true }),
+  ];
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
@@ -31,8 +45,52 @@ function standIn(document_) {
       return calls.length - 1;
     },
     async invoke(command, values) {
-      if (command === 'show_message') return { id: ++id, address: document_, links: ['https://example.net/plan'], waiting: !values.pictures, plain: false };
+      if (command === 'show_message') return { id: ++id, address: document_, links: ['https://example.net/plan'], waiting: !values.pictures, plain: false, inside: [] };
       if (command === 'choose_updates') return { is: 'unknown' };
+      // What a state wants instead: an answer, or 'waits' or 'fails'.
+      const wanted = JSON.parse(sessionStorage.getItem('ui-audit-accounts') ?? '{}');
+      if (command === 'remove_account' && wanted[command] === 'waits') calls[values.progress.id]({ index: 0, message: [10_000, 50_000] });
+      if (wanted[command] === 'waits') return new Promise(() => {});
+      if (wanted[command] === 'fails') throw new Error('made up');
+      if (command in wanted) return wanted[command];
+      if (command === 'list_accounts') return accounts;
+      // Real mail, only for the states that ask for it. Without it there is no account, so the sample mail shows.
+      const mail = JSON.parse(sessionStorage.getItem('ui-audit-mail') ?? 'null');
+      if (command === 'mail_accounts') {
+        if (mail?.accounts === 'fails') throw new Error('made up');
+        if (!mail) return [];
+        const others = [{ id: 'long', name: '2026'.repeat(40) }, ...Array.from({ length: 200 }, (_, n) => ({ id: `f${n}`, name: `Folder ${n}` }))];
+        const state = mail.state ?? { is: 'ready' };
+        const lastSync = mail.first ? null : Date.UTC(2026, 0, 5, 12);
+        return [
+          { id: '1', name: 'Studio', address: 'ana@example.com', others, state, lastSync },
+          { id: '2', name: 'Home and the garden club of the north side', address: 'ana@example.net', others: [], state, lastSync },
+        ];
+      }
+      if (command === 'mail_unread') {
+        if (mail.unread === 'fails') throw new Error('made up');
+        return { 'all/inbox': 1200, '1/inbox': 1200, '1/other/f1': 3 };
+      }
+      const row = (n) => ({ id: `r${n}`, accountId: n % 2 ? '2' : '1', subject: `Plans for week ${n}`, people: [{ name: 'Lee Park', address: 'lee@example.net' }], preview: 'Here is the plan.', date: Date.UTC(2026, 0, 5, 12) - n * 60_000, count: 2, unread: n < 3, starred: n % 5 === 0, attachment: n % 4 === 0 });
+      if (command === 'list_mail') {
+        if (mail.list === 'fails') throw new Error('made up');
+        if (mail.list === 'waits') return new Promise(() => {});
+        if (mail.list === 'empty') return { total: 0, rows: [], at: values.keep.map(() => null) };
+        return { total: 5000, rows: Array.from({ length: values.count }, (_, n) => row(values.from + n)), at: values.keep.map((id) => Number(id.slice(1))) };
+      }
+      if (command === 'read_conversation') {
+        if (mail.conversation === 'fails') throw new Error('made up');
+        if (mail.conversation === 'gone') return null;
+        const { accountId, subject, people } = row(Number(values.id.slice(1)));
+        const message = (id, more) => ({ id, from: people[0], to: [{ name: 'Ana', address: 'ana@example.com' }], date: Date.UTC(2026, 0, 5, 12), read: false, preview: 'Here is the plan.', damaged: false, cutOff: false, attachments: [], ...more });
+        return { id: values.id, accountId, subject, spam: false, messages: [message('1', { damaged: true }), message('2', { cutOff: true, attachments: [{ name: `${'plan'.repeat(30)}.pdf`, size: 123_456, position: 1, kept: true }, { name: 'photos.zip', size: 2_000_000, position: 2, kept: false }] })] };
+      }
+      if (command === 'message_source') return { text: `Subject: Plans\r\nX-Long: ${'plan'.repeat(200)}\r\n\r\n${'Here is the plan.\r\n'.repeat(100)}`, cut: true, missing: true };
+      if (command === 'open_attachment') return { is: 'ask', name: `${'plan'.repeat(30)}.html`, kind: 'a web page or drawing that can run scripts' };
+      if (command === 'account_details') return values.id === '2' ? { signIn: 'google' } : { signIn: 'password', servers, reading: 'ana@example.com', sending: 'ana@example.com', appPassword: false };
+      if (command === 'find_servers') return [{ ...servers, signIn: 'password', source: 'dns', confirm: true }];
+      if (command === 'check_sign_in') return { side: 'reading', error: 'refused' };
+      if (command === 'has_google_client') return false;
       if (command === 'open_mail') return JSON.parse(sessionStorage.getItem('ui-audit-stored') ?? '{"is":"ready"}');
       // On, so that the offer to turn it on does not cover the other states.
       if (command === 'starts_with_windows') return sessionStorage.getItem('ui-audit-startup') !== 'off';
@@ -47,19 +105,24 @@ function standIn(document_) {
   };
 }
 
+const ASIDE = `C:\\Users\\Public\\${'com.example.heron.'.repeat(6)}\\mail\\Damaged mail 1`;
 /** Every answer about stored mail that shows a dialog. */
 const STORED = [
   { is: 'unreadable' },
   { is: 'keyMissing' },
   { is: 'keyDamaged' },
-  { is: 'aside', folders: [`C:\\Users\\Public\\${'com.example.heron.'.repeat(6)}\\mail\\Damaged mail 1`] },
+  { is: 'keyRefused' },
+  { is: 'diskUnreadable' },
+  { is: 'aside', folders: [ASIDE], copies: [], older: false },
+  { is: 'aside', folders: [ASIDE], copies: [`${ASIDE}\\heron.db.before-upgrade`], older: false, also: ' with a good copy' },
+  { is: 'aside', folders: [ASIDE], copies: [], older: true, also: ' from an older copy' },
   { is: 'inUse' },
   { is: 'newer' },
   { is: 'failed', reason: 'Access is denied.' },
 ];
 
 /** A message in a frame says how tall it is, and which link is under the pointer. */
-const FRAME = `data:text/html,${encodeURIComponent('<!doctype html><html lang="en"><title>Message</title><body style="margin:0;font:14px/20px Arial"><p>Hello</p><script>parent.postMessage({ height: 300 }, "*"); parent.postMessage({ link: "https://example.net/plan" }, "*")</script>')}`;
+const FRAME = `data:text/html,${encodeURIComponent('<!doctype html><html lang="en"><title>Message</title><body style="margin:0;font:14px/20px Arial"><p>Hello</p><script>parent.postMessage({ height: 300 }, "*"); parent.postMessage({ link: "https://example.net/plan" }, "*"); addEventListener("message", (event) => event.data.find && parent.postMessage({ found: 3 }, "*"))</script>')}`;
 
 const source = (path) => readFileSync(join(import.meta.dirname, '..', 'app', path), 'utf8');
 /** Plain text with a link and an open quote, with the styles that Heron gives every message. `root` has the look of the app. */
@@ -199,8 +262,17 @@ async function frameStates(page, open, state) {
     await page.evaluate((answer) => sessionStorage.setItem('ui-audit-stored', answer), JSON.stringify(stored));
     await open();
     await page.getByRole('dialog').waitFor();
-    await state(`dialog: stored mail ${stored.is}`);
+    await state(`dialog: stored mail ${stored.is}${stored.also ?? ''}`);
   }
+  // An answer without its folders cannot be drawn, so the error screen shows.
+  await page.evaluate(() => {
+    sessionStorage.setItem('ui-audit-stored', '{"is":"aside"}');
+    sessionStorage.setItem('ui-audit-crash', 'on');
+  });
+  await page.reload();
+  await page.getByRole('alertdialog').waitFor();
+  await state('dialog: Heron ran into a problem');
+  await page.evaluate(() => sessionStorage.removeItem('ui-audit-crash'));
   await page.evaluate(() => sessionStorage.removeItem('ui-audit-stored'));
   await page.evaluate(() => sessionStorage.setItem('ui-audit-startup', 'off'));
   await open();
@@ -211,6 +283,8 @@ async function frameStates(page, open, state) {
   await openSettings(page);
   await page.getByRole('radiogroup', { name: 'Start with Windows' }).scrollIntoViewIfNeeded();
   await state('settings: start with Windows');
+  await accountStates(page, open, state);
+  await mailStates(page, open, state);
   await open();
   const view = page.getByRole('button', { name: 'Gmail-style view', exact: true });
   if ((await view.getAttribute('aria-disabled')) === 'true') {
@@ -243,6 +317,182 @@ async function frameStates(page, open, state) {
   const root = await page.evaluate(() => ['data-theme', 'style'].map((name) => `${name}="${(document.documentElement.getAttribute(name) ?? '').replaceAll('"', "'")}"`).join(' '));
   await page.goto(messageText(root));
   await state('text of a message');
+}
+
+/** The mail of real accounts. `wanted` says what differs from the usual answers. */
+async function mailStates(page, open, state) {
+  const openMail = async (wanted) => {
+    await page.evaluate(([text, key]) => {
+      sessionStorage.setItem('ui-audit-mail', text);
+      // So that the note about unread mail shows again.
+      localStorage.setItem(key, JSON.stringify({ ...JSON.parse(localStorage.getItem(key)), readNoticeSeen: false }));
+    }, [JSON.stringify(wanted), SETTINGS_KEY]);
+    await open();
+  };
+  const message = () => page.getByRole('option', { name: /Plans for week 1\b/ }).click();
+  await openMail({});
+  await page.getByText('Mail was last checked').waitFor();
+  await state('mail: up to date, with other folders');
+  await openSettings(page);
+  await state('mail: settings');
+  await openMail({});
+  await message();
+  await page.getByRole('button', { name: 'Close this note' }).waitFor();
+  await state('mail: damaged message, and the note about unread mail');
+  await page.getByRole('button', { name: 'Find in this conversation' }).click();
+  await page.getByRole('textbox', { name: 'Find in this conversation' }).fill('plan');
+  await page.getByText('1 of 3').waitFor();
+  await state('mail: find in the conversation');
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: /^More for the message/ }).first().click();
+  await page.getByRole('menuitem', { name: 'View source and headers' }).click();
+  await page.getByRole('region', { name: 'Source of the message' }).waitFor();
+  await state('dialog: source and headers');
+  await page.keyboard.press('Escape');
+  await page.getByRole('dialog').waitFor({ state: 'detached' });
+  await page.getByRole('button', { name: /^Open plan/ }).click();
+  await page.getByRole('dialog', { name: 'Open this file?' }).waitFor();
+  await state('dialog: a risky file');
+  await openMail({ state: { is: 'syncing', done: 12_000, total: 50_000 } });
+  await page.getByText('Getting mail').waitFor();
+  await state('mail: getting mail');
+  await openMail({ state: { is: 'problem', problem: { from: 'check', side: 'reading', error: 'refused' } } });
+  await page.getByRole('button', { name: 'Manage accounts' }).waitFor();
+  await state('mail: an account with a problem');
+  await openMail({ first: true, state: { is: 'syncing', done: 12_000, total: 50_000 } });
+  await page.getByText('Getting your mail for the first time').waitFor();
+  await state('mail: getting mail for the first time');
+  await openMail({ unread: 'fails' });
+  await page.getByText('Heron could not count your unread mail.').waitFor();
+  await state('mail: unread mail not counted');
+  await openMail({ list: 'waits' });
+  await page.getByText('Loading this folder').waitFor();
+  await state('mail: loading');
+  await openMail({ list: 'fails' });
+  await page.getByText('Heron could not read this folder.').waitFor();
+  await state('mail: folder not read');
+  for (const [conversation, words] of [['gone', 'no longer here'], ['fails', 'could not read this conversation']]) {
+    await openMail({ conversation });
+    await message();
+    await page.getByText(words).waitFor();
+    await state(`mail: conversation ${conversation}`);
+  }
+  // Without a list of messages, so `open` would wait for one.
+  for (const [name, wanted, words] of [
+    ['accounts not read', { accounts: 'fails' }, 'Heron could not read your accounts'],
+    ['nothing here', { list: 'empty' }, 'Nothing here.'],
+    ['no mail yet', { list: 'empty', first: true }, 'Heron is getting your mail.'],
+    ['no mail yet, and an account with a problem', { list: 'empty', first: true, state: { is: 'problem', problem: { from: 'check', side: 'reading', error: 'refused' } } }, 'Choose Manage accounts to see why.'],
+  ]) {
+    await page.evaluate((text) => sessionStorage.setItem('ui-audit-mail', text), JSON.stringify(wanted));
+    await page.reload();
+    await page.getByText(words).first().waitFor();
+    await state(`mail: ${name}`);
+  }
+  await page.evaluate(() => sessionStorage.removeItem('ui-audit-mail'));
+}
+
+/** The page of the accounts, and each step of its dialogs. */
+async function accountStates(page, open, state) {
+  const press = (name) => page.getByRole('button', { name, exact: true }).click();
+  const dialog = (name) => page.getByRole('dialog', { name }).waitFor();
+  const server = (host, port) => ({ host, port, security: 'tls', login: 'address' });
+  const found = (more) => [{ imap: server('imap.example.com', 993), smtp: server('smtp.example.com', 465), signIn: 'password', source: 'known', confirm: false, ...more }];
+  /** `wanted` has the answers of the app that differ from the usual ones. */
+  const openAccounts = async (wanted = {}) => {
+    await page.evaluate((text) => sessionStorage.setItem('ui-audit-accounts', text), JSON.stringify(wanted));
+    await open();
+    await openSettings(page);
+    await press('Manage accounts');
+    await page.getByRole('heading', { name: 'Accounts', exact: true }).waitFor();
+  };
+  const find = async (wanted) => {
+    await openAccounts(wanted);
+    await press('Add account');
+    await page.getByLabel('Account name').fill('Work');
+    await page.getByLabel('Email address').fill('sam@example.com');
+    await press('Find servers');
+  };
+  await page.getByRole('button', { name: 'Manage accounts' }).scrollIntoViewIfNeeded();
+  await state('settings: accounts');
+  await openAccounts({ list_accounts: [] });
+  await page.getByText('No accounts yet.').waitFor();
+  await state('accounts: none');
+  await openAccounts({ list_accounts: 'fails' });
+  await page.getByRole('button', { name: 'Try again' }).waitFor();
+  await state('accounts: not loaded');
+  await openAccounts();
+  await page.getByRole('heading', { name: 'Garden club' }).waitFor();
+  await state('accounts');
+  await page.getByRole('button', { name: 'Finish removing Old shop' }).scrollIntoViewIfNeeded();
+  await state('accounts: removal that stopped');
+  await press('Add account');
+  await state('dialog: add an account');
+  await press('Find servers');
+  await state('dialog: add an account, nothing typed');
+  await find({ find_servers: 'waits' });
+  await dialog('Looking for your servers');
+  await state('dialog: looking for servers');
+  await find({ find_servers: found({ smtp: null, confirm: true }) });
+  await dialog('Check these servers');
+  await state('dialog: one server found');
+  await find();
+  await dialog('Check these servers');
+  await state('dialog: check these servers');
+  await press('Change servers');
+  await page.getByLabel('Password', { exact: true }).fill('made-up');
+  await press('Sign in and add');
+  await page.getByRole('alert').first().waitFor();
+  await state('dialog: the server refuses');
+  await find({ find_servers: found(), check_sign_in: null, add_account: true });
+  await dialog('Sign in');
+  await state('dialog: sign in');
+  await page.getByLabel('Password', { exact: true }).fill('made-up');
+  await press('Sign in and add');
+  await dialog('Account added');
+  await state('dialog: account added');
+  await find({ find_servers: found({ signIn: 'appPassword' }), check_sign_in: 'fails' });
+  await page.getByLabel('App password', { exact: true }).fill('made-up');
+  await state('dialog: app password');
+  await press('Sign in and add');
+  await page.getByRole('alert').first().waitFor();
+  await state('dialog: a call that fails');
+  await find({ find_servers: found({ signIn: 'google' }), has_google_client: true, google_sign_in: 'waits' });
+  await page.getByRole('button', { name: 'Sign in with Google' }).waitFor();
+  await state('dialog: sign in with Google');
+  await press('Sign in with Google');
+  await page.getByRole('button', { name: 'Stop waiting' }).waitFor();
+  await state('dialog: waiting for Google');
+  await find({ find_servers: found({ signIn: 'microsoft' }) });
+  await dialog('Heron cannot add this account yet');
+  await state('dialog: a provider that Heron cannot use yet');
+  await openAccounts();
+  await press('Edit Home');
+  await page.getByLabel('Google client file').waitFor();
+  await state('dialog: Google client file');
+  await press('Use an app password');
+  await page.getByLabel('App password', { exact: true }).waitFor();
+  await state('dialog: app password instead of Google');
+  await openAccounts();
+  await press('Edit Garden club');
+  await page.getByLabel('Password', { exact: true }).waitFor();
+  await state('dialog: edit an account');
+  await openAccounts();
+  await press('Sign in again to Studio');
+  await page.getByLabel('Password', { exact: true }).waitFor();
+  await state('dialog: sign in again');
+  await openAccounts({ remove_account: 'waits' });
+  await press('Remove Studio');
+  await state('dialog: remove an account');
+  await press('Remove account');
+  await page.getByRole('progressbar').waitFor();
+  await state('dialog: removal under way');
+  await openAccounts({ remove_account: 'fails' });
+  await press('Remove Studio');
+  await press('Remove account');
+  await page.getByRole('alert').waitFor();
+  await state('dialog: removal that failed');
+  await page.evaluate(() => sessionStorage.removeItem('ui-audit-accounts'));
 }
 
 export async function openSettings(page) {

@@ -6,13 +6,13 @@ import { App } from './App';
 import { render, unmount } from './test/render';
 
 const frames = vi.hoisted(() => ({
-  show: vi.fn(async () => ({ id: 1, address: 'about:blank', links: [], waiting: false, plain: false })),
+  show: vi.fn(async () => ({ id: 1, address: 'about:blank', links: [], waiting: false, plain: false, inside: [] })),
   hide: () => {},
   open: vi.fn(),
   onQuestion: vi.fn((_ask: (question: LinkQuestion) => void) => () => {}),
 }));
 const native = vi.hoisted(() => ({ quit: vi.fn(), setUnread: vi.fn() }));
-vi.mock('./native', () => ({ frames, updates: null, ...native, setWindowMode: () => {}, storage: null, startup: null, tray: null }));
+vi.mock('./native', () => ({ accounts: null, mail: null, frames, updates: null, ...native, setWindowMode: () => {}, storage: null, startup: null, tray: null }));
 // Every message has a look of its own.
 vi.mock('./mail/sample', async (original) => {
   const real = await original<typeof import('./mail/sample')>();

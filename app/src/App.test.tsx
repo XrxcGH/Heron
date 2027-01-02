@@ -373,6 +373,15 @@ describe('search box', () => {
     expect(page.getByRole('heading', { name: 'Archive, Home' }).query()).not.toBeNull();
   });
 
+  it('has no check for new mail in a plain browser, and leaves F5 to it', async () => {
+    await render(<App />);
+    await page.getByRole('combobox').fill('check for new mail');
+    expect(document.querySelector('.search-results')!.textContent).not.toContain('Check for new mail');
+    const pressed = new KeyboardEvent('keydown', { key: 'F5', bubbles: true, cancelable: true });
+    document.body.dispatchEvent(pressed);
+    expect(pressed.defaultPrevented).toBe(false);
+  });
+
   it('says when nothing matches', async () => {
     await render(<App />);
     await page.getByRole('combobox').fill('zebra');
@@ -700,7 +709,13 @@ describe('focus is never lost', () => {
     list().focus();
     await userEvent.keyboard('{ArrowDown}');
     document.querySelector<HTMLElement>(place)!.focus();
-    await search(command);
+    // In the reading pane, Ctrl+F looks in the conversation, so the search box is reached by itself.
+    if (place === '.reading-scroll') {
+      document.getElementById('search')!.focus();
+      await userEvent.keyboard(`${command}{Enter}`);
+      await settle();
+      await settle();
+    } else await search(command);
     expect(document.querySelector(place)).toBeNull();
     expect(document.activeElement).not.toBe(document.body);
   });

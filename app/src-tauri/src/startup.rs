@@ -62,6 +62,42 @@ fn set(user: &Key, name: &str, exe: &Path, on: bool) -> Result<()> {
     remove(user, APPROVED, name)
 }
 
+/// After Heron moved, the entry still names the place where it was. Only an entry that Heron wrote, for a program with
+/// this name that is no longer there, changes, and what Task Manager noted stays. So a copy that runs once does not take
+/// over from one that is installed.
+fn follow(user: &Key, name: &str, exe: &Path) -> Result<()> {
+    let Ok(written) = user.open(RUN).and_then(|run| run.get_string(name)) else {
+        return Ok(());
+    };
+    let end = format!("\" {HIDDEN}");
+    let Some(other) = written.strip_prefix('"').and_then(|rest| rest.strip_suffix(&end)) else {
+        return Ok(());
+    };
+    let other = Path::new(other);
+    let heron = other
+        .file_name()
+        .zip(exe.file_name())
+        .is_some_and(|(theirs, ours)| theirs.eq_ignore_ascii_case(ours));
+    // A quote inside means arguments that Heron did not write. A program that may still be there keeps its entry.
+    let whole = !other.as_os_str().to_string_lossy().contains('"') && other.is_absolute();
+    if !heron || !whole || !matches!(other.try_exists(), Ok(false)) {
+        return Ok(());
+    }
+    user.create(RUN)?
+        .set_string(name, format!("\"{}\" {HIDDEN}", exe.display()))
+}
+
+/// Makes the entry start this copy. Never in development, whose program must not start with Windows.
+pub fn follow_this_copy() {
+    if cfg!(debug_assertions) || tauri::is_dev() {
+        return;
+    }
+    if let Ok(exe) = env::current_exe() {
+        // The next start tries again.
+        let _ = follow(CURRENT_USER, storage::name(), &exe);
+    }
+}
+
 /// A value or a key that is not there is fine.
 fn remove(user: &Key, path: &str, name: &str) -> Result<()> {
     // ERROR_FILE_NOT_FOUND, as an HRESULT.
@@ -147,6 +183,52 @@ mod tests {
         set(&user.key, "Heron", Path::new(EXE), true).unwrap();
         assert!(is_on(&user.key, "Heron"));
         assert!(approved.get_value("Heron").is_err());
+    }
+
+    #[test]
+    fn only_an_own_entry_for_another_copy_follows_this_one() {
+        let user = User::new("follow");
+        let here = Path::new(r"C:\Users\Public\Heron new\heron.exe");
+        let read = || user.key.open(RUN).unwrap().get_string("Heron").unwrap();
+        // No entry stays no entry.
+        follow(&user.key, "Heron", here).unwrap();
+        assert!(!is_on(&user.key, "Heron"));
+        set(&user.key, "Heron", Path::new(EXE), true).unwrap();
+        let approved = user.key.create(APPROVED).unwrap();
+        approved
+            .set_bytes("Heron", windows_registry::Type::Bytes, &[3, 0, 0, 0])
+            .unwrap();
+        follow(&user.key, "Heron", here).unwrap();
+        assert_eq!(read(), format!("\"{}\" --hidden", here.display()));
+        assert!(!is_on(&user.key, "Heron"), "what Task Manager turned off stays off");
+        // Not what Heron writes, and not a program of Heron.
+        for other in [
+            format!("\"{EXE}\""),
+            format!("{EXE} --hidden"),
+            r#""C:\Users\Public\other.exe" --hidden"#.to_string(),
+            r#""C:\Users\Public\Heron test\heron.exe" --profile "a\heron.exe" --hidden"#.to_string(),
+            r#""heron.exe" --hidden"#.to_string(),
+        ] {
+            user.key.create(RUN).unwrap().set_string("Heron", &other).unwrap();
+            follow(&user.key, "Heron", here).unwrap();
+            assert_eq!(read(), other);
+        }
+    }
+
+    #[test]
+    fn an_entry_for_a_copy_that_is_still_there_stays() {
+        let user = User::new("still there");
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("heron.exe");
+        std::fs::write(&installed, "").unwrap();
+        set(&user.key, "Heron", &installed, true).unwrap();
+        let read = || user.key.open(RUN).unwrap().get_string("Heron").unwrap();
+        let before = read();
+        follow(&user.key, "Heron", Path::new(EXE)).unwrap();
+        assert_eq!(read(), before);
+        std::fs::remove_file(&installed).unwrap();
+        follow(&user.key, "Heron", Path::new(EXE)).unwrap();
+        assert_eq!(read(), format!("\"{EXE}\" --hidden"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import type { Settings } from './settings';
 
 /** One row of the Settings page. The search box in the window finds the same titles and words. */
-export type RowId = Exclude<keyof Settings, 'trayExplained' | 'startupOffered' | 'closedAccounts'> | 'startup';
+export type RowId = Exclude<keyof Settings, 'trayExplained' | 'startupOffered' | 'readNoticeSeen' | 'closedAccounts'> | 'startup' | 'manage';
 
 export const ROWS: Record<RowId, { title: string; about: string; words: string }> = {
   mode: {
@@ -34,6 +34,11 @@ export const ROWS: Record<RowId, { title: string; about: string; words: string }
     about: 'The shape of buttons, menus, and cards.',
     words: 'round square shape radius',
   },
+  manage: {
+    title: 'Accounts',
+    about: 'Add an account, change how it signs in, or remove it.',
+    words: 'email address password server google sign in add remove',
+  },
   accounts: {
     title: 'Account marks',
     about: 'The color and edge pattern that show which account a conversation belongs to.',
@@ -56,7 +61,7 @@ export const ROWS: Record<RowId, { title: string; about: string; words: string }
   },
   startup: {
     title: 'Start with Windows',
-    about: 'Heron has to be running to do its work on time. Started by Windows, it stays in the tray beside the clock without a window.',
+    about: 'Heron gets new mail only while it is running. Started by Windows, it stays in the tray beside the clock without a window.',
     words: 'startup boot sign in launch tray background',
   },
   updates: {

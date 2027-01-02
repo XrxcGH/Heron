@@ -4,7 +4,7 @@ import { App } from '../App';
 import { render, unmount } from '../test/render';
 
 const startup = vi.hoisted(() => ({ isOn: vi.fn(async () => true), set: vi.fn(async () => {}) }));
-vi.mock('../native', () => ({ startup, frames: null, quit: null, setUnread: () => {}, setWindowMode: () => {}, storage: null, tray: null, updates: null }));
+vi.mock('../native', () => ({ accounts: null, startup, frames: null, quit: null, setUnread: () => {}, setWindowMode: () => {}, storage: null, tray: null, updates: null }));
 
 afterEach(unmount);
 

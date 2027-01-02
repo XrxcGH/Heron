@@ -22,9 +22,10 @@ const native = vi.hoisted(() => ({
     startAgain: vi.fn<(shown: string) => Promise<Stored>>(),
     showAside: vi.fn(async () => {}),
     asideTold: vi.fn(async () => {}),
+    onDamage: vi.fn((_tell: (stored: Stored) => void) => () => {}),
   },
 }));
-vi.mock('../native', () => ({ frames: null, tray: null, startup: null, setUnread: () => {}, setWindowMode: () => {}, ...native }));
+vi.mock('../native', () => ({ accounts: null, frames: null, tray: null, startup: null, setUnread: () => {}, setWindowMode: () => {}, ...native }));
 
 beforeEach(async () => {
   localStorage.clear();
@@ -34,7 +35,8 @@ beforeEach(async () => {
 afterEach(unmount);
 
 const FOLDER = `C:\\Users\\Public\\AppData\\Local\\${'com.example.heron.'.repeat(8)}\\mail\\Damaged mail 1`;
-const aside: Stored = { is: 'aside', folders: [FOLDER] };
+const aside: Stored = { is: 'aside', folders: [FOLDER], copies: [], older: false };
+const COPY = `${FOLDER}\\heron.db.before-upgrade`;
 
 async function start(stored: Stored) {
   native.storage.open.mockResolvedValue(stored);
@@ -58,6 +60,13 @@ it('shows nothing when the mail is ready', async () => {
   expect(open()).toBe(null);
 });
 
+it('shows the dialog when the app finds later that the mail cannot be read', async () => {
+  await start({ is: 'ready' });
+  native.storage.onDamage.mock.lastCall![0]({ is: 'unreadable' });
+  await settle();
+  expect(open()!.textContent).toContain('Heron cannot read its stored mail');
+});
+
 const AGAIN = ['Try again', 'Set aside and start again', 'Quit Heron'];
 const STOP = ['Try again', 'Quit Heron'];
 /** Where a newer Heron can help, the person can look for one here, because this dialog covers Settings. */
@@ -67,7 +76,12 @@ it.each<[Stored, string, string[]]>([
   [{ is: 'unreadable' }, 'Heron cannot read its stored mail', AGAIN],
   [{ is: 'keyMissing' }, 'The key to your stored mail is missing', AGAIN],
   [{ is: 'keyDamaged' }, 'The key to your stored mail is damaged', STOP],
+  [{ is: 'keyRefused' }, 'Windows did not let Heron use its key', STOP],
+  [{ is: 'diskUnreadable' }, 'Heron could not read the disk', STOP],
   [aside, 'Your old mail was set aside', ['Continue', 'Open folder']],
+  [{ ...aside, copies: [COPY] }, 'Your old mail was set aside', ['Continue', 'Open folder']],
+  [{ ...aside, older: true }, 'Heron opened an older copy of your mail', ['Continue', 'Open folder']],
+  [{ ...aside, folders: [], older: true }, 'Heron opened an older copy of your mail', ['Continue']],
   [{ is: 'inUse' }, 'Heron is already open somewhere else', STOP],
   [{ is: 'newer' }, 'This mail needs a newer Heron', LOOK],
   [{ is: 'failed', reason: 'Access is denied.' }, 'Heron could not open its stored mail', LOOK],
@@ -178,6 +192,15 @@ it('keeps the buttons in place while it works', async () => {
   expect(top()).toBe(before);
 });
 
+it.each<[Stored, string]>([
+  [{ is: 'keyRefused' }, 'Choose Try again. If that does not help, restart the computer.'],
+  [{ is: 'diskUnreadable' }, 'This can be a sign that the disk is failing.'],
+])('gives advice of its own for $is, and none about room on the disk', async (stored, advice) => {
+  await start(stored);
+  expect(open()!.textContent).toContain(advice);
+  expect(open()!.textContent).not.toContain('has room');
+});
+
 it('says what to do after a failure', async () => {
   await start({ is: 'failed', reason: 'Access is denied.' });
   expect(open()!.textContent).toContain('Make sure that the disk has room and that no other program is using the stored mail, such as a backup program. Then choose Try again, or restart the computer first.');
@@ -198,13 +221,28 @@ it('starts again only by its button, and then says where the old mail is', async
   await press('Set aside and start again');
   expect(native.storage.startAgain).toHaveBeenCalledExactlyOnceWith('unreadable');
   expect(open()!.textContent).toContain(FOLDER);
-  expect(open()!.textContent).toContain('Its attachments stay in the folder "attachments" beside it.');
+  expect(open()!.textContent).toContain('Any attachments stay in the folder "attachments" beside it.');
   expect(focused()).toBe('Continue');
   await press('Open folder');
   expect(native.storage.showAside).toHaveBeenCalledOnce();
   expect(native.storage.asideTold).not.toHaveBeenCalled();
   await press('Continue');
   expect(native.storage.asideTold).toHaveBeenCalledOnce();
+  expect(open()).toBe(null);
+});
+
+it('names a copy that Heron can still read, and says what is missing from an older one', async () => {
+  await start({ ...aside, copies: [COPY] });
+  // Beside the folder, and not beside the copy.
+  expect(open()!.textContent).toMatch(/Damaged mail 1Any attachments stay in the folder "attachments" beside it\..*before-upgrade/);
+  expect(open()!.textContent).toContain('so keep it');
+  await press('Continue');
+  await unmount();
+  await start({ is: 'aside', folders: [], copies: [], older: true });
+  expect(open()!.textContent).toContain('Anything that Heron stored after that is not in it.');
+  expect(open()!.textContent).not.toContain('It is here');
+  expect(open()!.querySelector('li')).toBe(null);
+  await press('Continue');
   expect(open()).toBe(null);
 });
 

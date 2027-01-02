@@ -77,6 +77,8 @@ describe('hiding panes', () => {
     expect(togglePane(togglePane(D, 'list'), 'reading')).toEqual(SINGLE);
     expect(drawn(togglePane(D, 'list')).panes).toEqual(['nav', 'reading']);
     expect(parseLayout({ hidden: ['list', 'reading'] })).toMatchObject({ hidden: ['list'], view: 'single' });
+    // The old part stays stored, so a view chosen since then has to win.
+    expect(parseLayout({ hidden: ['reading'], view: 'panes' })).toMatchObject({ view: 'panes' });
   });
   it('shows a hidden pane again', () => {
     for (const id of ['nav', 'list', 'reading'] as const) expect(togglePane(togglePane(D, id), id)).toEqual(D);

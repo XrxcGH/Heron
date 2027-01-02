@@ -4,10 +4,12 @@ use super::{Security, Server, Servers};
 use crate::web;
 use base64::{prelude::BASE64_STANDARD, Engine};
 use rustls::{pki_types::ServerName, AlertDescription};
-use std::{future::Future, io, time::Duration};
+use serde::Serialize;
+use std::{future::Future, io, pin::pin, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
+    select,
     time::{timeout, timeout_at, Instant},
 };
 use tokio_rustls::{client::TlsStream, TlsConnector};
@@ -21,14 +23,16 @@ const LONGEST_BYE: Duration = Duration::from_secs(2);
 const LONGEST_LINE: u64 = 8 << 10;
 const MOST_LINES: usize = 200;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Side {
     Reading,
     Sending,
 }
 
 /// Why a server did not accept the sign-in. These never hold what the server or the person wrote, because errors end up in logs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum CheckError {
     #[error("the server cannot be reached")]
     Unreachable,
@@ -53,25 +57,42 @@ pub enum CheckError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Imap,
     Smtp,
 }
 
-/// Signs in with a password, and with the name that each server expects. The error says which of the two servers it is about.
+/// Signs in with a password, and with the name that each server expects. The error says which of the two servers it is
+/// about, and it is the one for reading when both fail.
 pub async fn check(
     servers: &Servers,
     reading: &str,
     sending: &str,
     password: &Zeroizing<String>,
 ) -> Result<(), (Side, CheckError)> {
-    let tls = TlsConnector::from(web::tls());
-    let (reading, sending) = tokio::join!(
-        one(&servers.imap, Kind::Imap, reading, password, &tls),
-        one(&servers.smtp, Kind::Smtp, sending, password, &tls),
-    );
-    reading.map_err(|error| (Side::Reading, error))?;
-    sending.map_err(|error| (Side::Sending, error))
+    check_with(servers, reading, sending, password, &TlsConnector::from(web::tls())).await
+}
+
+async fn check_with(
+    servers: &Servers,
+    reading: &str,
+    sending: &str,
+    password: &str,
+    tls: &TlsConnector,
+) -> Result<(), (Side, CheckError)> {
+    let mut reading = pin!(one(&servers.imap, Kind::Imap, reading, password, tls));
+    let mut sending = pin!(one(&servers.smtp, Kind::Smtp, sending, password, tls));
+    // A refusal for reading is told at once. One for sending waits for reading, so that the same side is named each time.
+    select! {
+        read = &mut reading => {
+            read.map_err(|error| (Side::Reading, error))?;
+            sending.await.map_err(|error| (Side::Sending, error))
+        }
+        sent = &mut sending => {
+            reading.await.map_err(|error| (Side::Reading, error))?;
+            sent.map_err(|error| (Side::Sending, error))
+        }
+    }
 }
 
 async fn one(server: &Server, kind: Kind, name: &str, password: &str, tls: &TlsConnector) -> Result<(), CheckError> {
@@ -88,14 +109,14 @@ async fn one(server: &Server, kind: Kind, name: &str, password: &str, tls: &TlsC
     timeout(LONGEST, work).await.map_err(|_| CheckError::TooSlow)?
 }
 
-pub(super) type Secure = Wire<TlsStream<TcpStream>>;
+pub(crate) type Secure = Wire<TlsStream<TcpStream>>;
 
 /// Connects with a verified certificate. No name and no password was sent when this returns.
 pub(super) async fn connect(server: &Server, kind: Kind) -> Result<Secure, CheckError> {
     connect_with(server, kind, &TlsConnector::from(web::tls())).await
 }
 
-async fn connect_with(server: &Server, kind: Kind, tls: &TlsConnector) -> Result<Secure, CheckError> {
+pub(crate) async fn connect_with(server: &Server, kind: Kind, tls: &TlsConnector) -> Result<Secure, CheckError> {
     let addresses = tokio::net::lookup_host((server.host.as_str(), server.port))
         .await
         .map_err(|_| CheckError::Unreachable)?;
@@ -176,6 +197,24 @@ fn why(error: io::Error) -> CheckError {
 }
 
 async fn imap_sign_in(wire: &mut Secure, name: &str, password: &str) -> Result<(), CheckError> {
+    let (status, lines) = imap_password(wire, name, password).await?;
+    match status {
+        Status::Ok => {
+            let _ = wire.send("a LOGOUT").await;
+            Ok(())
+        }
+        Status::No if busy(&lines) => Err(CheckError::Busy),
+        Status::No => Err(CheckError::Refused),
+        Status::GoOn | Status::Bad => Err(CheckError::Unexpected),
+    }
+}
+
+/// Sends the password, and gives the answer of the server to it.
+pub(crate) async fn imap_password(
+    wire: &mut Secure,
+    name: &str,
+    password: &str,
+) -> Result<(Status, Vec<String>), CheckError> {
     let (_, lines) = wire.imap("CAPABILITY").await?;
     let offered = |what: &str| {
         lines
@@ -183,17 +222,17 @@ async fn imap_sign_in(wire: &mut Secure, name: &str, password: &str) -> Result<(
             .flat_map(|line| line.split_whitespace())
             .any(|word| word.eq_ignore_ascii_case(what))
     };
-    let (status, lines) = if offered("AUTH=PLAIN") {
+    if offered("AUTH=PLAIN") {
         match wire.imap("AUTHENTICATE PLAIN").await? {
             (Status::GoOn, _) => {
                 wire.send(&plain(name, password)).await?;
-                wire.imap_answer().await?
+                wire.imap_answer().await
             }
-            (_, lines) if busy(&lines) => return Err(CheckError::Busy),
-            _ => return Err(CheckError::NoPasswords),
+            (_, lines) if busy(&lines) => Err(CheckError::Busy),
+            _ => Err(CheckError::NoPasswords),
         }
     } else if offered("LOGINDISABLED") {
-        return Err(CheckError::NoPasswords);
+        Err(CheckError::NoPasswords)
     } else if name.is_ascii() && password.is_ascii() {
         // All the space at once, here and below, because a text that grows leaves copies of the password behind.
         let longest = "a LOGIN \"\" \"\"".len() + 2 * (name.len() + password.len());
@@ -210,27 +249,24 @@ async fn imap_sign_in(wire: &mut Secure, name: &str, password: &str) -> Result<(
             command.push('"');
         }
         wire.send(&command).await?;
-        wire.imap_answer().await?
+        wire.imap_answer().await
     } else {
-        return Err(CheckError::Characters);
-    };
-    match status {
-        Status::Ok => {
-            let _ = wire.send("a LOGOUT").await;
-            Ok(())
-        }
-        Status::No if busy(&lines) => Err(CheckError::Busy),
-        Status::No => Err(CheckError::Refused),
-        Status::GoOn | Status::Bad => Err(CheckError::Unexpected),
+        Err(CheckError::Characters)
     }
 }
 
 /// Whether the last line says that another try can work later.
 fn busy(lines: &[String]) -> bool {
     let last = lines.last().map(|line| line.to_uppercase()).unwrap_or_default();
-    ["[UNAVAILABLE]", "[INUSE]", "[LIMIT]"]
-        .iter()
-        .any(|code| last.contains(code))
+    // Gmail says the last one without a code.
+    [
+        "[UNAVAILABLE]",
+        "[INUSE]",
+        "[LIMIT]",
+        "TOO MANY SIMULTANEOUS CONNECTIONS",
+    ]
+    .iter()
+    .any(|code| last.contains(code))
 }
 
 /// Whether the server says that it ends the connection.
@@ -286,7 +322,7 @@ fn plain(name: &str, password: &str) -> Zeroizing<String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Status {
+pub(crate) enum Status {
     /// The server waits for more.
     GoOn,
     Ok,
@@ -295,14 +331,19 @@ enum Status {
 }
 
 /// A connection that talks in lines.
-pub(super) struct Wire<S>(BufReader<S>);
+pub(crate) struct Wire<S>(BufReader<S>);
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     fn new(stream: S) -> Self {
         Wire(BufReader::new(stream))
     }
 
-    async fn send(&mut self, line: &str) -> Result<(), CheckError> {
+    /// The stream, with what was already read from it.
+    pub(crate) fn into_stream(self) -> BufReader<S> {
+        self.0
+    }
+
+    pub(crate) async fn send(&mut self, line: &str) -> Result<(), CheckError> {
         let mut all = Zeroizing::new(String::with_capacity(line.len() + 2));
         all.push_str(line);
         all.push_str("\r\n");
@@ -343,7 +384,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     }
 
     /// For what comes before the password. A server that leaves then says nothing about the password.
-    async fn imap(&mut self, command: &str) -> Result<(Status, Vec<String>), CheckError> {
+    pub(crate) async fn imap(&mut self, command: &str) -> Result<(Status, Vec<String>), CheckError> {
         self.send(&format!("a {command}")).await?;
         let (status, lines) = self.imap_answer().await?;
         match lines.iter().any(|line| leaves(line)) {
@@ -353,7 +394,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     }
 
     /// The status of a command, and every line up to it.
-    async fn imap_answer(&mut self) -> Result<(Status, Vec<String>), CheckError> {
+    pub(crate) async fn imap_answer(&mut self) -> Result<(Status, Vec<String>), CheckError> {
         let mut lines: Vec<String> = vec![];
         let mut end = None;
         while lines.len() < MOST_LINES {
@@ -704,6 +745,10 @@ mod tests {
         for (answer, expected) in [
             ("a NO [AUTHENTICATIONFAILED] no\r\n", CheckError::Refused),
             ("a NO [UNAVAILABLE] later\r\n", CheckError::Busy),
+            (
+                "a NO [ALERT] Too many simultaneous connections. (Failure)\r\n",
+                CheckError::Busy,
+            ),
             ("a BAD what\r\n", CheckError::Unexpected),
             ("+ more\r\n", CheckError::Unexpected),
             // It says so, and keeps the connection open.
@@ -870,6 +915,51 @@ mod tests {
             let result = one(&server, Kind::Imap, NAME, "x", &certificate("localhost").1).await;
             assert_eq!(result, Err(expected), "{answer:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_for_reading_does_not_wait_for_sending() {
+        let (acceptor, connector) = certificate("localhost");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let imap = Server {
+            host: "localhost".into(),
+            port: listener.local_addr().unwrap().port(),
+            security: Security::Tls,
+            login: Login::Address,
+        };
+        tokio::spawn(async move {
+            let script: Script = (
+                "* OK\r\n",
+                &[
+                    ("a CAPABILITY", "* CAPABILITY AUTH=PLAIN\r\na OK\r\n"),
+                    ("a AUTH", "+\r\n"),
+                    ("AGFu", "a NO wrong\r\n"),
+                ],
+            );
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let stream = acceptor.accept(stream).await.unwrap();
+                talk(stream, script, "secure", &Log::default()).await;
+            }
+        });
+        // It says nothing, so only its time limit of 30 seconds would end it.
+        let servers = Servers {
+            imap: imap.clone(),
+            smtp: one_answer(vec![]).await,
+        };
+        let checked = check_with(&servers, NAME, NAME, "x", &connector);
+        let result = timeout(Duration::from_secs(20), checked).await;
+        assert_eq!(result, Ok(Err((Side::Reading, CheckError::Refused))));
+        // Both fail, and the one for sending at once.
+        let servers = Servers {
+            imap,
+            smtp: Server {
+                port: 1,
+                ..servers.smtp
+            },
+        };
+        let result = check_with(&servers, NAME, NAME, "x", &connector).await;
+        assert_eq!(result, Err((Side::Reading, CheckError::Refused)));
     }
 
     #[tokio::test(start_paused = true)]

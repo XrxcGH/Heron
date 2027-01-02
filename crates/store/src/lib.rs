@@ -1,7 +1,10 @@
 //! Heron's encrypted database. Nothing here uses the network or the window.
 
+mod accounts;
 mod files;
 mod keys;
+mod rows;
+mod sync;
 
 // SQLCipher calls this crate by name, so it only has to be in the program.
 use aws_lc_sqlcipher as _;
@@ -9,7 +12,7 @@ use rusqlite::{
     config::DbConfig,
     ffi,
     hooks::{AuthAction, AuthContext, Authorization},
-    Connection, ErrorCode, OptionalExtension,
+    Connection, ErrorCode, OpenFlags, OptionalExtension,
 };
 use std::{
     fs::{self, File, TryLockError},
@@ -20,10 +23,13 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub use files::{Arrived, MailError, OldAttachments, Place};
+pub use accounts::Account;
+pub use files::{Arrived, MailError, OldAttachments, Place, ServerPlace};
 #[cfg(windows)]
 pub use keys::WindowsKeys;
 pub use keys::{KeyError, KeyStore, MemoryKeys, Secret};
+pub use rows::{AttachmentInfo, Conversation, Folder, Message, OtherFolder, Person, Row, Slice, View};
+pub use sync::{Damaged, Flags, Refused, ServerFolder};
 
 const FILE: &str = "heron.db";
 /// A copy made before an upgrade, and used if the database is gone at the next start.
@@ -34,12 +40,19 @@ const ASIDE: &str = "Damaged mail";
 const MOVING: &str = "heron.moving";
 /// What that file is called when everything is there, until the person was told.
 const UNTOLD: &str = "heron.untold";
+/// An empty file beside a database that came back from its copy, until the person was told.
+const OLDER: &str = "heron.older";
 const KEY: &str = "Database key";
 const TRIES: u32 = 10;
 const PAUSE: Duration = Duration::from_millis(100);
 
 /// Each entry upgrades the database by one version. An entry never changes once a release has it.
-const UPGRADES: &[&str] = &[include_str!("schema.sql")];
+const UPGRADES: &[&str] = &[
+    include_str!("schema.sql"),
+    include_str!("sign-ins.sql"),
+    include_str!("sync.sql"),
+    include_str!("rows.sql"),
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
@@ -64,13 +77,39 @@ pub enum OpenError {
     Database(#[from] rusqlite::Error),
 }
 
+impl OpenError {
+    /// Whether the disk failed to give what it holds, which can be a sign that it is failing.
+    pub fn is_of_the_disk(&self) -> bool {
+        use rusqlite::ffi::{SQLITE_IOERR_CORRUPTFS, SQLITE_IOERR_READ};
+        // Windows calls these ERROR_CRC and ERROR_IO_DEVICE.
+        const UNREADABLE: [i32; 2] = [23, 1117];
+        match self {
+            OpenError::Database(error) | OpenError::Upgrade(error) => error
+                .sqlite_error()
+                .is_some_and(|error| [SQLITE_IOERR_READ, SQLITE_IOERR_CORRUPTFS].contains(&error.extended_code.into())),
+            OpenError::File(error) => error.raw_os_error().is_some_and(|code| UNREADABLE.contains(&code)),
+            _ => false,
+        }
+    }
+}
+
 pub struct Store {
     db: Connection,
+    /// The database.
+    file: PathBuf,
     /// Holds a folder of encrypted attachments for each database.
     files: PathBuf,
     /// Every folder with a database that was set aside, until `aside_was_told`. The person may not know about them, because Heron can stop
     /// at any time.
     pub aside: Vec<PathBuf>,
+    /// Copies from an upgrade in those folders that Heron can still read.
+    pub copies: Vec<PathBuf>,
+    /// The database was gone, and this is its copy from before an upgrade. Also until `aside_was_told`.
+    pub older: bool,
+    /// A commit failed, and it can still be in the log. Until the database is opened again, no file is a leftover.
+    unsure: bool,
+    /// The files that say so at the next start.
+    untold: Vec<PathBuf>,
     /// Held until the database is closed.
     _lock: File,
 }
@@ -81,6 +120,30 @@ impl Store {
         open(dir, keys, UPGRADES)
     }
 
+    /// Closes the database and opens it again, which SQLCipher needs after it found a damaged page. The lock stays, so
+    /// no other program gets in between. After an error, the store is of no use any more.
+    pub fn reopen(&mut self, keys: &dyn KeyStore) -> Result<(), OpenError> {
+        // Closed first. Nothing is ever stored in this stand-in.
+        self.db = Connection::open_in_memory()?;
+        let Some(key) = find_key(keys, true)? else {
+            return Err(OpenError::KeyMissing);
+        };
+        self.db = connect(&self.file, &key)?;
+        self.unsure = false;
+        Ok(())
+    }
+
+    /// Whether this error, or an earlier one, means that a page is damaged. Call `reopen` then, because every later
+    /// read fails. After `MailError::MessageDamaged`, call `mark_damaged` next. Any other damage is wide.
+    pub fn is_damage(&self, error: &MailError) -> bool {
+        let found = match error {
+            MailError::MessageDamaged(_) => true,
+            MailError::Database(error) => is_damage(error),
+            _ => false,
+        };
+        found || files::intact(&self.db).is_err()
+    }
+
     /// Moves a database that cannot be read, and its copy from an upgrade, into a folder of their own, so that the next `open` makes a
     /// new one. Returns that folder. Nothing is deleted, and the key stays. The database must be closed. After an error, everything is where
     /// it was, or the next `open` finishes the move. If the key is lost too, the next `open` needs `replace_lost_key` first.
@@ -89,11 +152,14 @@ impl Store {
         Ok(move_aside(dir, &rename)?)
     }
 
-    /// Call this after the person was told about the folders in `aside`.
-    pub fn aside_was_told(&self) -> io::Result<()> {
-        self.aside
-            .iter()
-            .try_for_each(|folder| patiently(|| remove(&folder.join(UNTOLD))))
+    /// Call this after the person was told about `aside`, `copies`, and `older`. After an error, the next start says it again.
+    pub fn aside_was_told(&mut self) -> io::Result<()> {
+        self.untold.iter().try_for_each(|file| patiently(|| remove(file)))?;
+        self.untold.clear();
+        self.aside.clear();
+        self.copies.clear();
+        self.older = false;
+        Ok(())
     }
 
     /// Makes a new key if the old one is lost. Only for a person who chose to start again, because Heron can then no longer read mail that was
@@ -135,14 +201,20 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
     let lock = lock(dir)?;
     // Before anything looks at the database, which may be here without its log.
     finish_aside(dir, &rename)?;
-    let folders = aside_folders(dir)?;
     let file = dir.join(FILE);
     let mut exists = has_content(&file)?;
     if !exists && has_content(&dir.join(COPY))? {
-        // Whatever is left of the lost database would change the copy.
-        for end in ["-wal", "-shm"] {
-            remove(&dir.join(format!("{FILE}{end}")))?;
+        // Whatever is left of the lost database would change the copy. Its log can hold the newest mail.
+        let log = format!("{FILE}-wal");
+        if has_content(&dir.join(&log))? {
+            let folder = new_folder(dir)?;
+            // First, so that the person hears about the folder even if Heron stops here.
+            mark(&folder.join(UNTOLD))?;
+            rename(&dir.join(&log), &folder.join(&log))?;
         }
+        remove(&dir.join(log))?;
+        remove(&dir.join(format!("{FILE}-shm")))?;
+        mark(&dir.join(OLDER))?;
         patiently(|| fs::rename(dir.join(COPY), &file))?;
         exists = true;
     }
@@ -151,6 +223,7 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
     if !exists && has_content(&dir.join(format!("{FILE}-wal")))? {
         return Err(OpenError::Unreadable);
     }
+    let folders = aside_folders(dir)?;
     // Mail that was set aside needs the key too. A new one would replace it.
     let mut key = find_key(keys, exists || !folders.is_empty())?;
     let made = key.is_none();
@@ -167,8 +240,14 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
     if version > upgrades.len() {
         return Err(OpenError::Newer);
     }
+    if version == 0 {
+        // The older one was set aside before anyone was told, and this one is new.
+        remove(&dir.join(OLDER))?;
+    }
     if version < upgrades.len() {
         if version > 0 {
+            // A copy from an earlier try can be the only good one.
+            check(&db)?;
             db = copy(db, dir, &key)?;
         }
         upgrade(&mut db, version, upgrades).map_err(OpenError::Upgrade)?;
@@ -181,20 +260,38 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
             return Err(error.into());
         }
     }
-    let mut aside = Vec::new();
+    // The upgrade is one transaction, so a copy that is still here is needed only if the database is damaged.
+    if has_content(&dir.join(COPY))? {
+        check(&db)?;
+    }
+    // If something holds it, the next start tries again.
+    let _ = fs::remove_file(dir.join(COPY));
+    let (mut aside, mut copies, mut untold) = (vec![], vec![], vec![]);
     for folder in folders {
         if folder.join(UNTOLD).try_exists()? {
+            untold.push(folder.join(UNTOLD));
+            copies.extend(Some(folder.join(COPY)).filter(|copy| can_read(copy, &key)));
             aside.push(folder);
         }
     }
-    // The upgrade is one transaction, so a copy that is still here is no longer needed. If something holds it, the next start tries again.
-    let _ = fs::remove_file(dir.join(COPY));
-    Ok(Store {
+    let older = dir.join(OLDER).try_exists()?;
+    if older {
+        untold.push(dir.join(OLDER));
+    }
+    let store = Store {
         db,
+        file,
         files: dir.join(files::FOLDER),
         aside,
+        copies,
+        older,
+        unsure: false,
+        untold,
         _lock: lock,
-    })
+    };
+    // Windows can refuse for now. The next start tries again.
+    let _ = store.find_strays().and_then(|()| store.forget_sign_ins(keys));
+    Ok(store)
 }
 
 fn lock(dir: &Path) -> Result<File, OpenError> {
@@ -210,6 +307,11 @@ type Rename<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<()>;
 
 fn rename(from: &Path, to: &Path) -> io::Result<()> {
     patiently(|| fs::rename(from, to))
+}
+
+/// Makes an empty file that is on the disk before anything else happens.
+fn mark(file: &Path) -> io::Result<()> {
+    patiently(|| File::create(file)?.sync_all())
 }
 
 /// Everything that is set aside, now and in `folder`. The order does not matter, because `open` finishes any part of it.
@@ -246,7 +348,7 @@ fn move_aside(dir: &Path, rename: Rename) -> io::Result<PathBuf> {
     }
     let folder = new_folder(dir)?;
     // On the disk before anything moves, because `open` finishes only a folder that has it.
-    patiently(|| File::create(folder.join(MOVING))?.sync_all())?;
+    mark(&folder.join(MOVING))?;
     fill(dir, &folder, rename).map(|()| folder)
 }
 
@@ -310,13 +412,15 @@ fn remove_if_unused(dir: &Path, folder: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// The first free one of `Damaged mail 1`, `Damaged mail 2`, and so on. An empty one is free, because Heron can stop just after it makes one.
+/// The first free one of `Damaged mail 1`, `Damaged mail 2`, and so on. One without mail is free, because Heron can stop
+/// just after it makes one, or fail to move anything there.
 fn new_folder(dir: &Path) -> io::Result<PathBuf> {
     for number in 1.. {
         let folder = dir.join(format!("{ASIDE} {number}"));
         match fs::create_dir(&folder) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_none()) {
+                let empty = |entry: io::Result<fs::DirEntry>| entry.is_ok_and(|entry| entry.file_name() == UNTOLD);
+                if fs::read_dir(&folder).is_ok_and(|mut entries| entries.all(empty)) {
                     return Ok(folder);
                 }
             }
@@ -408,6 +512,14 @@ fn connect(file: &Path, key: &Secret) -> Result<Connection, OpenError> {
     let db = writable(file)?;
     // With another key, closing would still move the log into the database, and delete the log.
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    unlock(&db, key)?;
+    // The key is right, so closing may empty the log again.
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+    db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
+    Ok(db)
+}
+
+fn unlock(db: &Connection, key: &Secret) -> Result<(), OpenError> {
     let mut hex = Zeroizing::new(String::with_capacity(key.bytes().len() * 2));
     for byte in key.bytes() {
         for half in [byte >> 4, byte & 15] {
@@ -422,11 +534,44 @@ fn connect(file: &Path, key: &Secret) -> Result<Connection, OpenError> {
         .map_err(|error| match error.sqlite_error_code() {
             Some(ErrorCode::NotADatabase) => OpenError::Unreadable,
             _ => error.into(),
-        })?;
-    // The key is right, so closing may empty the log again.
-    db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
-    db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
-    Ok(db)
+        })
+}
+
+/// Reads the whole database. The error is damage when any of it is not as it was written.
+fn check(db: &Connection) -> rusqlite::Result<()> {
+    let found: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    files::intact(db)?;
+    if found == "ok" {
+        return Ok(());
+    }
+    let damaged = ffi::Error::new(ffi::SQLITE_CORRUPT);
+    Err(rusqlite::Error::SqliteFailure(damaged, Some(found)))
+}
+
+/// Whether Heron can still read a copy that was set aside. Changes nothing, and makes no files beside it.
+fn can_read(copy: &Path, key: &Secret) -> bool {
+    let read = || -> Result<(), OpenError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+        let db = Connection::open_with_flags(unchanging(copy), flags)?;
+        unlock(&db, key)?;
+        Ok(check(&db)?)
+    };
+    has_content(copy).unwrap_or(false) && read().is_ok()
+}
+
+/// The address of a file for SQLite, with the promise that nothing changes it.
+/// shortcut: a folder on a network share is not found, so its copy is not named. Add the server part when mail can be stored there.
+fn unchanging(file: &Path) -> String {
+    let path = file.to_string_lossy().replace('\\', "/");
+    let mut address = String::from("file:///");
+    for byte in path.trim_start_matches('/').bytes() {
+        if byte.is_ascii_alphanumeric() || b"/:._-".contains(&byte) {
+            address.push(byte.into());
+        } else {
+            address.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    address + "?immutable=1"
 }
 
 /// Runs every step in one transaction. If anything fails, or Heron stops, the database is as it was.
@@ -514,6 +659,11 @@ mod tests {
             .db
             .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))
             .unwrap()
+    }
+
+    /// The upgrades of now, and then these.
+    fn and(more: &[&'static str]) -> Vec<&'static str> {
+        [UPGRADES, more].concat()
     }
 
     #[test]
@@ -760,14 +910,99 @@ mod tests {
             if !gone {
                 fs::write(dir.path().join(FILE), "").unwrap();
             }
+            let folder = dir.path().join(format!("{ASIDE} 1"));
+            // Said at every start until the person was told.
+            for _ in 0..2 {
+                let store = Store::open(dir.path(), &keys).unwrap();
+                assert_eq!(store.setting("mode").unwrap().as_deref(), Some("dark"));
+                assert!(store.older);
+                assert_eq!((&store.aside, store.copies.len()), (&vec![folder.clone()], 0));
+                assert_eq!(fs::read_to_string(folder.join("heron.db-wal")).unwrap(), "left over");
+            }
+            let mut store = Store::open(dir.path(), &keys).unwrap();
+            store.aside_was_told().unwrap();
+            assert!(!store.older && store.aside.is_empty());
+            drop(store);
+            let store = Store::open(dir.path(), &keys).unwrap();
+            assert!(!store.older && store.aside.is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_log_that_is_held_gets_one_folder_however_often_heron_tries() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        drop(Store::open(dir.path(), &keys).unwrap());
+        fs::rename(dir.path().join(FILE), dir.path().join(COPY)).unwrap();
+        let log = dir.path().join("heron.db-wal");
+        fs::write(&log, "left over").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&log).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(Store::open(dir.path(), &keys), Err(OpenError::File(_))));
+        }
+        drop(held);
+        let folder = dir.path().join(format!("{ASIDE} 1"));
+        let store = Store::open(dir.path(), &keys).unwrap();
+        assert_eq!((&store.aside, store.older), (&vec![folder.clone()], true));
+        assert_eq!(aside_folders(dir.path()).unwrap(), [&*folder]);
+        assert_eq!(fs::read_to_string(folder.join("heron.db-wal")).unwrap(), "left over");
+    }
+
+    #[test]
+    fn a_new_database_is_not_called_older() {
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        drop(Store::open(dir.path(), &keys).unwrap());
+        fs::rename(dir.path().join(FILE), dir.path().join(COPY)).unwrap();
+        assert!(Store::open(dir.path(), &keys).unwrap().older);
+        Store::set_aside(dir.path()).unwrap();
+        for _ in 0..2 {
+            assert!(!Store::open(dir.path(), &keys).unwrap().older);
+        }
+    }
+
+    /// Changes one byte in the middle of every page but the first.
+    fn damage(file: &Path) {
+        let mut bytes = fs::read(file).unwrap();
+        for place in (4096 + 2000..bytes.len()).step_by(4096) {
+            bytes[place] ^= 1;
+        }
+        fs::write(file, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_good_copy_stays_while_the_database_is_damaged_and_is_named_when_it_is_set_aside() {
+        // Before an upgrade, and after one.
+        for steps in [&UPGRADES[..1], UPGRADES] {
+            // With letters that an address cannot have as they are.
+            let (outside, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+            let dir = outside.path().join("Ana's mail #1 100% é");
+            let store = open(&dir, &keys, steps).unwrap();
+            store.set_setting("long", &"x".repeat(100_000)).unwrap();
+            drop(store);
+            fs::copy(dir.join(FILE), dir.join(COPY)).unwrap();
+            damage(&dir.join(FILE));
+            let before = all_files(&dir);
+            for _ in 0..2 {
+                match Store::open(&dir, &keys) {
+                    Err(OpenError::Database(error)) => assert!(is_damage(&error), "{error}"),
+                    other => panic!("{:?}", other.err()),
+                }
+                for (path, bytes) in &before {
+                    assert!(fs::read(path).unwrap() == *bytes, "{path:?}");
+                }
+            }
+            let folder = Store::set_aside(&dir).unwrap();
+            let names = all_files(&folder).len();
+            let store = Store::open(&dir, &keys).unwrap();
             assert_eq!(
-                Store::open(dir.path(), &keys)
-                    .unwrap()
-                    .setting("mode")
-                    .unwrap()
-                    .as_deref(),
-                Some("dark")
+                (&store.aside, &store.copies),
+                (&vec![folder.clone()], &vec![folder.join(COPY)])
             );
+            assert_eq!(all_files(&folder).len(), names, "reading made a file");
+            drop(store);
+            damage(&folder.join(COPY));
+            assert!(Store::open(&dir, &keys).unwrap().copies.is_empty());
         }
     }
 
@@ -974,7 +1209,7 @@ mod tests {
         assert_eq!(open().unwrap().aside, [&*folder]);
         // Set aside again before anyone was told about the first one.
         let second = Store::set_aside(dir.path()).unwrap();
-        let store = open().unwrap();
+        let mut store = open().unwrap();
         assert_eq!(store.aside, [folder, second]);
         store.aside_was_told().unwrap();
         drop(store);
@@ -1225,6 +1460,24 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_that_cannot_be_read_is_told_apart() {
+        let sqlite = |code| OpenError::Database(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None));
+        let file = |code| OpenError::File(io::Error::from_raw_os_error(code));
+        for (error, expected) in [
+            (sqlite(266), true),
+            (sqlite(8458), true),
+            (sqlite(778), false),
+            (sqlite(13), false),
+            (file(23), true),
+            (file(1117), true),
+            (file(112), false),
+            (OpenError::InUse, false),
+        ] {
+            assert_eq!(error.is_of_the_disk(), expected, "{error:?}");
+        }
+    }
+
+    #[test]
     fn damage_after_the_first_page_is_told_apart() {
         let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
         let store = Store::open(dir.path(), &keys).unwrap();
@@ -1232,12 +1485,7 @@ mod tests {
         let wrong = store.db.execute_batch("SELECT nothing FROM nowhere").unwrap_err();
         assert!(!is_damage(&wrong));
         drop(store);
-        let mut bytes = fs::read(dir.path().join(FILE)).unwrap();
-        // One byte in the middle of every page but the first.
-        for place in (4096 + 2000..bytes.len()).step_by(4096) {
-            bytes[place] ^= 1;
-        }
-        fs::write(dir.path().join(FILE), bytes).unwrap();
+        damage(&dir.path().join(FILE));
         match Store::open(dir.path(), &keys) {
             Ok(store) => assert!(is_damage(&store.setting("long").unwrap_err())),
             Err(OpenError::Database(error)) => assert!(is_damage(&error)),
@@ -1273,7 +1521,7 @@ mod tests {
         let store = open(
             dir.path(),
             &keys,
-            &[UPGRADES[0], "CREATE TABLE added (a)", "INSERT INTO added VALUES (1)"],
+            &and(&["CREATE TABLE added (a)", "INSERT INTO added VALUES (1)"]),
         )
         .unwrap();
         assert_eq!(count(&store, "added"), 1);
@@ -1284,7 +1532,7 @@ mod tests {
         let store = open(
             dir.path(),
             &keys,
-            &[UPGRADES[0], "CREATE TABLE added (a)", "INSERT INTO added VALUES (1)"],
+            &and(&["CREATE TABLE added (a)", "INSERT INTO added VALUES (1)"]),
         )
         .unwrap();
         assert_eq!(count(&store, "added"), 1);
@@ -1297,7 +1545,7 @@ mod tests {
             .unwrap()
             .set_setting("mode", "dark")
             .unwrap();
-        let (file, steps) = (dir.path().join(FILE), [UPGRADES[0], "CREATE TABLE added (a)"]);
+        let (file, steps) = (dir.path().join(FILE), and(&["CREATE TABLE added (a)"]));
         let writable = fs::metadata(&file).unwrap().permissions();
         let mut read_only = writable.clone();
         read_only.set_readonly(true);
@@ -1379,7 +1627,7 @@ mod tests {
         Store::open(dir.path(), &keys).unwrap();
         // The finished copy cannot take the name of a folder.
         fs::create_dir(dir.path().join(COPY)).unwrap();
-        let result = open(dir.path(), &keys, &[UPGRADES[0], "CREATE TABLE added (a)"]);
+        let result = open(dir.path(), &keys, &and(&["CREATE TABLE added (a)"]));
         assert!(matches!(result, Err(OpenError::File(_))));
         assert!(!dir.path().join(format!("{COPY}.part")).exists());
     }
@@ -1400,7 +1648,7 @@ mod tests {
             sleep(PAUSE);
             drop(held);
         });
-        open(dir.path(), &keys, &[UPGRADES[0], "CREATE TABLE added (a)"]).unwrap();
+        open(dir.path(), &keys, &and(&["CREATE TABLE added (a)"])).unwrap();
         release.join().unwrap();
     }
 
@@ -1418,7 +1666,7 @@ mod tests {
             .unwrap()
             .set_setting("mode", "dark")
             .unwrap();
-        let result = open(dir.path(), &keys, &[UPGRADES[0], "DELETE FROM setting"]);
+        let result = open(dir.path(), &keys, &and(&["DELETE FROM setting"]));
         assert!(matches!(result, Err(OpenError::Held)));
         drop(reader);
         assert_eq!(
@@ -1446,7 +1694,7 @@ mod tests {
             "SAVEPOINT a",
             "BEGIN",
         ] {
-            let result = open(dir.path(), &keys, &[UPGRADES[0], "CREATE TABLE added (a)", bad]);
+            let result = open(dir.path(), &keys, &and(&["CREATE TABLE added (a)", bad]));
             assert!(matches!(result, Err(OpenError::Upgrade(_))));
             let store = Store::open(dir.path(), &keys).unwrap();
             assert_eq!(store.setting("mode").unwrap().as_deref(), Some("dark"));
@@ -1489,7 +1737,7 @@ mod tests {
         let rebuild =
             "CREATE TABLE new (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO new SELECT id, name FROM account;
             DROP TABLE account; ALTER TABLE new RENAME TO account;";
-        let store = open(dir.path(), &keys, &[UPGRADES[0], rebuild]).unwrap();
+        let store = open(dir.path(), &keys, &and(&[rebuild])).unwrap();
         for table in TABLES {
             assert_eq!(count(&store, table), 2, "{table}");
         }
@@ -1497,12 +1745,9 @@ mod tests {
         store.db.execute("DELETE FROM account WHERE id = 1", []).unwrap();
         assert_eq!(count(&store, "message"), 1);
         drop(store);
-        let result = open(dir.path(), &keys, &[UPGRADES[0], rebuild, "DELETE FROM account"]);
+        let result = open(dir.path(), &keys, &and(&[rebuild, "DELETE FROM account"]));
         assert!(matches!(result, Err(OpenError::Upgrade(_))));
-        assert_eq!(
-            count(&open(dir.path(), &keys, &[UPGRADES[0], rebuild]).unwrap(), "account"),
-            1
-        );
+        assert_eq!(count(&open(dir.path(), &keys, &and(&[rebuild])).unwrap(), "account"), 1);
     }
 
     #[test]

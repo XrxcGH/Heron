@@ -74,12 +74,19 @@
   .reading-title .reading-subject.whole {
     white-space: normal;
   }
+  .reading-account {
+    max-width: 50%;
+  }
 }
 /* Here the actions take two rows. They go below the edge before the message does. */
 @container message (max-width: 26em) {
   .reading-scroll {
     min-height: 10em;
   }
+}
+/* With the note about unread mail below, the messages give way, so that no button is cut. */
+.reading:has(+ .reading-note > div) .reading-scroll {
+  min-height: 1.5em;
 }
 /* The letter still shows which account it is. */
 @container message (max-height: 28em) and (max-width: 26em) {
@@ -167,7 +174,7 @@
 }
 .attachment {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   gap: var(--space-2);
   padding: var(--space-2) var(--space-3);
   border: 1px solid var(--border);
@@ -175,10 +182,24 @@
   background: var(--panel-2);
   font-size: var(--t-body);
 }
-.attachment span {
+/* In line with the first line of a long name. */
+.attachment .icon {
+  align-self: flex-start;
+  height: 1lh;
+}
+.attachment span:not(.attachment-name) {
+  flex: none;
   color: var(--muted);
 }
-.message-body .btn {
+.attachment {
+  max-width: 100%;
+  margin-right: var(--space-2);
+}
+.attachment-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.message-body > .btn {
   display: flex;
   margin-left: calc(-1 * var(--space-3) - 1px);
 }
@@ -212,7 +233,6 @@ blockquote {
 }
 .message-pictures .btn {
   flex: none;
-  margin: 0;
 }
 /* Where a browser shows it too. */
 .link-address {
@@ -248,4 +268,103 @@ blockquote {
   gap: var(--space-2);
   padding: var(--space-3) var(--space-5);
   border-top: 1px solid var(--border);
+}
+.reading-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+/* Close together, so that the actions and these stay on one line in the smallest window. */
+.reading-tools {
+  gap: 0;
+  margin-left: auto;
+}
+/* Level with the percentage beside it. */
+.reading-tools .btn .icon {
+  translate: 0 var(--mark-drop);
+}
+.find-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-5);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.find-bar input {
+  flex: 1;
+  min-width: 4em;
+  max-width: 24em;
+  min-height: var(--control-h-sm);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  font-size: var(--t-body);
+}
+.find-count {
+  color: var(--muted);
+  font-size: var(--t-hint);
+  font-variant-numeric: tabular-nums;
+}
+.find-bar .btn {
+  flex: none;
+}
+/* Text that the page draws itself. A message in a frame has the same in frame.css. */
+::highlight(heron-find) {
+  background-color: color-mix(in srgb, var(--accent) 25%, transparent);
+}
+::highlight(heron-current) {
+  background-color: var(--accent);
+  color: var(--on-accent);
+}
+@media (forced-colors: active) {
+  ::highlight(heron-find) {
+    text-decoration: underline;
+  }
+  ::highlight(heron-current) {
+    background-color: Highlight;
+    color: HighlightText;
+  }
+}
+.message-top {
+  display: flex;
+  align-items: center;
+}
+.message-top h4 {
+  flex: 1;
+  min-width: 0;
+}
+.message-top .menu {
+  flex: none;
+  margin-right: var(--space-2);
+}
+.attachment-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+.attachment-line p.attachment,
+.attachment-line p.attachment-note {
+  margin: 0;
+}
+.attachment-note {
+  font-size: var(--t-body);
+}
+.attachment-note:empty {
+  position: absolute;
+}
+.source-dialog {
+  width: min(720px, calc(100vw - 2 * var(--space-4)));
+  max-width: none;
+}
+.source-text {
+  margin-top: 0;
+  font-family: var(--font-ui);
+  font-size: var(--t-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
 }

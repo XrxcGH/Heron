@@ -1,5 +1,6 @@
 # Names and terms the spelling check should accept, one per line. Never put personal detail here.
 Heron
+Studio
 Tauri
 Vite
 Playwright

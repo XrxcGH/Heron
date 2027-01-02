@@ -15,9 +15,10 @@ const native = vi.hoisted(() => ({
     startAgain: vi.fn<() => Promise<Stored>>(),
     showAside: vi.fn(async () => {}),
     asideTold: vi.fn(async () => {}),
+    onDamage: () => () => {},
   },
 }));
-vi.mock('../native', () => ({ frames: null, updates: null, tray: null, setUnread: () => {}, setWindowMode: () => {}, ...native }));
+vi.mock('../native', () => ({ accounts: null, frames: null, updates: null, tray: null, setUnread: () => {}, setWindowMode: () => {}, ...native }));
 
 /** What Windows holds. */
 let on = false;
@@ -54,6 +55,8 @@ it('offers once, with yes as the default', async () => {
   await start();
   await expect.element(offer()).toBeVisible();
   expect(document.activeElement?.textContent).toBe('Start with Windows');
+  expect(document.querySelector('dialog')!.textContent).toContain('Heron gets new mail only while it is running.');
+  expect(document.querySelector('dialog')!.textContent).not.toMatch(/send|remind|rules/i);
   expect(native.startup.set).not.toHaveBeenCalled();
   await userEvent.keyboard('{Enter}');
   await settle();

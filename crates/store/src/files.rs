@@ -1,6 +1,10 @@
 //! Messages, and their attachments, which are encrypted files of their own.
 
-use crate::{patiently, KeyError, Secret, Store};
+use crate::{
+    is_damage, patiently,
+    sync::{listed_once, numbered, set_labels, syncing},
+    KeyError, Secret, Store,
+};
 use aws_lc_rs::aead::{Aad, Nonce, RandomizedNonceKey, AES_256_GCM, NONCE_LEN};
 use heron_core::{content, conversation_for, rebuild, Attachment, Lookup, Parsed, Part, Placement, Stored};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -23,6 +27,16 @@ pub enum MailError {
     NotKept,
     #[error("the file of the attachment is damaged")]
     Damaged,
+    /// A page with the text of this message is damaged. The number is the message's id.
+    #[error("the stored message is damaged")]
+    MessageDamaged(i64),
+    #[error("the account is being removed")]
+    Removing,
+    /// The folder has another UIDVALIDITY than the caller's numbers.
+    #[error("the server numbered the folder again")]
+    Renumbered,
+    #[error("there is already an account with this address")]
+    Taken,
     #[error("a message from Gmail needs its conversation id")]
     NoGmailId,
     #[error(transparent)]
@@ -31,6 +45,16 @@ pub enum MailError {
     File(#[from] io::Error),
     #[error(transparent)]
     Database(#[from] rusqlite::Error),
+}
+
+impl MailError {
+    pub fn is_disk_full(&self) -> bool {
+        match self {
+            MailError::File(error) => error.kind() == io::ErrorKind::StorageFull,
+            MailError::Database(error) => error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull),
+            _ => false,
+        }
+    }
 }
 
 /// Where a message is, and its state there.
@@ -52,6 +76,8 @@ pub struct Arrived {
     pub received: i64,
     /// Gmail's ids for the message and its conversation.
     pub gmail: Option<(u64, u64)>,
+    /// The folder's UIDVALIDITY, which the number in `place` belongs to.
+    pub uid_validity: Option<u32>,
     pub place: Place,
 }
 
@@ -59,14 +85,22 @@ pub struct Arrived {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OldAttachments {
     pub message: i64,
-    /// Folders, and the message's number in each.
-    pub places: Vec<(i64, u32)>,
+    pub places: Vec<ServerPlace>,
+}
+
+/// A number that a message has on the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerPlace {
+    pub folder: i64,
+    pub uid_validity: Option<u32>,
+    pub server_uid: u32,
 }
 
 /// Old enough, and with a copy on a server. A message that also waits to be sent there, such as a draft, is not in it.
 const REMOVABLE: &str = "account.kind != 'local'
     AND EXISTS (SELECT 1 FROM place WHERE place.message_id = message.id AND server_uid IS NOT NULL)
-    AND NOT EXISTS (SELECT 1 FROM place WHERE place.message_id = message.id AND server_uid IS NULL)";
+    AND NOT EXISTS (SELECT 1 FROM place WHERE place.message_id = message.id AND server_uid IS NULL)
+    AND NOT EXISTS (SELECT 1 FROM damaged WHERE damaged.message_id = message.id)";
 
 /// Starts from the attachments, because most messages have none.
 const HAS_FILES: &str =
@@ -78,46 +112,111 @@ const BY_MESSAGE_ID: &str =
     UNION SELECT * FROM (SELECT conversation_id FROM reference JOIN message ON message.id = reference.message_id
     WHERE reference.account_id = ?1 AND refers_to = ?2 LIMIT 1)";
 
-const PLACES: &str =
-    "SELECT folder_id, server_uid FROM place WHERE message_id = ?1 AND server_uid IS NOT NULL ORDER BY id";
+const PLACES: &str = "SELECT folder_id, uid_validity, server_uid FROM place CROSS JOIN folder ON folder.id = folder_id
+    WHERE message_id = ?1 AND server_uid IS NOT NULL ORDER BY place.id";
+
+/// Messages that wait to be found after a renumbering, and have the Message-ID or none, sender, date, size, and subject
+/// of this one. Without a Message-ID, also the time of arrival. The copy of a message from a mailing list has more
+/// headers, and so another size. With a Gmail id (?8), it can be in any folder, as long as it has no other Gmail id. One
+/// that waits in All Mail can arrive in any folder, because the account may have left Gmail.
+const RENUMBERED: &str = "SELECT message.id FROM message CROSS JOIN renumbered
+    ON renumbered.message_id = message.id AND (?8 OR renumbered.folder_id = ?1
+      OR EXISTS (SELECT 1 FROM folder WHERE folder.id = renumbered.folder_id AND role = 'all'))
+    WHERE message.account_id = ?2 AND message.message_id IS ?3 AND sender_address = ?4 AND sent IS ?5
+      AND size = ?6 AND subject = ?7 AND (?3 IS NOT NULL OR received = ?9) AND (NOT ?8 OR gmail_id IS NULL)
+    ORDER BY received = ?9 DESC, message.id";
 
 impl Store {
-    /// Stores a message with its attachments and its place, and finds its conversation. Returns its id. A message that is already
-    /// stored is not stored again, so a sync that was stopped can start over.
-    pub fn add_message(&mut self, message: &Parsed, arrived: Arrived) -> Result<i64, MailError> {
-        let kind: Option<String> = self
-            .db
-            .query_row("SELECT kind FROM account WHERE id = ?1", [arrived.account], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        if kind.ok_or(MailError::Unknown)? == "gmail" && arrived.gmail.is_none() {
+    /// Stores a message with its attachments, its place, and in Gmail its labels, and finds its conversation. Returns
+    /// its id. A message with a number on the server, or with a Gmail id, is not stored again, so a sync that was
+    /// stopped can start over. Without either, it is a new one each time, because nothing says that it is the same.
+    /// One that is marked as damaged gets its text again, and keeps its id, conversation, and history.
+    pub fn add_message(&mut self, message: &Parsed, arrived: Arrived, labels: &[String]) -> Result<i64, MailError> {
+        let gmail = syncing(&self.db, arrived.account)? == "gmail";
+        if gmail && arrived.gmail.is_none() {
             return Err(MailError::NoGmailId);
         }
-        if let Some(id) = self.known(arrived)? {
-            return Ok(id);
+        let place = arrived.place;
+        if place.server_uid.is_some() && numbered(&self.db, place.folder, arrived.uid_validity)? != arrived.account {
+            return Err(MailError::Unknown);
         }
+        let known = self.known(message, arrived)?;
+        let text_needed = match known {
+            Some((id, _)) => self.marked(id)?,
+            None => true,
+        };
         let folder = self.folder()?;
         // The files come first. If Heron stops before the database has them, they are leftovers, and nothing is missing.
         let (mut files, mut committing) = (vec![], false);
-        let result = write_all(&folder, &message.stored, &mut files).and_then(|()| {
+        let written = match text_needed {
+            true => write_all(&folder, &message.stored, &mut files),
+            false => Ok(()),
+        };
+        let result = written.and_then(|()| {
             let work = self.db.transaction()?;
-            let id = insert(&work, message, arrived, &files)?;
+            let mut old = vec![];
+            let id = match known {
+                Some((id, _)) => id,
+                None => insert(&work, message, arrived)?,
+            };
+            if text_needed {
+                old = insert_text(&work, id, message, &files)?;
+            }
+            if !matches!(known, Some((_, true))) {
+                insert_place(&work, id, arrived)?;
+            }
+            // One that was found without its Gmail id gets it now, and so does its conversation.
+            if let (Some(_), Some((gmail_id, thread))) = (known, arrived.gmail) {
+                work.execute(
+                    "UPDATE message SET gmail_id = ?2 WHERE id = ?1 AND gmail_id IS NULL",
+                    [id, gmail_id as i64],
+                )?;
+                work.execute(
+                    "UPDATE OR IGNORE conversation SET gmail_id = ?2
+                     WHERE id = (SELECT conversation_id FROM message WHERE id = ?1) AND gmail_id IS NULL",
+                    [id, thread as i64],
+                )?;
+            }
+            // All Mail, Spam, and Trash of Gmail say all about where a message is, so no old place counts any more.
+            let everywhere = gmail && keeps_labels(&work, place.folder)?;
+            work.execute(
+                "DELETE FROM renumbered WHERE message_id = ?2 AND (folder_id = ?1 OR ?3)",
+                params![place.folder, id, everywhere],
+            )?;
+            work.execute(
+                "DELETE FROM refused WHERE folder_id = ?1 AND server_uid = ?2",
+                params![place.folder, place.server_uid],
+            )?;
+            // Folders beside All Mail give no labels, so none from there takes away what All Mail said.
+            if gmail && (!labels.is_empty() || keeps_labels(&work, place.folder)?) {
+                set_labels(&work, arrived.account, id, labels)?;
+            }
+            intact(&work)?;
             committing = true;
             work.commit()?;
-            Ok(id)
+            Ok((id, old))
         });
-        // A commit that fails can still be in the log, and come back at the next start. Then the message needs its files.
-        if result.is_err() && !committing {
-            for (name, _) in files.iter().flatten() {
-                let _ = fs::remove_file(folder.join(name));
+        match result {
+            Ok((id, old)) => {
+                self.delete_files(old)?;
+                Ok(id)
+            }
+            Err(error) => {
+                // A commit that fails can still be in the log, and come back at the next start. Then the message needs
+                // its files, which `remove_leftovers` must not take before that.
+                self.unsure |= committing;
+                if !committing {
+                    for (name, _) in files.iter().flatten() {
+                        let _ = fs::remove_file(folder.join(name));
+                    }
+                }
+                Err(error)
             }
         }
-        result
     }
 
-    /// The id of a message that is already stored. If Gmail has it in one more place, the place is added.
-    fn known(&self, arrived: Arrived) -> Result<Option<i64>, MailError> {
+    /// The id of a message that is already stored, and whether it has this place.
+    fn known(&self, message: &Parsed, arrived: Arrived) -> Result<Option<(i64, bool)>, MailError> {
         let place = arrived.place;
         let here = "SELECT message_id FROM place WHERE account_id = ?1 AND folder_id = ?2 AND server_uid = ?3";
         let here = self
@@ -126,24 +225,88 @@ impl Store {
                 row.get(0)
             });
         if let Some(id) = here.optional()? {
-            return Ok(Some(id));
+            return Ok(Some((id, true)));
         }
-        let Some((gmail_id, _)) = arrived.gmail else {
+        if let Some((gmail_id, _)) = arrived.gmail {
+            // Without a number, a folder holds a message once.
+            let same = "SELECT id, ?3 IS NULL AND EXISTS (SELECT 1 FROM place
+                WHERE message_id = message.id AND folder_id = ?4 AND server_uid IS NULL)
+                FROM message WHERE account_id = ?1 AND gmail_id = ?2";
+            let same = self.db.query_row(
+                same,
+                params![arrived.account, gmail_id as i64, place.server_uid, place.folder],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            );
+            if let Some(found) = same.optional()? {
+                return Ok(Some(found));
+            }
+        }
+        if place.server_uid.is_none() {
             return Ok(None);
-        };
-        let same = "SELECT id FROM message WHERE account_id = ?1 AND gmail_id = ?2";
-        let same = self
-            .db
-            .query_row(same, [arrived.account, gmail_id as i64], |row| row.get(0));
-        let same = same.optional()?;
-        if let Some(id) = same {
-            insert_place(&self.db, id, arrived)?;
         }
-        Ok(same)
+        let waiting: Vec<i64> = self
+            .db
+            .prepare_cached(RENUMBERED)?
+            .query_map(
+                params![
+                    place.folder,
+                    arrived.account,
+                    message.message_id,
+                    message.sender_address,
+                    message.sent,
+                    size(&message.stored) as i64,
+                    message.subject,
+                    arrived.gmail.is_some(),
+                    arrived.received
+                ],
+                |row| row.get(0),
+            )?
+            .collect::<Result<_, _>>()?;
+        // Messages that are alike are taken one to one: one that is found no longer waits.
+        for id in waiting {
+            // The text of a damaged one cannot be compared, and this is how it comes back.
+            if self.marked(id)? || self.has_text(id, &message.stored)? {
+                return Ok(Some((id, false)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the stored message is this one, byte for byte apart from what is in its attachments.
+    // shortcut: attachments are compared by name, type, and size. Compare a digest of each when a server sends messages
+    // that differ only inside one.
+    fn has_text(&self, id: i64, new: &Stored) -> Result<bool, MailError> {
+        let old = self.load(id, None)?;
+        Ok(old.headers == new.headers
+            && old.parts.len() == new.parts.len()
+            && old.parts.iter().zip(&new.parts).all(|(old, new)| {
+                (old.parent, &old.headers, &old.after) == (new.parent, &new.headers, &new.after)
+                    && old.attachment == new.attachment
+                    && (new.attachment.is_some() || old.body == new.body)
+            }))
+    }
+
+    /// Whether the message waits for the server to send it again.
+    fn marked(&self, id: i64) -> rusqlite::Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM damaged WHERE message_id = ?1)";
+        self.db.query_row(sql, [id], |row| row.get(0))
+    }
+
+    /// Call this after the transaction that removed their rows. Their keys are gone, so nothing can read them any more.
+    pub(crate) fn delete_files(&self, files: Vec<String>) -> Result<(), MailError> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let folder = self.folder()?;
+        for file in files {
+            // If another program holds one, it is a leftover.
+            let _ = fs::remove_file(folder.join(file));
+        }
+        Ok(())
     }
 
     /// The folder with the attachments of this database. If a damaged database is set aside and a new one made, each keeps its own.
-    fn folder(&self) -> Result<PathBuf, MailError> {
+    pub(crate) fn folder(&self) -> Result<PathBuf, MailError> {
         let name = "SELECT value FROM setting WHERE key = 'attachment folder'";
         let name: String = self.db.query_row(name, [], |row| row.get(0))?;
         intact(&self.db)?;
@@ -163,12 +326,20 @@ impl Store {
 
     /// The decoded bytes of an attachment, which is the part at `position` in the message.
     pub fn attachment(&self, message: i64, position: usize) -> Result<Vec<u8>, MailError> {
+        self.readable(message)?;
+        blame(&self.db, message, self.decoded(message, position))
+    }
+
+    fn decoded(&self, message: i64, position: usize) -> Result<Vec<u8>, MailError> {
         let found = self
             .db
             .query_row(
-                "SELECT CASE position WHEN 0 THEN message.headers ELSE part.headers END, file, key
-                 FROM part JOIN attachment ON part_id = part.id JOIN message ON message.id = part.message_id
-                 WHERE part.message_id = ?1 AND position = ?2",
+                "SELECT CASE position WHEN 0 THEN head.headers ELSE part.headers END, file, key
+                 FROM message JOIN head ON head.message_id = message.id
+                 JOIN part ON part.message_id = message.id AND part.copy = head.copy
+                 JOIN attachment ON part_id = part.id
+                 WHERE message.id = ?1 AND position = ?2
+                   AND head.copy = (SELECT max(copy) FROM head WHERE message_id = ?1)",
                 params![message, position as i64],
                 |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -199,6 +370,22 @@ impl Store {
     /// message has moved since, or if this computer now has the only copy. Returns whether anything was removed.
     pub fn remove_attachments(&mut self, old: &OldAttachments) -> Result<bool, MailError> {
         let work = self.db.transaction()?;
+        let account = work
+            .query_row("SELECT account_id FROM message WHERE id = ?1", [old.message], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let Some(account) = account else {
+            return Ok(false);
+        };
+        syncing(&work, account)?;
+        for place in &old.places {
+            let sql = "SELECT uid_validity FROM folder WHERE id = ?1";
+            let now = work.query_row(sql, [place.folder], |row| row.get::<_, Option<u32>>(0));
+            if now.optional()?.is_some_and(|now| now != place.uid_validity) {
+                return Err(MailError::Renumbered);
+            }
+        }
         let still: bool = work.query_row(
             &format!(
                 "SELECT count(*) > 0 FROM message JOIN account ON account.id = message.account_id
@@ -235,7 +422,11 @@ impl Store {
     }
 
     /// Deletes the files of messages that are gone, and those of a message that was never finished. Returns how many.
+    /// Does nothing after a commit that failed, until the database is opened again.
     pub fn remove_leftovers(&mut self) -> Result<usize, MailError> {
+        if self.unsure {
+            return Ok(0);
+        }
         let entries = match fs::read_dir(self.folder()?) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
             entries => entries?,
@@ -260,17 +451,49 @@ impl Store {
         Ok(removed)
     }
 
-    fn load(&self, id: i64, files: Option<&Path>) -> Result<Stored, MailError> {
-        let headers = self
+    /// Fails before the text of a message is read, if it is known to be damaged, or if the database has to be opened
+    /// again.
+    fn readable(&self, id: i64) -> Result<(), MailError> {
+        intact(&self.db)?;
+        if self.marked(id)? {
+            return Err(MailError::MessageDamaged(id));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn headers(&self, id: i64) -> Result<Vec<u8>, MailError> {
+        self.readable(id)?;
+        let sql = "SELECT headers FROM head WHERE message_id = ?1 ORDER BY copy DESC LIMIT 1";
+        let found = self
             .db
-            .query_row("SELECT headers FROM message WHERE id = ?1", [id], |row| row.get(0))
+            .prepare_cached(sql)
+            .and_then(|mut read| read.query_row([id], |row| row.get(0)).optional());
+        let found = found.and_then(|headers: Option<Vec<u8>>| intact(&self.db).map(|()| headers));
+        blame(&self.db, id, found.map_err(MailError::from))?.ok_or(MailError::Unknown)
+    }
+
+    fn load(&self, id: i64, files: Option<&Path>) -> Result<Stored, MailError> {
+        self.readable(id)?;
+        blame(&self.db, id, self.pieces(id, files))
+    }
+
+    fn pieces(&self, id: i64, files: Option<&Path>) -> Result<Stored, MailError> {
+        // Only the newest copy is read, because an older one can be damaged.
+        let (copy, headers) = self
+            .db
+            .query_row(
+                "SELECT copy, head.headers FROM message JOIN head ON head.message_id = message.id
+                 WHERE message.id = ?1 ORDER BY copy DESC LIMIT 1",
+                [id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get(1)?)),
+            )
             .optional()?
             .ok_or(MailError::Unknown)?;
         let mut parts = self.db.prepare(
             "SELECT parent, headers, body, after, name, type, content_id, size, file, key
-             FROM part LEFT JOIN attachment ON part_id = part.id WHERE message_id = ?1 ORDER BY position",
+             FROM part LEFT JOIN attachment ON part_id = part.id WHERE message_id = ?1 AND copy = ?2 ORDER BY position",
         )?;
-        let mut rows = parts.query([id])?;
+        let mut rows = parts.query([id, copy])?;
         let mut stored = Stored { headers, parts: vec![] };
         while let Some(row) = rows.next()? {
             let name: Option<String> = row.get(4)?;
@@ -310,6 +533,43 @@ pub(crate) fn intact(db: &Connection) -> rusqlite::Result<()> {
     }
     let damaged = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
     Err(rusqlite::Error::SqliteFailure(damaged, None))
+}
+
+/// Names the message when reading or deleting its text found damage, so that it can be marked.
+fn blame<T>(db: &Connection, message: i64, result: Result<T, MailError>) -> Result<T, MailError> {
+    result.map_err(|error| match error {
+        MailError::Database(ref cause) if is_damage(cause) => MailError::MessageDamaged(message),
+        _ if intact(db).is_err() => MailError::MessageDamaged(message),
+        error => error,
+    })
+}
+
+/// Deletes a message, and adds the names of its files to `files`. The text of one that is marked as damaged is not
+/// touched.
+pub(crate) fn delete_message(work: &Connection, id: i64, files: &mut Vec<String>) -> Result<(), MailError> {
+    intact(work)?;
+    let done = delete_rows(work, id, files);
+    blame(work, id, done)
+}
+
+fn delete_rows(work: &Connection, id: i64, files: &mut Vec<String>) -> Result<(), MailError> {
+    files.extend(file_names(work, id)?);
+    // Also those of damaged parts, which stay.
+    work.prepare_cached(DELETE_ATTACHMENTS)?.execute([id])?;
+    work.prepare_cached("DELETE FROM message WHERE id = ?1")?
+        .execute([id])?;
+    Ok(intact(work)?)
+}
+
+const DELETE_ATTACHMENTS: &str = "DELETE FROM attachment WHERE part_id IN (SELECT id FROM part WHERE message_id = ?1)";
+
+/// The files of a message. The parts themselves are not read, only their index.
+fn file_names(db: &Connection, id: i64) -> rusqlite::Result<Vec<String>> {
+    db.prepare_cached(
+        "SELECT file FROM attachment WHERE part_id IN (SELECT id FROM part WHERE message_id = ?1) AND file IS NOT NULL",
+    )?
+    .query_map([id], |row| row.get(0))?
+    .collect()
 }
 
 /// The name of the file and its key, for each part that is an attachment.
@@ -365,7 +625,7 @@ fn read(folder: &Path, name: Option<String>, key: Option<Vec<u8>>) -> Result<Vec
     Ok(body.to_vec())
 }
 
-fn insert(work: &Transaction, message: &Parsed, arrived: Arrived, files: &Files) -> Result<i64, MailError> {
+fn insert(work: &Transaction, message: &Parsed, arrived: Arrived) -> Result<i64, MailError> {
     let gmail_id = arrived.gmail.map(|(_, conversation)| conversation);
     let account = Account {
         db: work,
@@ -381,13 +641,16 @@ fn insert(work: &Transaction, message: &Parsed, arrived: Arrived, files: &Files)
         }
         Placement::Existing(id) => id,
         Placement::Join { keep, others } => {
-            for other in others {
-                work.execute(
-                    "UPDATE message SET conversation_id = ?1, changed = unixepoch() WHERE conversation_id = ?2",
-                    [keep, other],
-                )?;
-                work.execute("DELETE FROM conversation WHERE id = ?1", [other])?;
-            }
+            listed_once(work, || {
+                for other in others {
+                    work.execute(
+                        "UPDATE message SET conversation_id = ?1, changed = unixepoch() WHERE conversation_id = ?2",
+                        [keep, other],
+                    )?;
+                    work.execute("DELETE FROM conversation WHERE id = ?1", [other])?;
+                }
+                Ok::<_, MailError>(())
+            })?;
             keep
         }
     };
@@ -395,16 +658,9 @@ fn insert(work: &Transaction, message: &Parsed, arrived: Arrived, files: &Files)
         "UPDATE conversation SET changed = unixepoch() WHERE id = ?1",
         [conversation],
     )?;
-    let size: usize = message.stored.headers.len()
-        + message
-            .stored
-            .parts
-            .iter()
-            .map(|part| part.headers.len() + part.body.as_ref().map_or(0, Vec::len) + part.after.len())
-            .sum::<usize>();
     work.execute(
-        "INSERT INTO message (account_id, conversation_id, gmail_id, message_id, received, sent, sender_name, sender_address, subject, preview, size, headers)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO message (account_id, conversation_id, gmail_id, message_id, received, sent, sender_name, sender_address, subject, preview, size, cut_off, headers)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, x'')",
         params![
             arrived.account,
             conversation,
@@ -416,8 +672,8 @@ fn insert(work: &Transaction, message: &Parsed, arrived: Arrived, files: &Files)
             message.sender_address,
             message.subject,
             message.preview,
-            size as i64,
-            message.stored.headers,
+            size(&message.stored) as i64,
+            message.cut_off,
         ],
     )?;
     let id = work.last_insert_rowid();
@@ -427,17 +683,49 @@ fn insert(work: &Transaction, message: &Parsed, arrived: Arrived, files: &Files)
             params![arrived.account, id, refers_to],
         )?;
     }
+    Ok(id)
+}
+
+fn size(message: &Stored) -> usize {
+    let parts = message.parts.iter();
+    let parts = parts.map(|part| part.headers.len() + part.body.as_ref().map_or(0, Vec::len) + part.after.len());
+    message.headers.len() + parts.sum::<usize>()
+}
+
+/// Stores the text of a new message, or of a damaged one again, beside the copy that cannot be read. Returns the files
+/// that the old copy had.
+fn insert_text(work: &Transaction, id: i64, message: &Parsed, files: &Files) -> Result<Vec<String>, MailError> {
+    // From the index alone.
+    let last = "SELECT max(copy) FROM head WHERE message_id = ?1";
+    let last: Option<i64> = work.query_row(last, [id], |row| row.get(0))?;
+    let copy = last.map_or(0, |last| last + 1);
+    let mut old = vec![];
+    if last.is_some() {
+        old = file_names(work, id)?;
+        work.execute(DELETE_ATTACHMENTS, [id])?;
+        work.execute(
+            "UPDATE message SET size = ?2, cut_off = ?3, changed = unixepoch() WHERE id = ?1",
+            params![id, size(&message.stored) as i64, message.cut_off],
+        )?;
+        work.execute("DELETE FROM damaged WHERE message_id = ?1", [id])?;
+    }
+    work.execute(
+        "INSERT INTO head VALUES (?1, ?2, ?3)",
+        params![id, copy, message.stored.headers],
+    )?;
     for (position, (part, file)) in message.stored.parts.iter().zip(files).enumerate() {
         let body = part.body.as_ref().filter(|_| part.attachment.is_none());
         work.execute(
-            "INSERT INTO part (message_id, position, parent, headers, body, after) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO part (message_id, position, parent, headers, body, after, copy)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 id,
                 position as i64,
                 part.parent.map(|parent| parent as i64),
                 part.headers,
                 body,
-                part.after
+                part.after,
+                copy
             ],
         )?;
         if let Some(about) = &part.attachment {
@@ -455,8 +743,13 @@ fn insert(work: &Transaction, message: &Parsed, arrived: Arrived, files: &Files)
             )?;
         }
     }
-    insert_place(work, id, arrived)?;
-    Ok(id)
+    Ok(old)
+}
+
+/// Whether a message from the folder comes with all its labels, as those of Gmail do that has All Mail.
+fn keeps_labels(db: &Connection, folder: i64) -> rusqlite::Result<bool> {
+    let sql = "SELECT coalesce(role, '') IN ('all', 'spam', 'trash') FROM folder WHERE id = ?1";
+    db.query_row(sql, [folder], |row| row.get(0))
 }
 
 fn insert_place(db: &Connection, message: i64, arrived: Arrived) -> rusqlite::Result<()> {
@@ -478,9 +771,15 @@ fn insert_place(db: &Connection, message: i64, arrived: Arrived) -> rusqlite::Re
     Ok(())
 }
 
-fn places(db: &Connection, message: i64) -> rusqlite::Result<Vec<(i64, u32)>> {
+pub(crate) fn places(db: &Connection, message: i64) -> rusqlite::Result<Vec<ServerPlace>> {
     db.prepare_cached(PLACES)?
-        .query_map([message], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map([message], |row| {
+            Ok(ServerPlace {
+                folder: row.get(0)?,
+                uid_validity: row.get(1)?,
+                server_uid: row.get(2)?,
+            })
+        })?
         .collect()
 }
 
@@ -554,24 +853,33 @@ mod tests {
             account,
             received,
             gmail: (account == 2).then_some((received as u64, u64::MAX)),
+            uid_validity: None,
             place,
         }
     }
 
     fn add(store: &mut Store, account: i64, raw: &[u8], received: i64) -> i64 {
-        store.add_message(&parse(raw), arrived(account, received)).unwrap()
+        store.add_message(&parse(raw), arrived(account, received), &[]).unwrap()
     }
 
     /// The same, and on the server.
     fn add_at(store: &mut Store, account: i64, raw: &[u8], received: i64, server_uid: u32) -> i64 {
         let mut arrived = arrived(account, received);
         arrived.place.server_uid = Some(server_uid);
-        store.add_message(&parse(raw), arrived).unwrap()
+        store.add_message(&parse(raw), arrived, &[]).unwrap()
     }
 
     fn put(store: &Store, account: i64, message: i64, server_uid: Option<u32>) {
         let sql = "INSERT INTO place (account_id, folder_id, server_uid, message_id, received, seen, flagged, answered) VALUES (?1, ?1, ?2, ?3, 0, 0, 0, 0)";
         store.db.execute(sql, params![account, server_uid, message]).unwrap();
+    }
+
+    fn at(folder: i64, server_uid: u32) -> ServerPlace {
+        ServerPlace {
+            folder,
+            uid_validity: None,
+            server_uid,
+        }
     }
 
     fn conversation(store: &Store, message: i64) -> i64 {
@@ -673,7 +981,7 @@ mod tests {
             ..arrived(2, 7)
         };
         assert!(matches!(
-            store.add_message(&parse(b""), without_id),
+            store.add_message(&parse(b""), without_id, &[]),
             Err(MailError::NoGmailId)
         ));
     }
@@ -701,7 +1009,7 @@ mod tests {
         let found = store.old_attachments(now - 90 * DAY).unwrap();
         let expected = OldAttachments {
             message: on_server,
-            places: vec![(1, 5)],
+            places: vec![at(1, 5)],
         };
         assert_eq!(found, std::slice::from_ref(&expected));
         // Even when asked, the only copy is never removed.
@@ -739,11 +1047,14 @@ mod tests {
         let mut wrong = arrived(1, 1);
         wrong.place.folder = 2;
         assert!(matches!(
-            store.add_message(&message, wrong),
+            store.add_message(&message, wrong, &[]),
             Err(MailError::Database(_))
         ));
         let unknown = Arrived { account: 9, ..wrong };
-        assert!(matches!(store.add_message(&message, unknown), Err(MailError::Unknown)));
+        assert!(matches!(
+            store.add_message(&message, unknown, &[]),
+            Err(MailError::Unknown)
+        ));
         let count = "SELECT (SELECT count(*) FROM message) + (SELECT count(*) FROM conversation)";
         let count: i64 = store.db.query_row(count, [], |row| row.get(0)).unwrap();
         assert_eq!((files(&store).len(), count), (0, 0));
@@ -751,7 +1062,15 @@ mod tests {
 
     #[test]
     fn a_commit_that_fails_keeps_the_files() {
-        let (_dir, mut store) = store();
+        let (dir, keys) = (tempfile::tempdir().unwrap(), MemoryKeys::default());
+        let mut store = Store::open(dir.path(), &keys).unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO account (id, position, name, address, kind, servers) VALUES (1, 1, 'Studio', 'sam@example.com', 'imap', '{}');
+                 INSERT INTO folder (id, account_id, path, role) VALUES (1, 1, 'INBOX', 'inbox');",
+            )
+            .unwrap();
         // A check that SQLite makes only at the commit.
         store
             .db
@@ -763,11 +1082,15 @@ mod tests {
             .unwrap();
         let message = parse(&with_pdf("a", ""));
         assert!(matches!(
-            store.add_message(&message, arrived(1, 1)),
+            store.add_message(&message, arrived(1, 1), &[]),
             Err(MailError::Database(_))
         ));
         assert_eq!(files(&store).len(), 1);
-        // The log did not bring it back, so the file is a leftover.
+        // The log could still bring it back, so nothing is a leftover yet.
+        assert_eq!(store.remove_leftovers().unwrap(), 0);
+        assert_eq!(files(&store).len(), 1);
+        // Opened again, and it did not come back.
+        store.reopen(&keys).unwrap();
         assert_eq!(store.remove_leftovers().unwrap(), 1);
     }
 
@@ -794,7 +1117,7 @@ mod tests {
         let store = Store::open(dir.path(), &keys).unwrap();
         let result = store.original(id);
         assert!(
-            matches!(&result, Err(MailError::Database(error)) if crate::is_damage(error)),
+            matches!(result, Err(MailError::MessageDamaged(found)) if found == id),
             "{:?}",
             result.map(|bytes| bytes.len())
         );
@@ -821,10 +1144,22 @@ mod tests {
             ..trash.place
         };
         for _ in 0..2 {
-            assert_eq!(store.add_message(&parse(&raw), trash).unwrap(), gmail);
+            assert_eq!(store.add_message(&parse(&raw), trash, &[]).unwrap(), gmail);
         }
-        assert_eq!(places(&store.db, gmail).unwrap(), [(2, 5), (4, 9)]);
+        assert_eq!(places(&store.db, gmail).unwrap(), [at(2, 5), at(4, 9)]);
         assert_eq!(files(&store).len(), 3);
+    }
+
+    #[test]
+    fn a_message_without_a_number_has_one_place_in_a_folder_only_with_a_gmail_id() {
+        let (_dir, mut store) = store();
+        let raw = with_pdf("a", "");
+        let gmail = add(&mut store, 2, &raw, 1);
+        assert_eq!(add(&mut store, 2, &raw, 1), gmail);
+        assert_ne!(add(&mut store, 1, &raw, 1), add(&mut store, 1, &raw, 1));
+        let sql = "SELECT count(*) FROM place WHERE message_id = ?1";
+        let count: i64 = store.db.query_row(sql, [gmail], |row| row.get(0)).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]
@@ -900,7 +1235,7 @@ mod tests {
                 flagged: state[1],
                 answered: state[2],
             };
-            let id = store.add_message(&parse(raw.as_bytes()), about).unwrap();
+            let id = store.add_message(&parse(raw.as_bytes()), about, &[]).unwrap();
             let found = store.db.query_row(
                 "SELECT json_array(message.message_id, message.received, place.received, sent, sender_name, sender_address, subject, preview, size, seen, flagged, answered)
                  FROM message JOIN place ON place.message_id = message.id WHERE message.id = ?1",

@@ -13,6 +13,7 @@ const app = vi.hoisted(() => ({
   quit: vi.fn(),
 }));
 vi.mock('../native', () => ({
+  accounts: null,
   startup: null,
   frames: null,
   quit: app.quit,
@@ -221,6 +222,25 @@ it('says that a build cannot update itself', async () => {
   say({ is: 'unable' });
   await ask();
   await barSays('This build of Heron does not update itself.');
+});
+
+it('says that Heron looks for updates only where it does', async () => {
+  const about = async () => {
+    await page.getByRole('button', { name: 'Help', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'About Heron' }).click();
+    const words = document.querySelector('dialog')!.textContent;
+    await page.getByRole('dialog').getByRole('button', { name: 'Close' }).click();
+    return words;
+  };
+  say({ is: 'unable' });
+  await settle();
+  expect(await about()).not.toContain('looks for updates');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await expect.element(page.getByRole('main').getByText('This build of Heron does not update itself.')).toBeVisible();
+  expect(page.getByRole('main').element().textContent).not.toContain('releases on GitHub');
+  say({ is: 'newest' });
+  await vi.waitFor(() => expect(page.getByRole('main').element().textContent).toContain('releases on GitHub'));
+  expect(await about()).toContain('looks for updates');
 });
 
 it('passes the choice in Settings on, and shows there how it went', async () => {

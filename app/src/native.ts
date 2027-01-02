@@ -1,4 +1,6 @@
 // What the app asks of its own window. In a plain browser, as in tests, there is no window to ask.
+import type { Accounts } from './accounts/source';
+import { realMail, type MailSource } from './mail/source';
 import type { Frames, LinkQuestion } from './reading/frames';
 import type { Mode } from './settings/settings';
 import type { Progress, Updates } from './updates/updates';
@@ -12,14 +14,15 @@ const invoke = async <T>(command: string, values: Record<string, unknown>): Prom
 const hear = async <T>(name: string, heard: (value: T) => void) => (await import('@tauri-apps/api/event')).listen<T>(name, (event) => heard(event.payload));
 
 /** The same, and returns how to stop at once. */
-function onEvent<T>(name: string, heard: (value: T) => void): () => void {
+function onEvent<T>(name: string, heard: (value: T) => void, listening?: () => void): () => void {
   const stop = hear(name, heard);
+  if (listening) void stop.then(listening);
   return () => void stop.then((end) => end());
 }
 
 export const frames: Frames | null = inApp
   ? {
-      show: (raw, look, pictures) => invoke('show_message', { raw, look, pictures }),
+      show: (message, look, pictures) => invoke('show_message', { ...(typeof message === 'string' ? { raw: message } : message), look, pictures }),
       hide: (id) => void invoke('hide_message', { id }),
       open: (address) => void invoke('open_link', { address }),
       onQuestion: (ask) => onEvent<LinkQuestion>('link', ask),
@@ -40,7 +43,10 @@ export const updates: Updates | null = inApp
 export type Stored =
   | { is: 'ready' }
   | { is: 'unreadable' | 'keyMissing' | 'keyDamaged' | 'inUse' | 'newer' }
-  | { is: 'aside'; folders: string[] }
+  /** Windows did not let Heron use its key, or the disk did not let it read the database. */
+  | { is: 'keyRefused' | 'diskUnreadable' }
+  /** `copies` are in those folders, and Heron can still read them. With `older`, Heron went back to a copy from before an upgrade. */
+  | { is: 'aside'; folders: string[]; copies: string[]; older: boolean }
   | { is: 'failed'; reason: string };
 
 export const storage = inApp
@@ -50,6 +56,8 @@ export const storage = inApp
       startAgain: (shown: 'unreadable' | 'keyMissing') => invoke<Stored>('start_again', { shown }),
       showAside: () => invoke<void>('show_aside', {}),
       asideTold: () => invoke<void>('aside_told', {}),
+      /** Calls back when a later read finds that the stored mail can no longer be read. Returns how to stop. */
+      onDamage: (tell: (stored: Stored) => void) => onEvent<Stored>('storage', tell),
     }
   : null;
 
@@ -60,6 +68,30 @@ export const startup = inApp
       set: (on: boolean) => invoke<void>('set_start_with_windows', { on }),
     }
   : null;
+
+export const accounts: Accounts | null = inApp
+  ? {
+      list: () => invoke('list_accounts', {}),
+      details: (id) => invoke('account_details', { id }),
+      findServers: (address) => invoke('find_servers', { address }),
+      check: (signIn) => invoke('check_sign_in', { signIn }),
+      hasGoogleClient: () => invoke('has_google_client', {}),
+      readGoogleClient: (text) => invoke('read_google_client', { text }),
+      googleSignIn: (address, signal) => {
+        signal.addEventListener('abort', () => void invoke('stop_google_sign_in', {}), { once: true });
+        return invoke('google_sign_in', { address });
+      },
+      add: (account) => invoke('add_account', { account }),
+      edit: (id, change) => invoke('edit_account', { id, change }),
+      remove: async (id, onProgress) => {
+        const { Channel } = await import('@tauri-apps/api/core');
+        const progress = new Channel<[number, number]>(([done, total]) => onProgress(done, total));
+        await invoke('remove_account', { id, progress });
+      },
+    }
+  : null;
+
+export const mail: MailSource | null = inApp ? realMail(invoke, onEvent) : null;
 
 /** Stops Heron. Closing the window only hides it. */
 export const quit = inApp ? () => void invoke('quit', {}) : null;

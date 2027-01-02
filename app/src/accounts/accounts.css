@@ -1,0 +1,102 @@
+/* What the dialog, button, and setting rules do not have. */
+.account-dialog {
+  width: min(480px, 100vw - 2 * var(--space-2));
+}
+.account-dialog form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.account-dialog :is(h2, p, .dialog-body) {
+  overflow-wrap: anywhere;
+}
+.account-dialog .dialog-body {
+  /* Room for the focus rings, also after scrolling to a field. */
+  padding: var(--space-1);
+  scroll-padding: var(--space-1);
+  font-size: var(--t-body);
+}
+.account-field {
+  display: grid;
+  gap: var(--space-1);
+  margin-bottom: var(--space-3);
+}
+.account-field label,
+.account-server legend {
+  font-weight: 600;
+}
+.account-field :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  min-height: var(--control-h);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  color: var(--text);
+  font: inherit;
+}
+.account-field input[type='file'] {
+  padding: var(--space-1);
+}
+.account-field [aria-invalid='true'] {
+  border-color: var(--bad);
+}
+.account-error,
+.account-failure {
+  color: var(--bad);
+}
+/* Stronger than the muted text of a setting. */
+.setting .account-failure p {
+  color: var(--bad);
+}
+.account-dialog .account-error {
+  margin: 0;
+}
+.account-server {
+  min-width: 0;
+  margin: 0 0 var(--space-3);
+  padding: 0;
+  border: 0;
+}
+.account-server legend {
+  margin-bottom: var(--space-2);
+  padding: 0;
+}
+.account-dialog progress {
+  width: 100%;
+  accent-color: var(--accent);
+}
+.btn.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.btn.primary:hover:not([aria-disabled='true']) {
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+}
+.btn.primary[aria-disabled='true'] {
+  border-color: var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+}
+/* The rule for every unavailable control is weaker than the one above. */
+@media (forced-colors: active) {
+  .btn.primary[aria-disabled='true'] {
+    border-color: GrayText;
+    color: GrayText;
+  }
+}
+.account-add {
+  margin-bottom: var(--space-4);
+}
+.account-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.setting .setting-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

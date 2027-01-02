@@ -26,11 +26,15 @@ import './settings.css';
 type Props = {
   settings: Settings;
   accounts: Account[];
+  /** Whether the mail is real, which has no tabs and no sample size yet. */
+  real: boolean;
   marks: AccountMarks;
   tabNames: Record<Tab, string>;
   updates: UpdateState | null;
   onChange(change: Partial<Settings>): void;
   onClose(): void;
+  /** Opens the page of the accounts. `null` where there is no app to hold them. */
+  onAccounts: (() => void) | null;
   /** The setting to go to, when the page was opened to find one. */
   goTo: { row: RowId } | null;
 };
@@ -43,7 +47,7 @@ type Row = { id: RowId; /** More words that find it. */ words?: string; control:
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-export function SettingsPage({ settings, accounts, marks, tabNames, updates, onChange, onClose, goTo }: Props) {
+export function SettingsPage({ settings, real, accounts, marks, tabNames, updates, onChange, onClose, onAccounts, goTo }: Props) {
   const [query, setQuery] = useState('');
   const [asking, setAsking] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -133,6 +137,18 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
     {
       name: 'Mail',
       rows: [
+        ...(onAccounts
+          ? [
+              {
+                id: 'manage' as const,
+                control: (
+                  <button type="button" className="btn" onClick={onAccounts}>
+                    Manage accounts
+                  </button>
+                ),
+              },
+            ]
+          : []),
         {
           id: 'accounts',
           words: accounts.map((account) => account.name).join(' '),
@@ -254,7 +270,8 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
 
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const matches = (row: Row) => words.every((word) => `${Object.values(ROWS[row.id]).join(' ')} ${row.words ?? ''}`.toLowerCase().includes(word));
-  const shown = groups.map((group) => ({ ...group, rows: group.rows.filter(matches) })).filter((group) => group.rows.length);
+  const applies = (row: Row) => !real || (row.id !== 'hiddenTabs' && row.id !== 'sampleSize');
+  const shown = groups.map((group) => ({ ...group, rows: group.rows.filter((row) => applies(row) && matches(row)) })).filter((group) => group.rows.length);
 
   return (
     <main ref={page} className="settings" aria-label="Settings">
@@ -278,9 +295,11 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
           <section key={group.name} aria-label={group.name}>
             <h2>{group.name}</h2>
             {group.rows.map((row) => {
-              const { title, about } = ROWS[row.id];
-              // Windows holds this one, so it has no default to go back to.
-              const id = row.id === 'startup' ? null : row.id;
+              const { title } = ROWS[row.id];
+              // A build that does not update itself gets nothing from GitHub.
+              const about = row.id === 'updates' && !updates?.works ? 'Heron never restarts by itself.' : ROWS[row.id].about;
+              // Windows and the mail database hold these, so they have no default to go back to.
+              const id = row.id === 'startup' || row.id === 'manage' ? null : row.id;
               const changed = id !== null && !same(settings[id], DEFAULT_SETTINGS[id]);
               return (
                 <div
@@ -333,8 +352,8 @@ export function SettingsPage({ settings, accounts, marks, tabNames, updates, onC
                 type="button"
                 className="btn"
                 onClick={() => {
-                  const { trayExplained, startupOffered, closedAccounts } = settings;
-                  onChange({ ...DEFAULT_SETTINGS, trayExplained, startupOffered, closedAccounts });
+                  const { trayExplained, startupOffered, readNoticeSeen, closedAccounts } = settings;
+                  onChange({ ...DEFAULT_SETTINGS, trayExplained, startupOffered, readNoticeSeen, closedAccounts });
                   ask(false);
                 }}
               >

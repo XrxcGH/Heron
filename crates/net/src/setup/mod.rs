@@ -2,7 +2,7 @@
 //!
 //! Every lookup sends only the domain. The person sees the servers before a password goes to them.
 
-mod check;
+pub(crate) mod check;
 mod known;
 mod published;
 
@@ -14,6 +14,7 @@ use hickory_resolver::{
     proto::rr::{RData, RecordType},
     TokioResolver,
 };
+use serde::{Deserialize, Serialize};
 use std::{future::Future, net::IpAddr, pin::pin, time::Duration};
 use tokio::{
     join, select,
@@ -27,7 +28,8 @@ const LONGEST: Duration = Duration::from_secs(8);
 /// For everything together. The last `LONGEST` of it is for the usual names, so they always get their turn.
 const LONGEST_SEARCH: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Security {
     Tls,
     /// The connection starts without encryption, and nothing is said before that has changed.
@@ -35,7 +37,8 @@ pub enum Security {
 }
 
 /// The name that the server expects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Login {
     /// The whole address.
     Address,
@@ -45,7 +48,8 @@ pub enum Login {
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Server {
     pub host: String,
     pub port: u16,
@@ -53,7 +57,8 @@ pub struct Server {
     pub login: Login,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum SignIn {
     Password,
     /// A password for one app, which the person makes on the site of the provider.
@@ -66,7 +71,8 @@ pub enum SignIn {
     Browser,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Servers {
     pub imap: Server,
     pub smtp: Server,
@@ -125,7 +131,8 @@ impl Half {
 }
 
 /// Where the settings come from, in the order in which Heron looks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Source {
     Known,
     Published,
@@ -134,7 +141,8 @@ pub enum Source {
     Guessed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Found {
     /// Missing if only the other one was found. Then the person has to type it.
     pub imap: Option<Server>,
@@ -357,6 +365,10 @@ impl<L: Lookup> Search<'_, L> {
 
     /// The settings of the company that receives the mail of a domain.
     async fn mail_provider(&mut self, domain: &str) -> bool {
+        // What the MX host leads to must not take the place of a server that was published over a verified connection.
+        if self.source.is_some() && !self.confirm {
+            return false;
+        }
         let hosts = within(self.until, self.lookup.mail_hosts(format!("{domain}."))).await;
         let Some(host) = hosts.first().and_then(|host| host_name(host)) else {
             return false;
@@ -1072,6 +1084,30 @@ mod tests {
                 (both(&found), found.source, found.confirm),
                 (expected, source, confirm),
                 "{pages:?} {listed:?} {servers:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_mail_host_does_not_replace_a_published_server() {
+        let imap = half("incomingServer", "imap", "a.example.net", "password-cleartext");
+        for mx in ["aspmx.l.google.com.", "mx1.gmail.com.", "mx1.provider.example."] {
+            let made = Made {
+                pages: HashMap::from([
+                    (OWN.to_string(), imap.clone()),
+                    (
+                        "https://autoconfig.thunderbird.net/v1.1/provider.example".to_string(),
+                        page("gmail.com"),
+                    ),
+                ]),
+                mail_hosts: HashMap::from([("example.org.".to_string(), vec![mx.to_string()])]),
+                ..Made::default()
+            };
+            let found = find("ana@example.org", &made).await.remove(0);
+            assert_eq!(
+                (both(&found), found.source, found.confirm),
+                (["a.example.net", ""], Source::Published, false),
+                "{mx}"
             );
         }
     }

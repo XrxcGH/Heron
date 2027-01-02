@@ -112,21 +112,22 @@ let step = 'start the app';
 const FIRST_START = 600;
 // A test that hangs has failed.
 const deadline = setTimeout(() => {
-  console.error(`Stopped after three minutes, at: ${step}.`);
+  console.error(`Stopped after four minutes, at: ${step}.`);
   heron.kill();
   process.exit(1);
-}, 180_000);
+}, 240_000);
 try {
   browser = await until('the app', () => chromium.connectOverCDP(`http://127.0.0.1:${debugPort}`).catch(() => null), FIRST_START);
   const page = await until('the window', () => browser.contexts()[0]?.pages().find((p) => p.url().startsWith('http://tauri.localhost')), FIRST_START);
   page.setDefaultTimeout(10_000);
   const faults = [];
   page.on('pageerror', (error) => faults.push(error.stack ?? String(error)));
-  await page.getByRole('option').first().waitFor({ timeout: 60_000 });
+  const missing = page.getByRole('dialog', { name: 'The key to your stored mail is missing' });
+  await missing.waitFor({ timeout: 60_000 });
 
   step = 'set damaged mail aside';
-  const missing = page.getByRole('dialog', { name: 'The key to your stored mail is missing' });
-  await missing.waitFor();
+  // Nothing is known about the accounts, so there is no sample mail that could pass for the person's own.
+  assert.equal(await page.getByRole('option').count(), 0, 'sample mail shows although the accounts cannot be read');
   assert.deepEqual(readFileSync(join(mail, 'heron.db')), damaged, 'the damaged mail moved before the person chose that');
   await missing.getByRole('button', { name: 'Set aside and start again' }).click();
   const moved = page.getByRole('dialog', { name: 'Your old mail was set aside' });
@@ -135,6 +136,7 @@ try {
   assert.ok(existsSync(join(mail, 'heron.db')), 'there is no new database');
   await moved.getByRole('button', { name: 'Continue' }).click();
   await moved.waitFor({ state: 'detached' });
+  await page.getByRole('option').first().waitFor();
 
   step = 'start with Windows';
   const offer = page.getByRole('dialog', { name: 'Start Heron with Windows?' });
@@ -147,6 +149,33 @@ try {
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await page.getByRole('radiogroup', { name: 'Start with Windows' }).getByRole('radio', { name: 'Off' }).click();
   await until('Windows to forget Heron', () => startsWithWindows().status !== 0);
+
+  step = 'add and remove an account';
+  /** Whether Windows keeps a password for an account of this test. */
+  const keepsSignIn = () => spawnSync('cmdkey', ['/list'], { encoding: 'utf8' }).stdout.includes('Heron test: Sign-in ');
+  // The status bar has a button with this name too, as soon as the made-up server cannot be reached.
+  const manage = page.getByRole('main', { name: 'Settings' }).getByRole('button', { name: 'Manage accounts' });
+  await manage.click();
+  await page.getByText('No accounts yet.').waitFor();
+  assert.ok(!keepsSignIn(), 'Windows has a password from an earlier test');
+  // Without the page, which would ask a server first.
+  await page.evaluate(() => {
+    const server = (host, port) => ({ host, port, security: 'tls', login: 'address' });
+    const signIn = { servers: { imap: server('imap.example.com', 993), smtp: server('smtp.example.com', 465) }, reading: 'ana@example.com', sending: 'ana@example.com', password: 'made-up', appPassword: false };
+    return window.__TAURI_INTERNALS__.invoke('add_account', { account: { name: 'Studio', address: 'ana@example.com', with: 'password', signIn } });
+  });
+  assert.ok(keepsSignIn(), 'Windows does not have the password');
+  await page.getByRole('button', { name: 'Back to settings' }).click();
+  await manage.click();
+  await page.getByRole('button', { name: 'Edit Studio' }).click();
+  await page.getByRole('dialog').getByLabel('Server').first().waitFor();
+  assert.equal(await page.getByRole('dialog').getByLabel('Server').first().inputValue(), 'imap.example.com');
+  await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
+  await page.getByRole('button', { name: 'Remove Studio' }).click();
+  await page.getByRole('button', { name: 'Remove account' }).click();
+  await page.getByText('No accounts yet.').waitFor();
+  assert.ok(!keepsSignIn(), 'Windows still has the password');
+  await page.getByRole('button', { name: 'Back to settings' }).click();
   await page.getByRole('button', { name: 'Back to mail' }).click();
 
   step = 'read how WebView2 was started';
@@ -206,6 +235,8 @@ try {
       window.ipc.postMessage(JSON.stringify({ cmd: 'show_message', callback: 1, error: 2, payload: show, options: {} }));
       return Promise.reject(new Error('checked below'));
     });
+    await attempt('invoke for an attachment', () => window.__TAURI_INTERNALS__.invoke('open_attachment', { uid: '1', position: 1, sure: true, download: false }));
+    await attempt('invoke for the source', () => window.__TAURI_INTERNALS__.invoke('message_source', { uid: '1' }));
     await attempt('fetch', () => fetch(`${at}/fetch`).then((r) => r.text()));
     await attempt('beacon', () => (navigator.sendBeacon(`${at}/beacon`) ? Promise.reject(new Error('only queued')) : 'no'));
     await attempt('socket', () => new Promise((done, fail) => Object.assign(new WebSocket(at.replace('http', 'ws')), { onopen: done, onerror: () => fail(new Error('closed')) })));
@@ -235,6 +266,15 @@ try {
   // An address that no message holds opens nothing, but the page must be allowed to ask. Without that, no link would open after a question.
   await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('open_link', { address: 'https://nowhere.example.net/' }));
   assert.ok(page.url().startsWith('http://tauri.localhost'), 'the message changed the page of the app');
+  // The page itself may ask for attachments and sources. A message that is not there gives an empty refusal, and not one of Tauri's.
+  const refused = await page.evaluate(() =>
+    Promise.all(
+      [['open_attachment', { uid: 'none', position: 0, sure: false, download: false }], ['save_attachment', { uid: 'none', position: 0 }], ['message_source', { uid: 'none' }]].map(([command, values]) =>
+        window.__TAURI_INTERNALS__.invoke(command, values).then(() => 'answered', (error) => String(error)),
+      ),
+    ),
+  );
+  assert.deepEqual(refused, ['null', 'null', 'null']);
 
   step = 'use the links';
   // Links: a question for a misleading one and for a mail address, by click, middle button, and keyboard, and never a window.
@@ -295,6 +335,7 @@ try {
       [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
       [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int length);
       [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+      [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
       [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr a, IntPtr b);'
       [void][Test.Win]::EnumWindows({ param($window) $process = 0; $title = New-Object Text.StringBuilder 99
         [void][Test.Win]::GetWindowThreadProcessId($window, [ref]$process); [void][Test.Win]::GetWindowText($window, $title, 99)
@@ -359,6 +400,25 @@ try {
   await until('the window to hide', () => !shows());
   assert.equal(await words(), false, 'Heron said twice that it keeps running');
   await startAgain();
+  step = 'close a maximized window that is minimized';
+  // In the folder of the test, so that the window of the person's own Heron stays where it is.
+  const savedMaximized = () => {
+    try {
+      return JSON.parse(readFileSync(join(mail, '.window-state.json'), 'utf8')).main.maximized;
+    } catch {
+      return undefined;
+    }
+  };
+  send(0x112, 0xf030);
+  await until('the maximized window to be saved', () => savedMaximized() === true);
+  send(0x112, 0xf020);
+  await until('the window to be minimized', () => theWindow('[Console]::WriteLine([Test.Win]::IsIconic($window))') === 'True');
+  close();
+  await until('the window to hide', () => !shows());
+  assert.equal(savedMaximized(), true, 'a minimized window was saved as not maximized');
+  await startAgain();
+  send(0x112, 0xf120);
+  await until('the restored window to be saved', () => savedMaximized() === false);
   step = 'close the window while the page is busy';
   await ask(() => {
     localStorage.setItem('heron.settings', JSON.stringify({ trayExplained: false, startupOffered: true }));

@@ -41,6 +41,8 @@ export type Settings = {
   trayExplained: boolean;
   /** Whether the person answered the offer to start Heron with Windows. Windows itself knows the answer. */
   startupOffered: boolean;
+  /** Whether Heron said that opening real mail does not mark it read. Not a row in Settings. */
+  readNoticeSeen: boolean;
   /** The ids of the accounts whose folders are put away. Not a row in Settings. */
   closedAccounts: string[];
 };
@@ -61,6 +63,7 @@ export const DEFAULT_SETTINGS: Settings = {
   sampleSize: 2_000,
   trayExplained: false,
   startupOffered: false,
+  readNoticeSeen: false,
   closedAccounts: [],
 };
 
@@ -111,25 +114,53 @@ export function parseSettings(raw: string | null): Settings {
     sampleSize: oneOf(SAMPLE_SIZES, v.sampleSize, d.sampleSize),
     trayExplained: v.trayExplained === true,
     startupOffered: v.startupOffered === true,
+    readNoticeSeen: v.readNoticeSeen === true,
     closedAccounts: Array.isArray(v.closedAccounts) ? v.closedAccounts.filter((id) => typeof id === 'string') : d.closedAccounts,
   };
 }
 
-export function loadSettings(): Settings {
-  return parseSettings(localStorage.getItem(KEY));
+/** `null` if nothing is stored, and `undefined` if the storage cannot be read. */
+function read(): string | null | undefined {
+  try {
+    return localStorage.getItem(KEY);
+  } catch {
+    return undefined;
+  }
 }
 
-/** Stores only what changed, so what another window or a newer version stored is kept. */
+export function loadSettings(): Settings {
+  return parseSettings(read() ?? null);
+}
+
+/** What `after` has that `before` did not. A part that was removed is `undefined`, which is not stored. */
+function changes(before: object, after: object): Fields {
+  const [old, now] = [before as Fields, after as Fields];
+  return Object.fromEntries(Object.keys({ ...old, ...now }).filter((key) => now[key] !== old[key]).map((key) => [key, now[key]]));
+}
+
+/**
+ * Stores only what changed, so what another window or a newer version stored is kept, also inside the list, the layout,
+ * and the looks of the accounts. A failure is left alone, and the choice then lasts until Heron stops.
+ */
 export function saveSettings(before: Settings, after: Settings): void {
-  const changed = (Object.keys(after) as (keyof Settings)[]).filter((key) => after[key] !== before[key]);
-  if (!changed.length) return;
-  let stored: Fields = {};
+  const changed = changes(before, after);
+  if (!Object.keys(changed).length) return;
   try {
-    stored = fields(JSON.parse(localStorage.getItem(KEY) ?? ''));
+    // Outside the inner `try`: after a failed read, a write would erase everything else.
+    const raw = localStorage.getItem(KEY);
+    let stored: Fields = {};
+    try {
+      stored = fields(JSON.parse(raw ?? ''));
+    } catch {
+      // Nothing usable is stored yet.
+    }
+    for (const key of ['list', 'layout', 'accounts'] as const) {
+      if (key in changed) changed[key] = { ...fields(stored[key]), ...changes(before[key], after[key]) };
+    }
+    localStorage.setItem(KEY, JSON.stringify({ ...stored, ...changed }));
   } catch {
-    // Nothing usable is stored yet.
+    // The storage is full or cannot be used.
   }
-  localStorage.setItem(KEY, JSON.stringify({ ...stored, ...Object.fromEntries(changed.map((key) => [key, after[key]])) }));
 }
 
 /** `next`, with every part that says the same as before kept as it was, so nothing is drawn again for it. */
@@ -141,7 +172,10 @@ export function keepSame(before: Settings, next: Settings): Settings {
 /** Calls back when another window saves settings. Returns how to stop. */
 export function watchSettings(changed: (settings: Settings) => void): () => void {
   const listen = (event: StorageEvent) => {
-    if (event.key === KEY || event.key === null) changed(loadSettings());
+    if (event.key !== KEY && event.key !== null) return;
+    const raw = read();
+    // What is in memory stays when the storage cannot be read.
+    if (raw !== undefined) changed(parseSettings(raw));
   };
   window.addEventListener('storage', listen);
   return () => window.removeEventListener('storage', listen);

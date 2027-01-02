@@ -9,10 +9,10 @@ import { render, settle, unmount } from '../test/render';
 
 const native = vi.hoisted(() => ({
   quit: vi.fn(),
-  storage: { open: vi.fn(async (): Promise<Stored> => ({ is: 'ready' })) },
+  storage: { open: vi.fn(async (): Promise<Stored> => ({ is: 'ready' })), onDamage: () => () => {} },
   tray: { explains: vi.fn(), explained: vi.fn(), close: vi.fn(), onClosing: vi.fn((_ask: () => void) => () => {}) },
 }));
-vi.mock('../native', () => ({ frames: null, updates: null, setUnread: () => {}, setWindowMode: () => {}, startup: null, ...native }));
+vi.mock('../native', () => ({ accounts: null, frames: null, updates: null, setUnread: () => {}, setWindowMode: () => {}, startup: null, ...native }));
 
 beforeEach(async () => {
   localStorage.clear();
@@ -56,11 +56,11 @@ it('tells a new person once that Heron keeps running', async () => {
   expect(native.tray.explains).toHaveBeenLastCalledWith(false);
 });
 
-const PROMISE = 'so that mail can keep arriving';
+const PROMISE = 'so that mail from your accounts can keep arriving';
 
 it.each<[Stored, boolean]>([
   [{ is: 'ready' }, true],
-  [{ is: 'aside', folders: [] }, true],
+  [{ is: 'aside', folders: [], copies: [], older: false }, true],
   [{ is: 'inUse' }, false],
   [{ is: 'failed', reason: 'Access is denied.' }, false],
 ])('promises arriving mail only while the stored mail is open: %j', async (stored, promises) => {

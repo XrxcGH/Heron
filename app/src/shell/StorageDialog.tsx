@@ -17,11 +17,22 @@ const TITLES: Record<Problem['is'], string> = {
   unreadable: 'Heron cannot read its stored mail',
   keyMissing: 'The key to your stored mail is missing',
   keyDamaged: 'The key to your stored mail is damaged',
+  keyRefused: 'Windows did not let Heron use its key',
+  diskUnreadable: 'Heron could not read the disk',
   aside: 'Your old mail was set aside',
   inUse: 'Heron is already open somewhere else',
   newer: 'This mail needs a newer Heron',
   failed: 'Heron could not open its stored mail',
 };
+
+const Paths = ({ paths }: { paths: string[] }) =>
+  paths.length > 0 && (
+    <ul>
+      {paths.map((path) => (
+        <li key={path}>{path}</li>
+      ))}
+    </ul>
+  );
 
 function words(stored: Problem) {
   switch (stored.is) {
@@ -46,16 +57,35 @@ function words(stored: Problem) {
           <p>If you cannot, open Credential Manager in Windows, choose Windows Credentials, and under Generic Credentials remove "Heron: Database key". Then choose Try again. Heron says that the key is missing and lets you start again. The mail on your servers stays as it is.</p>
         </>
       );
+    case 'keyRefused':
+      return (
+        <>
+          <p>Windows Credential Manager keeps the key to your stored mail, and Windows did not let Heron use it. Nothing was changed, and the mail on your servers stays as it is.</p>
+          <p>Choose Try again. If that does not help, restart the computer. On a work or school computer, you can also ask the people who manage it.</p>
+        </>
+      );
+    case 'diskUnreadable':
+      return (
+        <>
+          <p>The disk did not let Heron read its stored mail. Nothing was changed. This can be a sign that the disk is failing.</p>
+          <p>Copy the files that you cannot lose to another disk. Then check this one: in File Explorer, open the Properties of the drive, choose Tools, and then Check. After that, choose Try again. The mail on your servers stays as it is.</p>
+        </>
+      );
     case 'aside':
       return (
         <>
-          <p>Heron could not read it, and started with a new, empty place for mail. Nothing was deleted. The old mail is here:</p>
-          <ul>
-            {stored.folders.map((folder) => (
-              <li key={folder}>{folder}</li>
-            ))}
-          </ul>
-          <p>Its attachments stay in the folder "attachments" beside it.</p>
+          {stored.older ? (
+            <>
+              <p>The mail on this computer was gone, so Heron opened the copy that it made before its last upgrade. Anything that Heron stored after that is not in it. The mail on your servers stays as it is.</p>
+              {stored.folders.length > 0 && <p>Heron kept what it could not use. Nothing was deleted. It is here:</p>}
+            </>
+          ) : (
+            <p>Heron could not read it, and started with a new, empty place for mail. Nothing was deleted. The old mail is here:</p>
+          )}
+          <Paths paths={stored.folders} />
+          {!stored.older && <p>Any attachments stay in the folder "attachments" beside it.</p>}
+          {stored.copies.length > 0 && <p>Heron can still read this copy from before an upgrade, so keep it:</p>}
+          <Paths paths={stored.copies} />
         </>
       );
     case 'inUse':
@@ -124,7 +154,7 @@ export function StorageDialog({ stored, updates, onChange }: Props) {
     stored.is === 'aside'
       ? [
           ['Continue', goOn],
-          ['Open folder', openFolder],
+          ...(stored.folders.length ? [['Open folder', openFolder] as [string, () => unknown]] : []),
         ]
       : [
           ['Try again', tryAgain],
@@ -145,7 +175,7 @@ export function StorageDialog({ stored, updates, onChange }: Props) {
         if (stored.is === 'aside') void goOn();
       }}
     >
-      <h2 id="storage-title">{TITLES[stored.is]}</h2>
+      <h2 id="storage-title">{stored.is === 'aside' && stored.older ? 'Heron opened an older copy of your mail' : TITLES[stored.is]}</h2>
       <div className="dialog-body" role="group" aria-labelledby="storage-title" tabIndex={0}>
         {words(stored)}
         {update && <p role="status">{update.words}</p>}

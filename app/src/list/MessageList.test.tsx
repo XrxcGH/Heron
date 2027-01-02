@@ -1,31 +1,47 @@
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { useState } from 'react';
+import { mailRow } from '../mail/made';
 import { sampleMail } from '../mail/sample';
 import type { AccountMarks } from '../mail/marks';
 import type { Conversation } from '../mail/types';
+import { rowOf } from '../mail/source';
 import type { Density } from '../settings/settings';
 import { render, settle, unmount } from '../test/render';
 import { MessageList } from './MessageList';
+import { Rows, useRows } from './rows';
 
 const NOW = Date.UTC(2026, 11, 28, 15);
 let mail: Conversation[];
 let setDensity: (density: Density) => void;
 let setShown: (conversations: Conversation[]) => void;
 
-type HarnessProps = { first?: string | null; width?: number; textSize?: number; accounts?: AccountMarks; edges?: boolean };
+type HarnessProps = { first?: string | null; width?: number; textSize?: number; accounts?: AccountMarks; edges?: boolean; also?: string[] };
 
-function Harness({ first = null, width = 400, textSize = 100, accounts = {}, edges = true }: HarnessProps) {
+function Harness({ first = null, width = 400, textSize = 100, accounts = {}, edges = true, also }: HarnessProps) {
   const [selected, setSelected] = useState(first);
   const [density, changeDensity] = useState<Density>('comfortable');
   const [shown, changeShown] = useState(mail);
   setDensity = changeDensity;
   setShown = changeShown;
+  const rows = useRows(
+    (from, count, keep) => ({
+      total: shown.length,
+      rows: shown.slice(from, from + count).map((conversation) => ({ ...rowOf(conversation, false), also })),
+      at: keep.map((id) => {
+        const index = shown.findIndex((conversation) => conversation.id === id);
+        return index < 0 ? null : index;
+      }),
+    }),
+    [shown],
+    selected,
+  );
   return (
     <div style={{ display: 'flex', width, height: 600 }}>
       <MessageList
         label="Test"
-        conversations={shown}
+        list={rows}
+        outgoing={false}
         selectedId={selected}
         density={density}
         textSize={textSize}
@@ -33,7 +49,6 @@ function Harness({ first = null, width = 400, textSize = 100, accounts = {}, edg
         wide={false}
         now={NOW}
         accounts={accounts}
-        isUnread={() => false}
         justRead={null}
         onSelect={setSelected}
         onOpen={() => {}}
@@ -235,6 +250,14 @@ describe('what a row shows', () => {
     expect(rows()[0]!.textContent).toContain('Home');
   });
 
+  it('marks a row with every account that has its message', async () => {
+    one('Hello', 'Ana');
+    const both = { ...home, work: { name: 'Work', letter: 'W', className: 'pattern-2', style: {} } };
+    await render(<Harness accounts={both} also={['work']} />);
+    expect([...rows()[0]!.querySelectorAll('.tile')].map((tile) => tile.textContent)).toEqual(['H', 'W']);
+    expect(rows()[0]!.textContent).toContain('Home, Work');
+  });
+
   it('cuts right to left text at its end', async () => {
     const words = '\u05E9\u05DC\u05D5\u05DD '.repeat(30);
     one(words, words);
@@ -249,4 +272,25 @@ describe('what a row shows', () => {
     expect(rows()[0]!.querySelector('.row-subject')!.textContent).toBe('No subject');
     expect(rows()[0]!.querySelector('.row-from')!.textContent).toBe('ana@example.com');
   });
+});
+
+it('reads enough rows for a window that shows more than are usually kept', () => {
+  const all = Array.from({ length: 1000 }, (_, number) => mailRow(number));
+  const rows = new Rows((from, count) => ({ total: all.length, rows: all.slice(from, from + count), at: [] }), () => {});
+  rows.open();
+  for (const [first, last] of [[0, 250], [120, 370]] as const) {
+    rows.need(first, last);
+    for (let index = first; index <= last; index++) expect(rows.at(index)?.id).toBe(`m${index}`);
+  }
+});
+
+it('does not read the same place again and again when the app gives fewer rows than asked', () => {
+  const all = Array.from({ length: 1000 }, (_, number) => mailRow(number));
+  const load = vi.fn((from: number, count: number) => ({ total: all.length, rows: all.slice(from, from + Math.min(count, 200)), at: [] }));
+  const rows = new Rows(load, () => {});
+  rows.open();
+  rows.need(0, 250);
+  rows.need(0, 250);
+  expect(load.mock.calls.length).toBeLessThan(4);
+  expect(rows.at(199)?.id).toBe('m199');
 });

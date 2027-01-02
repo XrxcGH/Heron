@@ -5,6 +5,7 @@ import rust from '../../src-tauri/src/frame.rs?raw';
 import style from '../../src-tauri/src/frame.css?raw';
 import tokens from '../theme/tokens.css?raw';
 import addresses from './addresses.txt?raw';
+import { mailConversation, mailRow, storedMessage } from '../mail/made';
 import { render, settle, unmount } from '../test/render';
 import { Menu } from '../shell/Menu';
 import '../shell/shell.css';
@@ -24,7 +25,7 @@ const document_ = (html: string, css = '', body = '') =>
 function made(html: string, more: Partial<Shown> = {}) {
   let id = 0;
   return {
-    show: vi.fn<Frames['show']>(async (_raw, _look, pictures) => ({ id: ++id, address: document_(html), links: [LINK], waiting: !pictures, plain: true, ...more })),
+    show: vi.fn<Frames['show']>(async (_raw, _look, pictures) => ({ id: ++id, address: document_(html), links: [LINK], waiting: !pictures, plain: true, inside: [], ...more })),
     hide: vi.fn<Frames['hide']>(),
     open: vi.fn<Frames['open']>(),
     onQuestion: () => () => {},
@@ -50,6 +51,11 @@ describe('what a frame may report', () => {
     expect(readReport({ link: LINK }, [LINK])).toEqual({ link: LINK });
     expect(readReport({ link: null }, [LINK])).toEqual({ link: null });
     expect(readReport({ key: 'find' }, [])).toEqual({ key: 'find' });
+    expect(readReport({ key: 'in' }, [])).toEqual({ key: 'in' });
+    expect(readReport({ key: 'check' }, [])).toEqual({ key: 'check' });
+    expect(readReport({ found: 3 }, [])).toEqual({ found: 3 });
+    expect(readReport({ at: 10.5 }, [])).toEqual({ at: 10.5 });
+    for (const bad of [{ found: -1 }, { found: 1.5 }, { found: 1001 }, { found: '2' }, { at: -1 }, { at: 1e9 }, { at: NaN }]) expect(readReport(bad, [])).toBe(null);
     for (const bad of [null, 'x', 5, {}, { height: -1 }, { height: NaN }, { height: Infinity }, { height: '5' }, { link: 'https://example.com/other' }, { link: 5 }, { key: 'Enter' }])
       expect(readReport(bad, [LINK])).toBe(null);
   });
@@ -97,6 +103,56 @@ describe('a message in its frame', () => {
     await userEvent.keyboard('a{Escape}{Control>}f{/Control}');
     await waitFor(() => expect(keys).toEqual(['Escape', 'Ctrl+f']));
     window.removeEventListener('keydown', listen);
+  });
+
+  it('passes on Ctrl+F from a keyboard for another alphabet', async () => {
+    const keys: string[] = [];
+    const listen = (event: KeyboardEvent) => keys.push(`${event.ctrlKey ? 'Ctrl+' : ''}${event.key}`);
+    window.addEventListener('keydown', listen);
+    // The browser of the test cannot change its keyboard, so the message itself makes the key, after our script listens.
+    await draw(made('<script>addEventListener("load", () => dispatchEvent(new KeyboardEvent("keydown", { key: "\\u0430", code: "KeyF", ctrlKey: true })))</script>'));
+    await waitFor(() => expect(keys).toEqual(['Ctrl+f']));
+    window.removeEventListener('keydown', listen);
+  });
+
+  it('takes the key of 0 on a French keyboard as 0, and a zoom key in its place as what it is', async () => {
+    const keys: string[] = [];
+    const listen = (event: KeyboardEvent) => event.ctrlKey && keys.push(event.key);
+    window.addEventListener('keydown', listen);
+    const press = (key: string) => `dispatchEvent(new KeyboardEvent("keydown", { key: "${key}", code: "Digit0", ctrlKey: true }));`;
+    await draw(made(`<script>addEventListener("load", () => { ${press('\\u00e0')} ${press('=')} })</script>`));
+    await waitFor(() => expect(keys).toEqual(['0', '+']));
+    window.removeEventListener('keydown', listen);
+  });
+
+  it('passes on the keys of zoom', async () => {
+    await draw(made('<button>Text</button>'));
+    await waitFor(() => expect(frame()?.offsetHeight).toBeGreaterThan(10));
+    const keys: string[] = [];
+    const listen = (event: KeyboardEvent) => event.ctrlKey && keys.push(event.key);
+    window.addEventListener('keydown', listen);
+    await userEvent.click(page.frameLocator(page.elementLocator(frame()!)).getByText('Text'));
+    await userEvent.keyboard('{Control>}={/Control}{Control>}-{/Control}{Control>}0{/Control}');
+    await waitFor(() => expect(keys.filter((key) => key !== 'Control')).toEqual(['+', '-', '0']));
+    window.removeEventListener('keydown', listen);
+  });
+
+  it('makes the message larger, and the frame with it', async () => {
+    await render(<MessageFrame frames={made('<div style="height:100px"></div>')} raw="x" title="Message" askPictures={false} zoom={200} />);
+    await tall(200);
+  });
+
+  /** One place in sight, one in folded text, across two elements, and one that a style hides. */
+  const PLANS = '<div style="height:100px">Plan one</div><div style="display:none">plan</div><details><summary style="all:unset;display:block;height:20px;font-size:10px">more</summary><div style="height:300px">the old <b>pl</b>an</div></details>';
+
+  it.each([
+    [0, 120],
+    [1, 420],
+  ])('finds words in the message, and unfolds the quoted text for place %i', async (show, height) => {
+    const onFound = vi.fn();
+    await render(<MessageFrame frames={made(PLANS)} raw="x" title="Message" askPictures={false} find={{ words: 'plan', show, go: show, onFound }} />);
+    await waitFor(() => expect(onFound).toHaveBeenLastCalledWith(2));
+    await tall(height);
   });
 
   it('shows the whole site of a long address', async () => {
@@ -392,6 +448,44 @@ describe('a conversation with a message in a frame', () => {
     expect(document.querySelector('[role="menu"]')).not.toBe(null);
     await userEvent.click(page.frameLocator(page.elementLocator(frame()!)).getByText('Text'), { position: { x: 200, y: 200 } });
     await waitFor(() => expect(document.querySelector('[role="menu"]')).toBe(null));
+  });
+
+  it('scrolls to what is found far down in a message', async () => {
+    await render(<div style={{ height: 500, display: 'grid' }}><ReadingPane account={account} conversation={{ ...conversation, messages: [message('1')] }} unreadIds={[]} frames={made('<div style="height:900px"></div><div style="height:40px">needle</div>')} askPictures={false} /></div>);
+    await tall(940);
+    await page.getByRole('button', { name: 'Find in this conversation' }).click();
+    await page.getByRole('textbox', { name: 'Find in this conversation' }).fill('needle');
+    await waitFor(() => expect(document.querySelector('.find-count')!.textContent).toBe('1 of 1'));
+    await waitFor(() => expect(scroller().scrollTop).toBeGreaterThan(500));
+  });
+
+  it('loads no pictures because of Find, and loads them once the person closes and opens the message', async () => {
+    const frames = made('<p>needle</p>');
+    await render(<div style={{ height: 500, display: 'grid' }}><ReadingPane account={account} conversation={{ ...conversation, messages: [{ ...message('1'), raw: 'older' }, message('2')] }} unreadIds={[]} frames={frames} askPictures={false} /></div>);
+    const asked = () => frames.show.mock.calls.filter(([raw]) => raw === 'older').map(([, , pictures]) => pictures);
+    await page.getByRole('button', { name: 'Find in this conversation' }).click();
+    await page.getByRole('textbox', { name: 'Find in this conversation' }).fill('needle');
+    await waitFor(() => expect(document.querySelector('.find-count')!.textContent).toBe('1 of 2'));
+    expect(asked()).toEqual([false]);
+    await userEvent.keyboard('{Escape}');
+    await settle();
+    const head = document.querySelector<HTMLElement>('.message-head')!;
+    expect(head.getAttribute('aria-expanded')).toBe('true');
+    expect(asked()).toEqual([false]);
+    await expect.element(page.getByRole('button', { name: 'Show pictures' })).toBeVisible();
+    head.click();
+    await settle();
+    head.click();
+    await waitFor(() => expect(asked()).toEqual([false, true]));
+  });
+
+  it('does not list a picture that shows in the text', async () => {
+    const file = (name: string, position: number) => ({ name, size: 3, position, kept: true });
+    const conversation = mailConversation(mailRow(1), [storedMessage({ attachments: [file('in-text.png', 1), file('beside.png', 2)] })]);
+    await render(<ReadingPane account={account} conversation={conversation} unreadIds={[]} frames={made('<div style="height:100px"></div>', { inside: [1] })} askPictures={false} />);
+    const said = () => document.querySelector('.message-body')!.textContent;
+    await waitFor(() => expect(said()).not.toContain('in-text.png'));
+    expect(said()).toContain('beside.png');
   });
 
   it('shows it, below an older message', async () => {

@@ -71,6 +71,12 @@ it('Escape in an empty search box gives focus back', async () => {
   expect(document.activeElement?.id).toBe('search');
 });
 
+it('finds with Ctrl and the same key on a keyboard for another alphabet', async () => {
+  await render(<App />);
+  document.body.dispatchEvent(new KeyboardEvent('keydown', { key: '\u0430', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }));
+  expect(document.activeElement?.id).toBe('search');
+});
+
 it('closes a menu when focus leaves it, and keeps focus out of it', async () => {
   await render(<App />);
   await button('View').click();
@@ -108,7 +114,7 @@ it('says in About what Heron connects to, and which version this is', async () =
   await menu('Help', 'About Heron');
   const words = document.querySelector('dialog')!.textContent;
   expect(words).toContain('Sample mail. Heron is not connected to any account.');
-  expect(words).toContain('GitHub');
+  expect(words).not.toContain('GitHub');
   expect(words).toContain(`Version ${version}`);
   expect(words).not.toContain('connects to nothing');
 });

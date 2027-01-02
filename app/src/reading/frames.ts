@@ -12,6 +12,8 @@ export type Shown = {
   waiting: boolean;
   /** Whether it has no look of its own, so it follows the app. */
   plain: boolean;
+  /** The positions of the attachments that show as pictures in the text. */
+  inside: number[];
 };
 
 /** A link that needs an answer before it opens, or that Heron cannot open yet. */
@@ -25,7 +27,8 @@ export type LinkQuestion = {
 
 /** The part of the app that cleans messages. A plain browser, as in tests, does not have it. */
 export interface Frames {
-  show(raw: string, look: Look, pictures: boolean): Promise<Shown>;
+  /** A message as it was sent, or a stored one by its id. */
+  show(message: string | { id: string }, look: Look, pictures: boolean): Promise<Shown>;
   hide(id: number): void;
   open(address: string): void;
   /** Calls back when a link was used that needs an answer. Returns how to stop. */
@@ -41,12 +44,23 @@ export function shortAddress(address: string): string {
 /** Taller than this, a message scrolls inside its frame. */
 export const TALLEST = 50_000;
 
+/** No more places than this are found in one message. The same number as in frame.js. */
+const MOST_FOUND = 1000;
+
+/** The keys that a frame passes on: Escape, the refresh key, Ctrl+F, and the three of zoom. */
+const KEYS = ['back', 'check', 'find', 'in', 'out', 'actual'] as const;
+export type Key = (typeof KEYS)[number];
+
+type Report = { height: number } | { link: string | null } | { key: Key } | { found: number } | { at: number };
+
 /** What a frame reported, or null if it is not something that a frame of ours says. */
-export function readReport(data: unknown, links: string[]): { height: number } | { link: string | null } | { key: 'back' | 'find' } | null {
+export function readReport(data: unknown, links: string[]): Report | null {
   if (typeof data !== 'object' || data === null) return null;
-  const { height, link, key } = data as Record<string, unknown>;
+  const { height, link, key, found, at } = data as Record<string, unknown>;
   if (typeof height === 'number' && height >= 0 && height < Infinity) return { height: Math.min(Math.ceil(height), TALLEST) };
-  if (key === 'back' || key === 'find') return { key };
+  if (KEYS.includes(key as Key)) return { key: key as Key };
+  if (typeof found === 'number' && Number.isInteger(found) && found >= 0 && found <= MOST_FOUND) return { found };
+  if (typeof at === 'number' && at >= 0 && at <= TALLEST) return { at };
   if (link === null || (typeof link === 'string' && links.includes(link))) return { link };
   return null;
 }

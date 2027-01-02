@@ -47,7 +47,7 @@ async function harper() {
 
 /** What is wrong with one piece of text. `kind` is 'label' or 'sentence' in the app's window, or 'prose' anywhere else. */
 export async function problemsIn(text, kind = 'prose') {
-  const plain = text.replace(/`[^`]*`/g, 'code').replace(/https?:\S+/g, 'link').replace(/\b[\w-]+\.(md|js|mjs|ts|tsx|css|json|yml|toml|txt)\b/g, 'file').replace(/data-[\w-]+(="[^"]*")?/g, 'code').replace(/\b(every) (one of)\b/gi, '$1thing in');
+  const plain = text.replace(/`[^`]*`/g, 'code').replace(/https?:\S+/g, 'link').replace(/[\w.-]+@[\w-]+(\.[\w-]+)+/g, (_, _end, at) => (at ? 'address' : 'Address')).replace(/\b[\w-]+\.(md|js|mjs|ts|tsx|css|json|yml|toml|txt)\b/g, 'file').replace(/data-[\w-]+(="[^"]*")?/g, 'code').replace(/\b(every) (one of)\b/gi, '$1thing in');
   const list = [];
   for (const [pattern, why] of kind === 'prose' ? RULES : [...RULES, ...APP_RULES]) {
     const hit = pattern.exec(plain);

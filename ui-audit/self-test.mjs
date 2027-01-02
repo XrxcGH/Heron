@@ -119,7 +119,7 @@ test('writing rules catch faults and pass clean text', async () => {
   const bad = ['Change the colour.', 'Archive, move and delete mail.', 'Wait \u2014 loading.', 'An error occured.', 'It deletes the the file.', 'Files, e.g. pictures.', 'Loading...', 'She sent it.'];
   for (const text of bad) assert.notDeepEqual(await problemsIn(text, 'sentence'), [], text);
   for (const text of ['Reset All Settings', 'Saved!', 'Oops']) assert.notDeepEqual(await problemsIn(text, 'label'), [], text);
-  for (const text of ['Reset all settings', 'Search or run a command', 'Sort by sender, date, or size.', 'Press Ctrl+F to search.', 'About Heron', 'Gmail']) assert.deepEqual(await problemsIn(text, 'label'), [], text);
+  for (const text of ['Reset all settings', 'Search or run a command', 'Sort by sender, date, or size.', 'Press Ctrl+F to search.', 'About Heron', 'Gmail', 'Edit Studio', 'ana@example.com']) assert.deepEqual(await problemsIn(text, 'label'), [], text);
 });
 
 test('source rules catch raw values and pass tokens', () => {

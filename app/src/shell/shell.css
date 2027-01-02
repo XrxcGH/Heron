@@ -333,6 +333,43 @@
   text-align: center;
 }
 
+/* Below the message, so that it covers nothing and moves no text. */
+.reading-note > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-5);
+  border-top: 1px solid var(--border);
+  background: var(--panel-2);
+  font-size: var(--t-body);
+}
+.reading-note p {
+  margin: 0;
+}
+
+/* While the list loads, its words lie over it, in the middle like the other words there. */
+.list-body {
+  position: relative;
+}
+.list-body > .pane-empty {
+  position: absolute;
+  inset: 0;
+}
+
+.list-failed {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--border);
+}
+.list-failed p {
+  margin: 0;
+}
+
 .splitter {
   position: relative;
   z-index: var(--layer-divider);
@@ -437,6 +474,14 @@
   flex: none;
   margin-left: auto;
 }
+/* A span with no words takes back the gap after it. */
+.statusbar > .blank {
+  margin-right: calc(-1 * var(--space-4));
+}
+/* The words of a button line up with the other words, also where it wraps to a line of its own. */
+.statusbar > .btn {
+  margin-left: calc(-1 * var(--space-3));
+}
 /* Inside the button, because the window ends right below it. */
 .statusbar .btn:focus-visible {
   outline: 2px solid var(--accent);
@@ -515,4 +560,19 @@ dialog li {
   .menus .btn {
     padding: 0 var(--space-1);
   }
+}
+
+/* What shows when Heron cannot draw its window. */
+.crash {
+  display: grid;
+  place-content: safe center;
+  height: 100%;
+  overflow: auto;
+  padding: var(--space-4);
+}
+.crash > div {
+  max-width: 30em;
+}
+.crash h1 {
+  font-size: var(--t-h2);
 }
