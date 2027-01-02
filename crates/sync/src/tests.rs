@@ -1568,3 +1568,198 @@ async fn a_change_between_a_cut_and_the_next_sync_loses_nothing() {
         }
     }
 }
+
+fn only_reads(rig: &Rig, case: &str) {
+    for command in &rig.server.state().commands {
+        let starts = [
+            "CAPABILITY",
+            "AUTHENTICATE ",
+            "ENABLE ",
+            "LIST ",
+            "EXAMINE ",
+            "UID SEARCH ",
+            "UID FETCH ",
+            "IDLE",
+            "DONE",
+            "NOOP",
+            "LOGOUT",
+            "SEARCH ",
+        ];
+        assert!(
+            starts.iter().any(|start| command.starts_with(start)),
+            "{case}: {command}"
+        );
+        assert!(!command.contains("BODY["), "{case}: {command}");
+    }
+}
+
+/// An account that changes its server, cut at every step, twice.
+#[tokio::test]
+async fn an_account_that_moves_keeps_its_mail_wherever_the_connection_is_cut() {
+    for (from_gmail, to_gmail) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut at = 0;
+        let mut cuts = 0;
+        loop {
+            let case = format!("{from_gmail} to {to_gmail}, cut at {at}");
+            let mut rig = Rig::new(if from_gmail { Made::gmail(5) } else { Made::plain(5) }).await;
+            rig.sync().await.unwrap();
+            let before = rig.host.mail();
+            let second = MadeUp::start(if to_gmail { Made::gmail(6) } else { Made::plain(6) }).await;
+            let uid = rig.host.store.borrow().accounts().unwrap()[0].uid.clone();
+            let secret = Secret::new(b"made-up".to_vec());
+            let kind = if to_gmail { "gmail" } else { "imap" };
+            rig.host
+                .store
+                .borrow_mut()
+                .change_account(&uid, "Studio", kind, "{}", true, &MemoryKeys::default(), &secret)
+                .unwrap();
+            rig.account.server = second.server();
+            rig.connector = second.connector().with_round(Duration::from_millis(100));
+            rig.server = second;
+            let check = |step: &str| {
+                let now = rig.host.mail();
+                for old in &before {
+                    let count = now.iter().filter(|one| one.raw == old.raw).count();
+                    assert_eq!(count, 1, "{case}, {step}: {}", String::from_utf8_lossy(&old.raw[..30]));
+                }
+            };
+            check("before");
+            rig.server.state().cut = Some(at);
+            let _ = rig.sync().await;
+            let cut = rig.server.state().cut.take().is_none();
+            check("first");
+            rig.server.state().cut = Some((at * 7 + 31) % 6000);
+            let _ = rig.sync().await;
+            rig.server.state().cut = None;
+            check("second");
+            rig.sync().await.unwrap();
+            check("end");
+            only_reads(&rig, &case);
+            let after = (rig.host.content(), paths(&rig));
+            rig.forget(to_gmail);
+            rig.sync().await.unwrap();
+            assert_eq!(after, (rig.host.content(), paths(&rig)), "{case}");
+            if !cut {
+                break;
+            }
+            at += 137;
+            cuts += 1;
+        }
+        assert!(cuts > 10);
+    }
+}
+
+#[tokio::test]
+async fn the_server_is_only_read_whatever_changes_at_any_time() {
+    for gmail in [false, true] {
+        for (name, change, _) in changes(gmail) {
+            for at in 0..30 {
+                let rig = Rig::new(if gmail {
+                    let mut m = Made::gmail(4);
+                    m.folder(TRASH).mail = [(1, Mail::new(1001))].into();
+                    m
+                } else {
+                    two_folders()
+                })
+                .await;
+                rig.sync().await.unwrap();
+                rig.server.state().then = Some((at, change));
+                let _ = rig.sync().await;
+                let _ = rig.sync().await;
+                only_reads(&rig, name);
+            }
+        }
+    }
+}
+
+/// Capitals and words after "FETCH failed" make no difference. A code that means trouble does.
+#[tokio::test]
+async fn only_a_goodbye_about_the_message_lets_the_old_copy_go() {
+    for (how, holds) in [
+        (
+            How::Bye("FETCH FAILED: Internal error occurred. Refer to server log."),
+            false,
+        ),
+        (How::Bye("fetch failed"), false),
+        (How::Bye("FETCH failed [UNAVAILABLE]"), true),
+        (How::Bye("[UNAVAILABLE] FETCH failed"), true),
+        (How::Bye("Too many connections"), true),
+        (How::Bye("Internal error, FETCH failed"), true),
+    ] {
+        let rig = Rig::new(two_folders()).await;
+        rig.sync().await.unwrap();
+        let new = rig.server.arrive("INBOX");
+        rig.server.delete("INBOX", 2);
+        rig.server.state().fails = fails("BODY.PEEK[]", "INBOX", Some(new), how);
+        for _ in 0..3 {
+            assert!(rig.sync().await.is_err(), "{how:?}");
+        }
+        rig.host.later.set(301);
+        assert!(rig.sync().await.is_err(), "{how:?}");
+        rig.sync().await.unwrap();
+        assert_eq!(rig.host.message(2).is_some(), holds, "{how:?}");
+    }
+}
+
+#[tokio::test]
+async fn held_back_is_said_while_mail_arrives_and_until_the_message_is_gone() {
+    let rig = Rig::new(two_folders()).await;
+    rig.sync().await.unwrap();
+    let bad = rig.server.arrive("INBOX");
+    rig.server.delete("INBOX", 2);
+    rig.server.state().fails = fails("BODY.PEEK[]", "INBOX", Some(bad), How::Drop);
+    for _ in 0..3 {
+        assert!(rig.sync().await.is_err());
+    }
+    rig.host.later.set(301);
+    assert!(rig.sync().await.is_err());
+    rig.host.events.take();
+    let check = Notify::new();
+    let states = |rig: &Rig| {
+        rig.host
+            .events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, Event::State(_)))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    watching(&rig, &check, async {
+        until(|| !states(&rig).is_empty()).await;
+        for _ in 0..3 {
+            let uid = rig.server.arrive("INBOX");
+            until(|| rig.host.message(uid).is_some()).await;
+            sleep(Duration::from_millis(200)).await;
+        }
+        let all = states(&rig);
+        assert!(
+            all.len() > 3 && all.iter().all(|one| *one == Event::State(Some(Problem::Held))),
+            "{all:?}"
+        );
+        assert!(rig.host.message(2).is_some());
+        assert!(rig.host.store.borrow().accounts().unwrap()[0].last_sync.is_some());
+        rig.server.delete("INBOX", bad);
+        until(|| states(&rig).contains(&Event::State(None))).await;
+    })
+    .await;
+    assert!(rig.host.message(2).is_none());
+    assert_eq!(rig.host.sign_ins.get(), 6, "one connection for the whole watch");
+}
+
+/// One message in the middle of 300 ends the connection in words.
+#[tokio::test]
+async fn one_bad_message_in_many_keeps_no_other_back() {
+    let rig = Rig::new(Made::plain(300)).await;
+    rig.server.state().fails = fails(
+        "BODY.PEEK[]",
+        "INBOX",
+        Some(400),
+        How::Bye("FETCH failed: Internal error occurred."),
+    );
+    let mut syncs = 0;
+    while rig.sync().await.is_err() {
+        syncs += 1;
+        assert!(syncs < 12);
+    }
+    assert_eq!(rig.host.mail().len(), 299);
+}
