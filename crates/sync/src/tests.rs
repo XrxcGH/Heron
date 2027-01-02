@@ -1177,6 +1177,79 @@ async fn only_a_refusal_of_the_server_lets_removing_go_on() {
     }
 }
 
+/// One sync, and whether something was held back at its end.
+async fn held(rig: &Rig, memory: &mut engine::Memory) -> bool {
+    let mut imap = engine::connect(&rig.host, &rig.connector, &rig.account).await.unwrap();
+    let seen = engine::sync(&rig.host, &mut imap, &rig.account, Duration::MAX, memory).await;
+    seen.unwrap().held
+}
+
+#[tokio::test]
+async fn what_is_held_back_stays_so_until_its_folder_says_otherwise() {
+    let rig = Rig::new(two_folders()).await;
+    rig.sync().await.unwrap();
+    let new = rig.server.arrive("Sent");
+    rig.server.delete("INBOX", 2);
+    rig.server.state().fails = fails("BODY.PEEK[]", "Sent", Some(new), How::Drop);
+    for later in [0, 0, 0, 5 * 60 + 1] {
+        rig.host.later.set(later);
+        assert!(rig.sync().await.is_err());
+    }
+    let mut memory = engine::Memory::default();
+    // Mail that arrives beside it changes nothing.
+    for _ in 0..3 {
+        let other = rig.server.arrive("INBOX");
+        assert!(held(&rig, &mut memory).await);
+        assert!(rig.host.message(other).is_some() && rig.host.message(2).is_some());
+    }
+    // Nor does a folder that stays closed, or that is left out after it ended the connection.
+    rig.server.state().fails = fails("EXAMINE", "Sent", None, How::Says("NO [NONEXISTENT] no"));
+    assert!(held(&rig, &mut memory).await, "closed");
+    assert!(rig.host.message(2).is_some(), "closed");
+    rig.server.state().fails = fails("EXAMINE", "Sent", None, How::Drop);
+    assert!(watched(&rig, &mut memory, Duration::MAX).await.is_err());
+    assert!(held(&rig, &mut memory).await, "left out");
+    assert!(rig.host.message(2).is_some(), "left out");
+    // It leaves the server.
+    rig.server.state().fails = None;
+    rig.server.delete("Sent", new);
+    memory.retry();
+    assert!(!held(&rig, &mut memory).await);
+    assert!(rig.host.message(2).is_none());
+}
+
+#[tokio::test]
+async fn the_word_of_the_server_counts_from_one_after_a_drop() {
+    let rig = Rig::new(two_folders()).await;
+    rig.sync().await.unwrap();
+    let new = rig.server.arrive("INBOX");
+    rig.server.delete("INBOX", 2);
+    let folder = rig.host.folder("INBOX");
+    let tries = || rig.host.store.borrow().refused(folder, 7).unwrap()[0].tries;
+    let day = 24 * 60 * 60;
+    // With the others, and then alone three times.
+    rig.server.state().fails = fails("BODY.PEEK[]", "INBOX", Some(new), How::Drop);
+    for later in [0, 0, 0, day] {
+        rig.host.later.set(later);
+        assert!(rig.sync().await.is_err());
+    }
+    assert_eq!(tries(), 3);
+    rig.server.state().fails = fails("BODY.PEEK[]", "INBOX", Some(new), How::Bye("FETCH failed"));
+    for (count, later) in [(1, 2 * day), (2, 3 * day)] {
+        rig.host.later.set(later);
+        assert!(rig.sync().await.is_err());
+        assert_eq!(tries(), count);
+        assert!(rig.host.message(2).is_some(), "{count}");
+    }
+    // Not due, so this one ends well, and still removes nothing.
+    rig.sync().await.unwrap();
+    assert!(rig.host.message(2).is_some());
+    rig.host.later.set(4 * day);
+    assert!(rig.sync().await.is_err());
+    rig.sync().await.unwrap();
+    assert!(rig.host.message(2).is_none());
+}
+
 /// What a person did elsewhere before the sync that is cut.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Before {

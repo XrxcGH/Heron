@@ -413,6 +413,24 @@ async fn a_folder_with_such_words_in_its_name_is_only_refused() {
 }
 
 #[tokio::test]
+async fn only_a_goodbye_about_a_fetch_is_about_a_message() {
+    for (said, error) in [
+        ("FETCH failed", ImapError::Unreadable),
+        ("Fetch Failed: Internal error occurred.", ImapError::Unreadable),
+        ("FETCH failed [UNAVAILABLE]", CheckError::Busy.into()),
+        ("FETCH failed: bandwidth limit", ImapError::Limit),
+        ("Server shutting down.", ImapError::Lost),
+        ("Shutting down, a FETCH failed", ImapError::Lost),
+    ] {
+        let mut made = Made::gmail(3);
+        made.answers = vec![("UID FETCH", format!("* BYE {said}\r\n"))];
+        let server = MadeUp::start(made).await;
+        let mut imap = opened(&server).await;
+        assert_eq!(imap.details(&[2]).await.unwrap_err(), error, "{said}");
+    }
+}
+
+#[tokio::test]
 async fn a_limit_on_messages_is_followed_to_the_oldest() {
     for qresync in [false, true] {
         let mut made = Made::gmail(30);

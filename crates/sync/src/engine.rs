@@ -343,8 +343,20 @@ async fn passes<H: Host>(
         refused.retain(|one| folder.server.binary_search(&one.server_uid).is_ok());
         // A time below zero: the connection ended or the line was too slow, which is not the server's word. See `ended`.
         hold |= refused.iter().any(|one| one.tries < PATIENT || one.last < 0);
-        seen.held |= refused.iter().any(|one| one.tries >= PATIENT && one.last < 0);
+        seen.held |= refused.iter().any(stuck);
         refused_in.push(!refused.is_empty());
+    }
+    // A folder that was not looked at still keeps back what it kept back before.
+    for folder in host.with(|store| store.folders(id))? {
+        let looked = plan.iter().any(|one| one.id == folder.id);
+        if looked || !listed.iter().any(|(path, _)| *path == folder.path) {
+            continue;
+        }
+        if let Some(uid_validity) = folder.uid_validity {
+            let refused = host.with(|store| store.refused(folder.id, uid_validity))?;
+            let found = refused.iter().any(stuck);
+            (hold, seen.held) = (hold || found, seen.held || found);
+        }
     }
     for folder in &plan {
         let (folder_id, uid_validity) = (folder.id, folder.uid_validity);
@@ -645,6 +657,11 @@ fn ended<H: Host>(
 
 fn refused<H: Host>(host: &H, folder: &Folder) -> Result<Vec<Refused>, SyncError> {
     host.with(|store| store.refused(folder.id, folder.uid_validity))
+}
+
+/// It ends the connection each time, without the server's word about it.
+fn stuck(refused: &Refused) -> bool {
+    refused.tries >= PATIENT && refused.last < 0
 }
 
 fn due(refused: &Refused, now: i64) -> bool {

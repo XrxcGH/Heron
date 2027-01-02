@@ -774,6 +774,7 @@ mod tests {
                 "reading.certificate",
             ),
             (Engine::Server(ImapError::Lost), "reading.unreachable"),
+            (Engine::Server(ImapError::Unreadable), "reading.unreachable"),
             (Engine::Server(ImapError::Rejected), "reading.unexpected"),
             (Engine::Server(ImapError::Token), "signIn.withdrawn"),
             (Engine::Server(ImapError::Limit), "sync.limit"),
