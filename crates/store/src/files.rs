@@ -487,6 +487,8 @@ impl Store {
     }
 
     fn load(&self, id: i64, files: Option<&Path>) -> Result<Stored, MailError> {
+        #[cfg(test)]
+        self.loads.set(self.loads.get() + 1);
         self.readable(id)?;
         blame(&self.db, id, self.pieces(id, files))
     }

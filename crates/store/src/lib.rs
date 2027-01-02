@@ -111,6 +111,9 @@ pub struct Store {
     unsure: bool,
     /// Digests of the texts of messages that wait to be found again, by id. See `known`.
     texts: HashMap<i64, u64>,
+    /// How many messages were read.
+    #[cfg(test)]
+    loads: std::cell::Cell<usize>,
     /// The files that say so at the next start.
     untold: Vec<PathBuf>,
     /// Held until the database is closed.
@@ -290,6 +293,8 @@ fn open(dir: &Path, keys: &dyn KeyStore, upgrades: &[&str]) -> Result<Store, Ope
         older,
         unsure: false,
         texts: HashMap::new(),
+        #[cfg(test)]
+        loads: Default::default(),
         untold,
         _lock: lock,
     };
