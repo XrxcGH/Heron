@@ -1,6 +1,6 @@
 //! Shows a message in a frame that can reach nothing: not the app, not the network, and not another page.
 
-use crate::{mail, storage::Storage};
+use crate::{attempts::Attempts, mail, storage::Storage};
 use heron_core::{body, clean, clean_simply, content, parse, Cleaned, Link, Picture, Pictures, Stored};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,7 +14,6 @@ use tauri::{
     http::{Response, StatusCode},
     AppHandle, Manager, State,
 };
-use tokio::time::timeout;
 use url::Url;
 
 #[cfg(windows)]
@@ -36,7 +35,8 @@ const SCRIPT: &str = include_str!("frame.js");
 const SCRIPT_HASH: &str = "sha256-OJyNdwQLx5NeGLYqqXB/HhVOa2s4sMxtxQ3Q6RiyW+A=";
 /// The oldest one goes away when there are more, if the page forgot to say so.
 const MOST: usize = 1000;
-/// A message that takes longer than this to prepare shows without its design.
+/// A message that takes longer than this to prepare shows without its design. That does not help when `body` is the slow part,
+/// because it also cleans the texts, to see whether one shows anything, and both ways need it. `too_much` in heron-core limits that.
 const LONGEST: Duration = Duration::from_secs(20);
 
 type Answer = Response<Vec<u8>>;
@@ -104,6 +104,7 @@ struct Message {
 
 pub struct Frames {
     messages: Mutex<Showing>,
+    attempts: Attempts,
     web: heron_net::Pictures,
     clicked: Mutex<Option<Instant>>,
     /// Opens an address in the default browser.
@@ -118,6 +119,7 @@ impl Frames {
     fn with(browser: Box<dyn Fn(&Url) + Send + Sync>) -> Result<Frames, heron_net::Refused> {
         Ok(Frames {
             messages: Mutex::default(),
+            attempts: Attempts::default(),
             clicked: Mutex::default(),
             web: heron_net::Pictures::new()?,
             browser,
@@ -390,17 +392,11 @@ pub async fn show_message(
     look: Look,
     pictures: bool,
 ) -> Result<Shown, ()> {
-    let prepare = |simple| {
-        let (app, raw, id, look) = (app.clone(), raw.clone(), id.clone(), look.clone());
-        spawn_blocking(move || prepared(&app, raw, id, &look, pictures, simple))
-    };
-    let ready = match timeout(LONGEST, prepare(false)).await {
-        Ok(ready) => ready,
-        // The other one goes on, because nothing can stop it, and what it gives is dropped.
-        Err(_) => prepare(true).await,
-    };
-    let (shown, message) = ready.map_err(drop)??;
-    app.state::<Frames>().keep(message);
+    let frames = app.state::<Frames>();
+    let to = app.clone();
+    let work = move |simple| prepared(&to, raw.clone(), id.clone(), &look, pictures, simple);
+    let (shown, message) = frames.attempts.run(LONGEST, work).await.map_err(drop)??;
+    frames.keep(message);
     Ok(shown)
 }
 
