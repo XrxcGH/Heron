@@ -160,6 +160,11 @@ export function MessageFrame({ frames, raw, id: stored, title, askPictures, onSi
           </button>
         </div>
       )}
+      {shown?.simple && (
+        <div className="message-pictures">
+          <p>This message is shown as plain text, because its design is too large for Heron.</p>
+        </div>
+      )}
       {shown && <iframe key={shown.address} ref={frame} className="message-frame" title={title} src={shown.address} sandbox="allow-scripts allow-popups" referrerPolicy="no-referrer" style={{ height }} onLoad={() => setLoaded((count) => count + 1)} />}
       {link !== null && (
         // The screen reader says the link itself.

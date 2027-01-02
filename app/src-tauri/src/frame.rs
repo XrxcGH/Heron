@@ -1,7 +1,7 @@
 //! Shows a message in a frame that can reach nothing: not the app, not the network, and not another page.
 
 use crate::{mail, storage::Storage};
-use heron_core::{body, clean, content, parse, Cleaned, Link, Picture, Pictures, Stored};
+use heron_core::{body, clean, clean_simply, content, parse, Cleaned, Link, Picture, Pictures, Stored};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -14,6 +14,7 @@ use tauri::{
     http::{Response, StatusCode},
     AppHandle, Manager, State,
 };
+use tokio::time::timeout;
 use url::Url;
 
 #[cfg(windows)]
@@ -35,6 +36,8 @@ const SCRIPT: &str = include_str!("frame.js");
 const SCRIPT_HASH: &str = "sha256-OJyNdwQLx5NeGLYqqXB/HhVOa2s4sMxtxQ3Q6RiyW+A=";
 /// The oldest one goes away when there are more, if the page forgot to say so.
 const MOST: usize = 1000;
+/// A message that takes longer than this to prepare shows without its design.
+const LONGEST: Duration = Duration::from_secs(20);
 
 type Answer = Response<Vec<u8>>;
 
@@ -59,6 +62,8 @@ pub struct Shown {
     waiting: bool,
     /// It has no look of its own, so it follows the app.
     plain: bool,
+    /// Its design is left out, because that is too large or takes too long.
+    simple: bool,
     /// The parts that show as pictures in the text, which the list of attachments leaves out.
     inside: Vec<usize>,
 }
@@ -119,7 +124,8 @@ impl Frames {
         })
     }
 
-    fn show(&self, message: &Stored, look: &Look, pictures: bool, inside: Inside) -> Shown {
+    /// Gives what the page needs, and the message for `keep`.
+    fn prepare(&self, message: &Stored, look: &Look, pictures: bool, simple: bool, inside: Inside) -> (Shown, Message) {
         let id = {
             let mut showing = self.messages.lock().unwrap();
             showing.last += 1;
@@ -127,13 +133,14 @@ impl Frames {
         };
         let body = body(message);
         let base = format!("{PICTURES}{id}/");
-        let cleaned = clean(
-            &body.texts,
-            Pictures {
-                base: &base,
-                remote: pictures,
-            },
-        );
+        let pictures = Pictures {
+            base: &base,
+            remote: pictures,
+        };
+        let cleaned = match simple {
+            true => clean_simply(&body.texts),
+            false => clean(&body.texts, pictures),
+        };
         let document = document(&cleaned, body.plain.then_some(look));
         // Only what can really be drawn, so nothing is left out of the list that does not show.
         // shortcut: a picture that the message's own styles hide counts as shown. Have frame.js report what is drawn if
@@ -150,6 +157,7 @@ impl Frames {
             links: cleaned.links.iter().map(|link| link.address.clone()).collect(),
             waiting: cleaned.waiting,
             plain: body.plain,
+            simple: cleaned.simple,
             inside: in_text,
         };
         let message = Message {
@@ -160,9 +168,13 @@ impl Frames {
             inside,
             downloads: heron_net::Batch::default(),
         };
+        (shown, message)
+    }
+
+    fn keep(&self, message: Message) {
         let mut showing = self.messages.lock().unwrap();
-        if id <= showing.gone {
-            return shown;
+        if message.id <= showing.gone {
+            return;
         }
         let all = &mut showing.messages;
         all.push_back(Arc::new(message));
@@ -171,7 +183,6 @@ impl Frames {
                 oldest.downloads.close();
             }
         }
-        shown
     }
 
     fn hide(&self, id: u64) {
@@ -379,30 +390,48 @@ pub async fn show_message(
     look: Look,
     pictures: bool,
 ) -> Result<Shown, ()> {
-    spawn_blocking(move || {
-        let (message, find): (_, Inside) = match (raw, id) {
-            (Some(raw), None) => {
-                let message = parse(raw.as_bytes()).stored;
-                let inside = message.clone();
-                let find = move |id: &str| {
-                    let part = &inside.parts[mail::part_named(&inside, id)?];
-                    Some(content(&part.headers, part.body.as_deref()?))
-                };
-                (message, Box::new(find))
-            }
-            (None, Some(uid)) => {
-                let (row, message) = mail::message(&app.state::<Storage>(), &uid)?;
-                let (inside, app) = (message.clone(), app.clone());
-                // Reads a picture only when the text names it.
-                let find = move |id: &str| mail::picture(&app.state::<Storage>(), row, &inside, id);
-                (message, Box::new(find))
-            }
-            _ => return Err(()),
-        };
-        Ok(app.state::<Frames>().show(&message, &look, pictures, find))
-    })
-    .await
-    .map_err(drop)?
+    let prepare = |simple| {
+        let (app, raw, id, look) = (app.clone(), raw.clone(), id.clone(), look.clone());
+        spawn_blocking(move || prepared(&app, raw, id, &look, pictures, simple))
+    };
+    let ready = match timeout(LONGEST, prepare(false)).await {
+        Ok(ready) => ready,
+        // The other one goes on, because nothing can stop it, and what it gives is dropped.
+        Err(_) => prepare(true).await,
+    };
+    let (shown, message) = ready.map_err(drop)??;
+    app.state::<Frames>().keep(message);
+    Ok(shown)
+}
+
+fn prepared(
+    app: &AppHandle,
+    raw: Option<String>,
+    id: Option<String>,
+    look: &Look,
+    pictures: bool,
+    simple: bool,
+) -> Result<(Shown, Message), ()> {
+    let (message, find): (_, Inside) = match (raw, id) {
+        (Some(raw), None) => {
+            let message = parse(raw.as_bytes()).stored;
+            let inside = message.clone();
+            let find = move |id: &str| {
+                let part = &inside.parts[mail::part_named(&inside, id)?];
+                Some(content(&part.headers, part.body.as_deref()?))
+            };
+            (message, Box::new(find))
+        }
+        (None, Some(uid)) => {
+            let (row, message) = mail::message(&app.state::<Storage>(), &uid)?;
+            let (inside, app) = (message.clone(), app.clone());
+            // Reads a picture only when the text names it.
+            let find = move |id: &str| mail::picture(&app.state::<Storage>(), row, &inside, id);
+            (message, Box::new(find))
+        }
+        _ => return Err(()),
+    };
+    Ok(app.state::<Frames>().prepare(&message, look, pictures, simple, find))
 }
 
 #[tauri::command]
@@ -433,7 +462,9 @@ mod tests {
 
     fn show(frames: &Frames, raw: &str, pictures: bool) -> Shown {
         let gif = |id: &str| (id == "a@x").then(|| b"GIF89a\x01\0\x01\0\0\0\0;".to_vec());
-        frames.show(&parse(raw.as_bytes()).stored, &look(), pictures, Box::new(gif))
+        let (shown, message) = frames.prepare(&parse(raw.as_bytes()).stored, &look(), pictures, false, Box::new(gif));
+        frames.keep(message);
+        shown
     }
 
     fn html(body: &str) -> String {
@@ -545,6 +576,24 @@ mod tests {
             assert_eq!(get(number).status(), 404, "{number}");
         }
         assert!(show(&frames, &raw, false).waiting);
+    }
+
+    #[test]
+    fn a_message_that_takes_too_long_shows_without_its_design() {
+        let frames = Frames::new().unwrap();
+        let raw = html("<style>b{color:red}</style><b>Hi</b><img src=https://bad.example/a.png>");
+        assert!(!show(&frames, &raw, true).simple);
+        let message = parse(raw.as_bytes()).stored;
+        let (shown, message) = frames.prepare(&message, &look(), true, true, Box::new(|_| None));
+        assert!(shown.simple && frames.find(&shown.id.to_string()).is_none());
+        frames.keep(message);
+        let page = page(&frames, &shown);
+        assert!(
+            page.contains("Hi")
+                && !page.contains("<b>Hi")
+                && !page.contains("color:red}")
+                && !page.contains("bad.example")
+        );
     }
 
     #[test]

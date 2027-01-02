@@ -315,6 +315,8 @@ pub struct Cleaned {
     pub links: Vec<Link>,
     /// The side that the message reads from, as in `dir`.
     pub dir: Option<&'static str>,
+    /// Whether a text is without its design, because that is too large or takes too long.
+    pub simple: bool,
 }
 
 /// One text of a message, before its links are prepared.
@@ -325,6 +327,7 @@ struct Part {
     class: String,
     id: String,
     dir: Option<&'static str>,
+    simple: bool,
 }
 
 /// What the message can do to the text of its links.
@@ -428,8 +431,13 @@ fn moves(text: &str) -> bool {
 fn flat(value: &str) -> bool {
     let value = value.trim_start();
     let end = value.find(|c: char| !c.is_ascii_digit() && !"+-.e".contains(c));
+    let end = end.unwrap_or(value.len());
+    // No height needs this many digits.
+    if end > 32 {
+        return true;
+    }
     // The `e` of `1em` is not part of the number.
-    let found = (1..=end.unwrap_or(value.len()))
+    let found = (1..=end)
         .rev()
         .find_map(|end| Some((value[..end].parse::<f64>().ok()?, &value[end..])));
     let Some((number, unit)) = found else {
@@ -575,6 +583,7 @@ pub fn clean(texts: &[impl AsRef<str>], pictures: Pictures) -> Cleaned {
             Some(dir) => drop(write!(all.html, "<div dir=\"{dir}\">{html}</div>")),
             None => all.html.push_str(&html),
         }
+        all.simple |= part.simple;
         add_css(&mut all.css, &part.css);
         if all.body.is_empty() {
             all.body = part.body;
@@ -594,6 +603,96 @@ pub fn clean(texts: &[impl AsRef<str>], pictures: Pictures) -> Cleaned {
     all.pictures = mem::take(&mut finder.found);
     all.waiting = finder.waiting;
     all
+}
+
+/// The texts of a message without their design, for a message that takes too long to clean.
+pub fn clean_simply(texts: &[impl AsRef<str>]) -> Cleaned {
+    let texts = texts
+        .iter()
+        .map(|text| text_of(&read(&fewer_attributes(text.as_ref()), true)));
+    Cleaned {
+        html: texts.collect::<Vec<_>>().join("<hr>"),
+        simple: true,
+        ..Cleaned::default()
+    }
+}
+
+/// The HTML with empty comments in its long texts. They are left out later, and until then the library writes each text in
+/// pieces. It reads the rest of a text again at each sign that it writes in another way.
+fn in_pieces(html: &str) -> Cow<'_, str> {
+    const LONG: usize = 4096;
+    /// Up to their end, the content of these is not HTML.
+    const RAW: &[&str] = &[
+        "iframe", "noembed", "noframes", "noscript", "script", "style", "textarea", "title", "xmp",
+    ];
+    let bytes = html.as_bytes();
+    let (mut split, mut from, mut at) = (String::new(), 0, 0);
+    while at < bytes.len() {
+        let next = html[at..].find('<').map_or(bytes.len(), |next| at + next);
+        if next - at > LONG {
+            let mut start = at;
+            for place in at..next {
+                // Never inside of a character or of one that is written as `&amp;`.
+                if place - start >= LONG && matches!(bytes[place], b'&' | b'>' | b'"' | 0xc2) {
+                    split.push_str(&html[from..place]);
+                    split.push_str("<!---->");
+                    (from, start) = (place, place);
+                }
+            }
+        }
+        let rest = &html[next..];
+        let end = bytes.get(next + 1) == Some(&b'/');
+        let name = next + 1 + usize::from(end);
+        at = if rest.starts_with("<!--") {
+            let inside = &html[next + 2..];
+            let closes = |end: &usize| inside[..*end].ends_with("--") || inside[..*end].ends_with("--!");
+            let close = inside.match_indices('>').map(|(end, _)| end).find(closes);
+            close.map_or(bytes.len(), |end| next + 3 + end)
+        } else if rest.starts_with("<!") || rest.starts_with("<?") {
+            rest.find('>').map_or(bytes.len(), |end| next + 1 + end)
+        } else if bytes.get(name).is_some_and(u8::is_ascii_alphabetic) {
+            let after = (one_tag(bytes, name).end + 1).min(bytes.len());
+            let length = bytes[name..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_alphanumeric())
+                .count();
+            let name = &html[name..name + length];
+            match !end && RAW.iter().any(|raw| name.eq_ignore_ascii_case(raw)) {
+                true => {
+                    let ends = |(place, _): &(usize, &str)| {
+                        let found = html.get(after + place + 2..after + place + 2 + length);
+                        found.is_some_and(|found| found.eq_ignore_ascii_case(name))
+                    };
+                    let close = html[after..].match_indices("</").find(ends);
+                    close.map_or(bytes.len(), |(place, _)| after + place)
+                }
+                false => after,
+            }
+        } else {
+            next + 1
+        };
+    }
+    if from == 0 {
+        return html.into();
+    }
+    split.push_str(&html[from..]);
+    split.into()
+}
+
+/// How many bytes the style elements and the styles of tags have.
+fn styles_in(tokens: &[Token]) -> usize {
+    let mut open = false;
+    let bytes = tokens.iter().map(|token| match token {
+        Token::TagToken(tag) => {
+            if &*tag.name == "style" {
+                open = tag.kind == TagKind::StartTag;
+            }
+            attribute(tag, "style").map_or(0, str::len)
+        }
+        Token::CharacterTokens(text) if open => text.len(),
+        _ => 0,
+    });
+    bytes.sum()
 }
 
 /// The side of a message that has one box around everything, as Gmail writes it. Boxes without a side can be around that one.
@@ -663,7 +762,10 @@ fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>, growth: &mut Growth) -> Pa
     // The style element that is open: when it applies, and its text so far.
     let mut style: Option<(String, String)> = None;
     let tokens = read(html, true);
-    let plain = too_much(html, growth).then(|| text_of(&tokens));
+    let html = &*in_pieces(html);
+    let styled = growth.allows_styles(styles_in(&tokens));
+    let plain = (!styled || too_much(html, growth)).then(|| text_of(&tokens));
+    let mut simple = plain.is_some();
     let html = plain.as_deref().unwrap_or(html);
     for token in &tokens {
         if let Token::TagToken(tag) = token {
@@ -675,12 +777,13 @@ fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>, growth: &mut Growth) -> Pa
                 keep(class, attribute(tag, "class"));
                 if of_body {
                     keep(&mut id, attribute(tag, "id"));
-                } else if let Some(style) = attribute(tag, "style").filter(|_| root.is_empty()) {
+                } else if let Some(style) = attribute(tag, "style").filter(|_| styled && root.is_empty()) {
                     root = format!("{style};");
                 }
             }
         }
         match token {
+            _ if !styled => {}
             Token::TagToken(tag) if &*tag.name == "style" => {
                 add_css(&mut css, &style_element(style.take(), &find));
                 if tag.kind == TagKind::StartTag {
@@ -743,6 +846,7 @@ fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>, growth: &mut Growth) -> Pa
     let grown = length.load(Relaxed).saturating_sub(html.len());
     let safe = if grown > growth.bytes {
         growth.bytes = 0;
+        simple = true;
         text_of(&tokens)
     } else {
         growth.bytes -= grown;
@@ -757,6 +861,7 @@ fn clean_one(html: &str, finder: &Arc<Mutex<Finder>>, growth: &mut Growth) -> Pa
         class,
         id,
         dir,
+        simple,
     }
 }
 
@@ -786,6 +891,7 @@ fn builder() -> Builder<'static> {
 /// Whether nothing in the HTML would show. A dot that counts readers does not, and neither does text that is hidden.
 pub(crate) fn shows_nothing(html: &str, growth: &mut Growth) -> bool {
     let html = &*fewer_attributes(html);
+    let html = &*in_pieces(html);
     if too_much(html, growth) {
         // Not known.
         return false;
@@ -3587,6 +3693,141 @@ mod tests {
         assert!(cleaned(&format!("<h1>Report</h1><table>{rows}</table>"))
             .html
             .starts_with("<h1>"));
+    }
+
+    #[test]
+    fn a_number_with_too_many_digits_counts_as_flat() {
+        assert!(!flat("20px") && !flat("33.333333333333336px") && flat("1px"));
+        assert!(flat(&format!("{}20px", "0".repeat(40))));
+    }
+
+    #[test]
+    fn the_time_to_clean_grows_with_the_length() {
+        let run = |one: &str, length: usize| one.repeat(length / one.len() + 1);
+        let value = |length| format!("height:{}{}", run("1", length / 2), run("-", length / 2));
+        let clean = |html: &str| drop(cleaned(html));
+        crate::grows_evenly(
+            "style",
+            160_000,
+            |n| format!("<style>p{{font-family:\"{}\"}}</style><p>x", value(n)),
+            clean,
+        );
+        crate::grows_evenly(
+            "attribute",
+            160_000,
+            |n| format!("<p style='font-family:\"{}\"'>x", value(n)),
+            clean,
+        );
+        for one in [
+            "height:1px;",
+            "a:",
+            "a{",
+            "(",
+            "[",
+            "}",
+            ";",
+            "\\",
+            "/*",
+            "*/",
+            "url(",
+            "@media ",
+            "@import ",
+            "!important",
+            "1e",
+            "-",
+            ".",
+            "<",
+            "counter(",
+            "\\31 ",
+        ] {
+            crate::grows_evenly(one, 40_000, |n| format!("<style>p{{{}</style><p>x", run(one, n)), clean);
+            crate::grows_evenly(one, 40_000, |n| format!("<p style=\"{}\">x", run(one, n)), clean);
+        }
+        crate::grows_evenly(
+            "title",
+            40_000,
+            |n| format!("<p title=\"{}\">x", run("&amp;", n)),
+            clean,
+        );
+        for one in [
+            "\u{a0}",
+            "a>",
+            "a ",
+            "a.",
+            "&amp;",
+            "&#9;",
+            "\n> ",
+            "http://",
+            "a@example.com ",
+            "<br>",
+            "<b title=x>",
+            "<!--",
+            "</p>",
+            "=\"",
+        ] {
+            crate::grows_evenly(one, 40_000, |n| run(one, n), clean);
+            crate::grows_evenly(one, 40_000, |n| run(one, n), |text| drop(cleaned(&text_to_html(text))));
+        }
+    }
+
+    #[test]
+    fn a_long_text_stays_as_it_is() {
+        let long = "Ana &amp; Zoe&nbsp;\u{e9} &gt; ".repeat(2000);
+        let (start, end) = ("<p title=\"a &gt; b\">", "</p>");
+        for html in [
+            format!("{start}{long}{end}"),
+            format!("{start}<b>{long}</b>{long}{end}"),
+            format!("<pre>{long}</pre>"),
+        ] {
+            assert!(in_pieces(&html).len() > html.len());
+            let clean = cleaned(&html);
+            assert!(!clean.simple && clean.html == html, "{}", &clean.html[..200]);
+        }
+        // What does not show still does not.
+        for hidden in [
+            format!("<!-- {long} -->"),
+            format!("<!-- <b> > {long} --!>"),
+            format!("<!doctype {}>", "&".repeat(9000)),
+            format!("<style>/* {long} */</style>"),
+            format!("<TITLE>{long}</b></Title>"),
+            format!("<textarea><!-- {long}</textarea>"),
+        ] {
+            assert_eq!(in_pieces(&hidden), hidden);
+            assert_eq!(
+                cleaned(&format!("<p>a</p>{hidden}<p>b</p>")).html,
+                "<p>a</p><p>b</p>",
+                "{}",
+                &hidden[..20]
+            );
+        }
+        let title = format!("<p title=\"{}\">x</p>", "a &amp; b ".repeat(1000));
+        assert_eq!(cleaned(&title).html, title);
+    }
+
+    #[test]
+    fn a_message_with_too_many_styles_is_plain_text() {
+        let many = |bytes| {
+            format!(
+                "<style>p{{color:red}}{}</style><body bgcolor=red><p style=color:red>Hi <b>Ana</b>",
+                " ".repeat(bytes)
+            )
+        };
+        let small = cleaned(&many(1000));
+        assert!(!small.simple && small.html.contains("<b>") && small.css.contains("red"));
+        let large = cleaned(&many(2_000_000));
+        assert!(large.simple && large.css.is_empty() && large.body.is_empty());
+        assert!(
+            large.html.contains("Hi") && large.html.contains("Ana") && !large.html.contains("<b>"),
+            "{}",
+            large.html
+        );
+        // The same without cleaning.
+        let simple = clean_simply(&["<script>bad()</script><p onclick=bad()>Hi &lt;b&gt;<img src=//bad.example>"]);
+        assert!(
+            simple.simple && simple.html.contains("Hi &lt;b&gt;") && !simple.html.contains("bad"),
+            "{}",
+            simple.html
+        );
     }
 
     #[test]

@@ -25,7 +25,7 @@ const document_ = (html: string, css = '', body = '') =>
 function made(html: string, more: Partial<Shown> = {}) {
   let id = 0;
   return {
-    show: vi.fn<Frames['show']>(async (_raw, _look, pictures) => ({ id: ++id, address: document_(html), links: [LINK], waiting: !pictures, plain: true, inside: [], ...more })),
+    show: vi.fn<Frames['show']>(async (_raw, _look, pictures) => ({ id: ++id, address: document_(html), links: [LINK], waiting: !pictures, plain: true, simple: false, inside: [], ...more })),
     hide: vi.fn<Frames['hide']>(),
     open: vi.fn<Frames['open']>(),
     onQuestion: () => () => {},
@@ -215,6 +215,15 @@ describe('a message in its frame', () => {
     await page.getByRole('button', { name: 'Show pictures' }).click();
     await waitFor(() => expect(frames.show.mock.lastCall![2]).toBe(true));
     await waitFor(() => expect(page.getByRole('button', { name: 'Show pictures' }).query()).toBe(null));
+  });
+
+  it('says when a message is shown without its design', async () => {
+    const words = 'This message is shown as plain text, because its design is too large for Heron.';
+    await draw(made('x'));
+    await waitFor(() => expect(frame()).not.toBe(null));
+    expect(page.getByText(words).query()).toBe(null);
+    await draw(made('x', { simple: true }));
+    await expect.element(page.getByText(words)).toBeVisible();
   });
 
   it('follows the look of the app, and lets go of what it no longer shows', async () => {

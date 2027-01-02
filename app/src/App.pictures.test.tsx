@@ -6,7 +6,7 @@ import { App } from './App';
 import { render, unmount } from './test/render';
 
 const frames = vi.hoisted(() => ({
-  show: vi.fn(async () => ({ id: 1, address: 'about:blank', links: [], waiting: false, plain: false, inside: [] })),
+  show: vi.fn(async () => ({ id: 1, address: 'about:blank', links: [], waiting: false, plain: false, simple: false, inside: [] })),
   hide: () => {},
   open: vi.fn(),
   onQuestion: vi.fn((_ask: (question: LinkQuestion) => void) => () => {}),

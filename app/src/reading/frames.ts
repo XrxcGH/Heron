@@ -12,6 +12,8 @@ export type Shown = {
   waiting: boolean;
   /** Whether it has no look of its own, so it follows the app. */
   plain: boolean;
+  /** Whether its design is left out, because that is too large or takes too long. */
+  simple: boolean;
   /** The positions of the attachments that show as pictures in the text. */
   inside: number[];
 };

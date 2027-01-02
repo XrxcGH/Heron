@@ -1510,6 +1510,64 @@ mod tests {
     }
 
     #[test]
+    fn the_time_to_read_grows_with_the_length() {
+        let read = |raw: &str| drop(parse(raw.as_bytes()));
+        for header in [
+            "Subject",
+            "From",
+            "To",
+            "References",
+            "In-Reply-To",
+            "Message-ID",
+            "Date",
+            "Content-Type",
+        ] {
+            for one in [
+                "a ",
+                "a@example.com, ",
+                "<a@example.com> ",
+                "(",
+                ")",
+                "\"",
+                "<",
+                ">",
+                "\\",
+                ",",
+                ":",
+                ";",
+                "=?",
+                "=?utf-8?q?a?= ",
+                "=?utf-8?b?YQ==?= ",
+                "a\r\n ",
+            ] {
+                let make = |n: usize| format!("{header}: {}\r\n\r\nx", one.repeat(n / one.len() + 1));
+                crate::grows_evenly(&format!("{header} {one}"), 20_000, make, read);
+            }
+        }
+        // The names of attachments.
+        for one in [
+            "a ",
+            "a.",
+            "\"",
+            "\\",
+            "%41",
+            "=?utf-8?q?a?= ",
+            ";",
+            "'",
+            "; filename*1=a",
+        ] {
+            let make = |n: usize| {
+                let name = one.repeat(n / one.len() + 1);
+                format!("Content-Type: a/b; name={name}\r\nContent-Disposition: attachment; filename={name}\r\n\r\nx")
+            };
+            crate::grows_evenly(&format!("name {one}"), 20_000, make, read);
+        }
+        let parts = |n: usize| (0..n / 20).map(|at| format!("; filename*{at}*=a")).collect::<String>();
+        let make = |n| format!("Content-Disposition: attachment{}\r\n\r\nx", parts(n));
+        crate::grows_evenly("name in pieces", 20_000, make, read);
+    }
+
+    #[test]
     fn debug_output_shows_nothing() {
         let shown = format!("{:?}", parse(MIXED.as_bytes()));
         for text in ["plan", "zoe", "png", "Caf", "m1@"] {

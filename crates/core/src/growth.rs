@@ -22,9 +22,15 @@ const MOST_REPEATED: usize = 100_000;
 const MOST_BYTES: usize = 5_000_000;
 /// How many bytes the library may read again while it writes the text. This takes about a second.
 const MOST_REREAD: usize = 10_000_000_000;
+/// How many characters that are written in another way the texts of a message may have, all together. Each takes time of its own.
+const MOST_SIGNS: usize = 1_000_000;
+/// The same for one attribute, which cannot be split as text can.
+const MOST_REREAD_IN_ONE: usize = 1_000_000_000;
 /// How many tags and attributes the texts of a message may have, all together. More take seconds to show. A large newsletter has
 /// a tenth of this.
 const MOST_NODES: usize = 500_000;
+/// How many bytes the styles of a message may have, all together. A large newsletter has a tenth of this.
+const MOST_STYLES: usize = 2_000_000;
 /// How many bytes are read between two looks at the tree.
 const STEP: usize = 1024;
 
@@ -34,6 +40,8 @@ pub struct Growth {
     pub bytes: usize,
     reread: usize,
     nodes: usize,
+    signs: usize,
+    styles: usize,
 }
 
 impl Default for Growth {
@@ -43,7 +51,18 @@ impl Default for Growth {
             bytes: MOST_BYTES,
             reread: MOST_REREAD,
             nodes: MOST_NODES,
+            signs: MOST_SIGNS,
+            styles: MOST_STYLES,
         }
+    }
+}
+
+impl Growth {
+    /// Takes the styles of a text from what is left, or leaves that as it is when there are too many.
+    pub fn allows_styles(&mut self, bytes: usize) -> bool {
+        let left = self.styles.checked_sub(bytes);
+        self.styles = left.unwrap_or(self.styles);
+        left.is_some()
     }
 }
 
@@ -62,7 +81,8 @@ pub fn too_much(html: &str, growth: &mut Growth) -> bool {
         let tree = &parser.tokenizer.sink.sink;
         let nodes = tree.nodes.borrow();
         // Without taking from the other texts, which can still be shown as they are.
-        if tree.deepest() > DEEPEST || nodes.len() + tree.attributes.get() > growth.nodes {
+        let many = nodes.len() + tree.attributes.get() > growth.nodes || tree.signs.get() > growth.signs;
+        if many || tree.deepest() > DEEPEST {
             return true;
         }
         if nodes.len() + tree.attributes.get() > honest + growth.repeated
@@ -86,6 +106,7 @@ pub fn too_much(html: &str, growth: &mut Growth) -> bool {
     growth.bytes -= tree.bytes.get().saturating_sub(html.len());
     growth.reread -= tree.reread.get().saturating_sub(ordinary);
     growth.nodes = growth.nodes.saturating_sub(made);
+    growth.signs = growth.signs.saturating_sub(tree.signs.get());
     false
 }
 
@@ -104,6 +125,8 @@ struct Tree {
     texts: RefCell<HashMap<usize, [Size; 2]>>,
     /// For each text, its length times how many of its characters are written in another way.
     reread: Cell<usize>,
+    /// How many such characters there are.
+    signs: Cell<usize>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -176,6 +199,7 @@ impl Tree {
         size.length += more.length;
         size.special += more.special;
         self.reread.set(self.reread.get().saturating_add(size.cost() - before));
+        self.signs.set(self.signs.get() + more.special);
     }
 
     /// What comes after this tag is another text.
@@ -252,7 +276,12 @@ impl TreeSink for Tree {
         let bytes: usize = attributes.iter().map(|attribute| attribute.value.len()).sum();
         self.bytes.set(self.bytes.get() + bytes);
         self.attributes.set(self.attributes.get() + attributes.len());
-        let costs = attributes.iter().map(|attribute| Size::of(&attribute.value).cost());
+        let costs = attributes
+            .iter()
+            .map(|attribute| match Size::of(&attribute.value).cost() {
+                cost if cost > MOST_REREAD_IN_ONE => usize::MAX,
+                cost => cost,
+            });
         self.reread.set(costs.fold(self.reread.get(), usize::saturating_add));
         let node = self.add(name);
         let template = flags.template.then(|| self.add(nameless()));
@@ -392,6 +421,8 @@ mod tests {
             bytes: 0,
             reread: 0,
             nodes: 0,
+            signs: 0,
+            styles: 0,
         };
         assert!(!too_much("", &mut growth));
     }

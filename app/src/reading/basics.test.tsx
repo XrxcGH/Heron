@@ -147,7 +147,7 @@ it('says when it could not search all of the text of a message', async () => {
 });
 
 it('does not wait for a message that never answers, and does not move when it answers late', async () => {
-  const shown = { id: 1, address: 'about:blank', links: [], waiting: false, plain: true, inside: [] };
+  const shown = { id: 1, address: 'about:blank', links: [], waiting: false, plain: true, simple: false, inside: [] };
   const frames: Frames = { show: () => Promise.resolve(shown), hide: () => {}, open: () => {}, onQuestion: () => () => {} };
   await draw({ ...plans, messages: [storedMessage({ id: '0' }), ...plans.messages] }, null, ['0', '1', '2'], frames);
   await find('plan');
