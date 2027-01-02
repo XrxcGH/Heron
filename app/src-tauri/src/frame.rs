@@ -1,6 +1,10 @@
 //! Shows a message in a frame that can reach nothing: not the app, not the network, and not another page.
 
-use crate::{attempts::Attempts, mail, storage::Storage};
+use crate::{
+    attempts::{Attempts, Way},
+    mail,
+    storage::Storage,
+};
 use heron_core::{body, clean, clean_simply, content, parse, Cleaned, Link, Picture, Pictures, Stored};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -126,23 +130,36 @@ impl Frames {
         })
     }
 
-    /// Gives what the page needs, and the message for `keep`.
-    fn prepare(&self, message: &Stored, look: &Look, pictures: bool, simple: bool, inside: Inside) -> (Shown, Message) {
+    /// Gives what the page needs, and the message for `keep`, or nothing when it was given up.
+    fn prepare(
+        &self,
+        message: &Stored,
+        look: &Look,
+        pictures: bool,
+        way: &Way,
+        inside: Inside,
+    ) -> Option<(Shown, Message)> {
         let id = {
             let mut showing = self.messages.lock().unwrap();
             showing.last += 1;
             showing.last
         };
         let body = body(message);
+        if way.given_up() {
+            return None;
+        }
         let base = format!("{PICTURES}{id}/");
         let pictures = Pictures {
             base: &base,
             remote: pictures,
         };
-        let cleaned = match simple {
+        let cleaned = match way.simple {
             true => clean_simply(&body.texts),
             false => clean(&body.texts, pictures),
         };
+        if way.given_up() {
+            return None;
+        }
         let document = document(&cleaned, body.plain.then_some(look));
         // Only what can really be drawn, so nothing is left out of the list that does not show.
         // shortcut: a picture that the message's own styles hide counts as shown. Have frame.js report what is drawn if
@@ -170,7 +187,7 @@ impl Frames {
             inside,
             downloads: heron_net::Batch::default(),
         };
-        (shown, message)
+        Some((shown, message))
     }
 
     fn keep(&self, message: Message) {
@@ -394,8 +411,9 @@ pub async fn show_message(
 ) -> Result<Shown, ()> {
     let frames = app.state::<Frames>();
     let to = app.clone();
-    let work = move |simple| prepared(&to, raw.clone(), id.clone(), &look, pictures, simple);
-    let (shown, message) = frames.attempts.run(LONGEST, work).await.map_err(drop)??;
+    let name = id.clone().or(raw.clone()).unwrap_or_default();
+    let work = move |way: Way| prepared(&to, raw.clone(), id.clone(), &look, pictures, &way);
+    let (shown, message) = frames.attempts.run(&name, LONGEST, work).await.map_err(drop)??;
     frames.keep(message);
     Ok(shown)
 }
@@ -406,7 +424,7 @@ fn prepared(
     id: Option<String>,
     look: &Look,
     pictures: bool,
-    simple: bool,
+    way: &Way,
 ) -> Result<(Shown, Message), ()> {
     let (message, find): (_, Inside) = match (raw, id) {
         (Some(raw), None) => {
@@ -427,7 +445,11 @@ fn prepared(
         }
         _ => return Err(()),
     };
-    Ok(app.state::<Frames>().prepare(&message, look, pictures, simple, find))
+    if way.given_up() {
+        return Err(());
+    }
+    let frames = app.state::<Frames>();
+    frames.prepare(&message, look, pictures, way, find).ok_or(())
 }
 
 #[tauri::command]
@@ -458,7 +480,9 @@ mod tests {
 
     fn show(frames: &Frames, raw: &str, pictures: bool) -> Shown {
         let gif = |id: &str| (id == "a@x").then(|| b"GIF89a\x01\0\x01\0\0\0\0;".to_vec());
-        let (shown, message) = frames.prepare(&parse(raw.as_bytes()).stored, &look(), pictures, false, Box::new(gif));
+        let message = parse(raw.as_bytes()).stored;
+        let ready = frames.prepare(&message, &look(), pictures, &Way::default(), Box::new(gif));
+        let (shown, message) = ready.unwrap();
         frames.keep(message);
         shown
     }
@@ -580,7 +604,8 @@ mod tests {
         let raw = html("<style>b{color:red}</style><b>Hi</b><img src=https://bad.example/a.png>");
         assert!(!show(&frames, &raw, true).simple);
         let message = parse(raw.as_bytes()).stored;
-        let (shown, message) = frames.prepare(&message, &look(), true, true, Box::new(|_| None));
+        let ready = frames.prepare(&message, &look(), true, &Way::simple(), Box::new(|_| None));
+        let (shown, message) = ready.unwrap();
         assert!(shown.simple && frames.find(&shown.id.to_string()).is_none());
         frames.keep(message);
         let page = page(&frames, &shown);

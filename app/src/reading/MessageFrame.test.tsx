@@ -218,7 +218,7 @@ describe('a message in its frame', () => {
   });
 
   it('says when a message is shown without its design', async () => {
-    const words = 'This message is shown as plain text, because its design is too large for Heron.';
+    const words = 'This message is shown as plain text, because preparing its design takes too long.';
     await draw(made('x'));
     await waitFor(() => expect(frame()).not.toBe(null));
     expect(page.getByText(words).query()).toBe(null);
