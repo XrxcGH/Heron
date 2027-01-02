@@ -288,6 +288,14 @@ it('does not say that no mail arrives when the server only keeps some back', asy
   expect(announced()).toBe('Heron cannot get all mail for Work.');
 });
 
+it('names an account without mail apart from one whose server keeps some back', async () => {
+  const held = { is: 'problem', problem: { from: 'sync', error: 'held' } } as const;
+  const broken = { is: 'problem', problem: { from: 'check', side: 'reading', error: 'unreachable' } } as const;
+  source.data.accounts = [mailAccount({ name: 'Work', state: held }), mailAccount({ id: '2', name: 'Home', state: broken }), mailAccount({ id: '3', name: 'Club', state: held })];
+  await start();
+  expect(announced()).toBe('Heron cannot get mail for Home. Heron cannot get all mail for Work and Club.');
+});
+
 it('names the account that has a problem, with a way to the accounts', async () => {
   const problem = { from: 'check', side: 'reading', error: 'refused' } as const;
   source.data.accounts = [mailAccount({ name: 'Work', state: { is: 'problem', problem } }), mailAccount({ id: '2', name: 'Home' })];

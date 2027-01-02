@@ -813,13 +813,16 @@ export function App() {
   /** What the status bar says about real mail. Progress and times are not read aloud, so they stand beside the words that are. */
   function mailStatus() {
     const broken = mailAccounts.filter((a) => a.state.is === 'problem');
+    const held = broken.filter((a) => a.state.is === 'problem' && a.state.problem.from === 'sync' && a.state.problem.error === 'held');
+    const without = broken.filter((a) => !held.includes(a));
+    const cannot = (what: string, of: typeof broken) => (of.length ? [`Heron cannot get ${what} for ${allOf.format(of.map((a) => a.name))}.`] : []);
     const syncing = mailAccounts.flatMap((a) => (a.state.is === 'syncing' ? [a.state] : []));
     const total = syncing.reduce((sum, state) => sum + state.total, 0);
     const done = syncing.reduce((sum, state) => sum + state.done, 0);
     const words = real.failed
       ? 'Heron could not read your accounts. Try again, or close Heron and open it again.'
       : broken.length
-        ? `Heron cannot get ${broken.every((a) => a.state.is === 'problem' && a.state.problem.from === 'sync' && a.state.problem.error === 'held') ? 'all ' : ''}mail for ${allOf.format(broken.map((a) => a.name))}.`
+        ? [...cannot('mail', without), ...cannot('all mail', held)].join(' ')
         : uncounted
           ? 'Heron could not count your unread mail. Try again, or close Heron and open it again.'
           : mailAccounts.some((a) => a.lastSync === null)
