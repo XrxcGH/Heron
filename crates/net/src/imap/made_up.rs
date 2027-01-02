@@ -79,6 +79,9 @@ impl MadeFolder {
     }
 }
 
+/// What happens on the server.
+pub type Change = fn(&mut State);
+
 #[derive(Debug, Clone)]
 pub struct State {
     pub gmail: bool,
@@ -126,7 +129,7 @@ pub struct State {
     /// A command was left without an end.
     pub stalled: bool,
     /// After this many more commands, this happens on the server, once, before the next one is answered.
-    pub then: Option<(usize, fn(&mut State))>,
+    pub then: Option<(usize, Change)>,
 }
 
 /// A fault at the commands for the folder `path` that hold `at`: `EXAMINE`, `INTERNALDATE`, or `BODY.PEEK[]`. With

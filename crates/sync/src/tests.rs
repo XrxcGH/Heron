@@ -1,6 +1,6 @@
 use crate::{engine, *};
 use heron_net::imap::{
-    made_up::{Fails, How, MadeFolder, MadeUp, Mail, State as Made, ALL_MAIL, NAME, PASSWORD, TOKEN},
+    made_up::{Change, Fails, How, MadeFolder, MadeUp, Mail, State as Made, ALL_MAIL, NAME, PASSWORD, TOKEN},
     MOST_MESSAGE,
 };
 use heron_net::setup::CheckError;
@@ -1285,21 +1285,37 @@ async fn a_cut_at_every_step_takes_nothing_away_and_shows_nothing_twice() {
     }
 }
 
-type Change = fn(&mut Made);
-
 /// What people can do elsewhere at any moment, and whether it moves a message to a folder that Heron looks at earlier.
 fn changes(gmail: bool) -> [(&'static str, Change, bool); 7] {
     match gmail {
         true => [
-            ("new", |made| drop(made.arrive(ALL_MAIL)), false),
+            (
+                "new",
+                |made| {
+                    made.arrive(ALL_MAIL);
+                },
+                false,
+            ),
             ("deleted", |made| drop(made.delete(ALL_MAIL, 4)), false),
             (
                 "read",
                 |made| made.change(ALL_MAIL, 4, |mail| mail.flags.push("\\Seen".into())),
                 false,
             ),
-            ("moved on", |made| drop(made.move_mail(ALL_MAIL, 4, TRASH)), false),
-            ("moved back", |made| drop(made.move_mail(TRASH, 1, ALL_MAIL)), true),
+            (
+                "moved on",
+                |made| {
+                    made.move_mail(ALL_MAIL, 4, TRASH);
+                },
+                false,
+            ),
+            (
+                "moved back",
+                |made| {
+                    made.move_mail(TRASH, 1, ALL_MAIL);
+                },
+                true,
+            ),
             (
                 "no folder",
                 |made| made.folders.retain(|one| one.path != "[Gmail]/Spam"),
@@ -1308,15 +1324,33 @@ fn changes(gmail: bool) -> [(&'static str, Change, bool); 7] {
             ("renumbered", |made| made.renumber(ALL_MAIL), false),
         ],
         false => [
-            ("new", |made| drop(made.arrive("INBOX")), false),
+            (
+                "new",
+                |made| {
+                    made.arrive("INBOX");
+                },
+                false,
+            ),
             ("deleted", |made| drop(made.delete("INBOX", 4)), false),
             (
                 "read",
                 |made| made.change("INBOX", 4, |mail| mail.flags.push("\\Seen".into())),
                 false,
             ),
-            ("moved on", |made| drop(made.move_mail("INBOX", 4, "Trash")), false),
-            ("moved back", |made| drop(made.move_mail("INBOX", 4, "Archive")), true),
+            (
+                "moved on",
+                |made| {
+                    made.move_mail("INBOX", 4, "Trash");
+                },
+                false,
+            ),
+            (
+                "moved back",
+                |made| {
+                    made.move_mail("INBOX", 4, "Archive");
+                },
+                true,
+            ),
             ("no folder", |made| made.folders.retain(|one| one.path != "Sent"), false),
             ("renumbered", |made| made.renumber("INBOX"), false),
         ],

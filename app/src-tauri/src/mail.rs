@@ -742,7 +742,7 @@ mod tests {
             let code = format!("{side}.{}", value["error"].as_str().unwrap());
             assert_eq!(problem.code(), code);
         }
-        assert_eq!(Problem::all().count(), 35);
+        assert_eq!(Problem::all().count(), 36);
         let unexpected = json!({ "from": "check", "side": "reading", "error": "unexpected" });
         assert_eq!(to_value(Problem::read("reading.fromLater")).unwrap(), unexpected);
     }
