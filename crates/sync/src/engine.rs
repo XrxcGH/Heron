@@ -42,6 +42,8 @@ pub async fn sync_once<H: Host>(host: &H, connector: &Connector, account: &Accou
 pub(crate) struct Memory {
     /// Folders whose first pass failed, by path.
     failed: BTreeMap<String, Failed>,
+    /// How many syncs in a row a folder counted more messages than it listed, by path.
+    short: BTreeMap<String, u32>,
     /// A message arrived, or the server answered for a group of them, so the waits start again.
     pub progressed: bool,
 }
@@ -236,7 +238,17 @@ async fn passes<H: Host>(
                     (seen.exists, seen.mod_seq) = (Some(exists), mod_seq);
                 }
                 // Fewer numbers than messages: some are not on the list, and they are not gone.
-                hold |= found.server.len() < exists as usize;
+                // Once can be a message that left in that moment.
+                let times = match found.server.len() < exists as usize {
+                    true => memory
+                        .short
+                        .get(&folder.path)
+                        .map_or(1, |times| times.saturating_add(1)),
+                    false => 0,
+                };
+                memory.short.insert(folder.path.clone(), times);
+                hold |= times > 0;
+                seen.held |= times >= PATIENT;
                 plan.push(found);
             }
             None => {

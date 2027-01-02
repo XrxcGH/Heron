@@ -1230,6 +1230,20 @@ async fn what_is_held_back_stays_so_until_its_folder_says_otherwise() {
 }
 
 #[tokio::test]
+async fn a_folder_that_always_counts_more_than_it_lists_is_said() {
+    let rig = Rig::new(two_folders()).await;
+    rig.sync().await.unwrap();
+    rig.server.state().answers = vec![("UID SEARCH ALL", "* SEARCH 2\r\n".into())];
+    let mut memory = engine::Memory::default();
+    for said in [false, false, true, true] {
+        assert_eq!(held(&rig, &mut memory).await, said);
+    }
+    assert!(rig.host.message(2).is_some());
+    rig.server.state().answers.clear();
+    assert!(!held(&rig, &mut memory).await);
+}
+
+#[tokio::test]
 async fn the_word_of_the_server_counts_from_one_after_a_drop() {
     let rig = Rig::new(two_folders()).await;
     rig.sync().await.unwrap();
