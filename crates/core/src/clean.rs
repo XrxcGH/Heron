@@ -398,15 +398,11 @@ fn moves(text: &str) -> bool {
             .find_map(|maker| name.strip_prefix(maker))
             .unwrap_or(name);
         let negative = value.contains('-');
-        let zero = |value: &str| {
-            let rest = value.trim_start().trim_start_matches(['0', '.']);
-            value.trim_start().starts_with('0') && !rest.starts_with(|c: char| c.is_ascii_digit())
-        };
         value.contains("reverse")
-            // A line without height lies over the next one.
-            || (name.ends_with("height") && !name.starts_with("min-") && zero(value))
-            || (name.ends_with("block-size") && !name.starts_with("min-") && zero(value))
-            || (name == "font" && value.split_once('/').is_some_and(|(_, line)| zero(line)))
+            // A line with almost no height lies over the next one.
+            || (name.ends_with("height") && !name.starts_with("min-") && flat(value))
+            || (name.ends_with("block-size") && !name.starts_with("min-") && flat(value))
+            || (name == "font" && value.split_once('/').is_some_and(|(_, line)| flat(line)))
             || [
                 "float",
                 "order",
@@ -426,6 +422,27 @@ fn moves(text: &str) -> bool {
             || (name == "position" && value.contains("relative"))
             || (name == "display" && value.contains("table-"))
     })
+}
+
+/// Whether a height in small letters is much less than a line of text, or is calculated, so that nobody knows here.
+fn flat(value: &str) -> bool {
+    let value = value.trim_start();
+    let end = value.find(|c: char| !c.is_ascii_digit() && !"+-.e".contains(c));
+    // The `e` of `1em` is not part of the number.
+    let found = (1..=end.unwrap_or(value.len()))
+        .rev()
+        .find_map(|end| Some((value[..end].parse::<f64>().ok()?, &value[end..])));
+    let Some((number, unit)) = found else {
+        return value.contains('(');
+    };
+    let unit = unit.split(|c: char| !c.is_ascii_alphabetic() && c != '%').next();
+    let line = match unit.unwrap_or("") {
+        "px" | "pt" | "q" | "%" | "vh" | "vw" | "vmin" | "vmax" => 8.0,
+        "mm" => 2.0,
+        "cm" | "in" | "pc" => 0.2,
+        _ => 0.5,
+    };
+    number < line
 }
 
 /// Marks that change the direction of the text around them.
@@ -4768,6 +4785,14 @@ mod tests {
                 "<div style=height:0;padding-left:40px>net</div><div>bank.</div></a>",
                 "<div style=height:0;margin-left:40px>.net</div>bank</a>",
                 "<span style=float:right>\u{3002}net</span><span>bank</span></a>",
+                "<div style=\"height:calc(0px);padding-left:40px\">.net</div><div>bank</div></a>",
+                "<div style=\"height:min(0px, 1em);padding-left:40px\">.net</div><div>bank</div></a>",
+                "<div style=height:1px;padding-left:40px>.net</div><div>bank</div></a>",
+                "<div style=height:1e-3em;padding-left:40px>.net</div><div>bank</div></a>",
+                "<div style=height:.1em;padding-left:40px>.net</div><div>bank</div></a>",
+                "<div style=\"max-height:2px!important;padding-left:40px\">.net</div><div>bank</div></a>",
+                "<div style=line-height:.1;padding-left:40px>.net</div><div style=line-height:.1>bank</div></a>",
+                "<div style=\"font:16px/.1 arial;padding-left:40px\">.net</div><div>bank</div></a>",
             ]
             .map(|text| format!("{narrow}{text}")),
         );
@@ -4833,47 +4858,52 @@ mod tests {
         );
         // Newsletters, shops, calendars, and social sites.
         let style = "<style>td{float:left}a{position:relative}.gap{height:0;line-height:0;margin:-1px}</style>";
-        everyday.extend(
-            [
-                "<b>Read</b> the full story.",
-                "<span>View</span> this email in your <span>browser.</span>",
-                "<div>This week in the garden.</div><div>Five things to plant</div>",
-                "<b>Unsubscribe</b> or <b>manage</b> your preferences.",
-                "Issue <b>42</b>: what we learned.",
-                "<div>Thanks for reading.</div><div>See you next week</div>",
-                "<div>Your order has shipped.</div><div>Track package</div>",
-                "Save <b>up to 40%</b> on boots.",
-                "<div>Only <b>2</b> left in stock.</div><div>Buy soon</div>",
-                "<div>Total: $45.90</div><div>Paid by card.</div>",
-                "<span>Size</span> <span>M</span> <span>Qty</span> <span>1</span>",
-                "<img src=a.png alt=\"Blue mug\"><div>Blue mug, 12 oz.</div><div>$14</div>",
-                "<div>Free returns.</div><div>Free shipping.</div>",
-                "<div>Rate your purchase.</div><div><b>1</b> <b>2</b> <b>3</b> <b>4</b> <b>5</b></div>",
-                "<b>Team meeting</b> <span>Mon, Jan. 4</span>",
-                "<div>Dentist</div><div>10:30 a.m. to 11 a.m.</div>",
-                "<b>Yes</b> <b>No</b> <b>Maybe</b>",
-                "<div>Lunch with Sam.</div><div>Add to calendar</div>",
-                "<div>When: Fri, Feb. 12</div><div>Where: Room 3.</div>",
-                "<b>Ana</b> liked your photo.",
-                "<b>Sam Lee</b> wants to connect. <span>Accept</span>",
-                "<div><b>5</b> people viewed your profile.</div><div>See all</div>",
-                "<b>New</b> follower: <b>kim_92</b>.",
-                "Reply to <b>Jo</b> on the thread.",
-                "<div>Happy birthday to Max.</div><div>Say hi</div>",
-                "<b>@lee</b> mentioned you in <b>#general</b>.",
-                "<div>Your weekly summary is ready.</div><div>Open dashboard</div>",
-                "We miss <b>you</b>.",
-                "<b>Contact</b> <b>us</b>.",
-                "<div>Choose your size.</div><div>S</div><div>M</div><div>L</div><div>XL</div>",
-                "<div>Pick a day.</div><div>M</div><div>T</div><div>W</div><div>T</div><div>F</div>",
-                "<div>Linen shirt.</div><div>US</div><div>UK</div>",
-                "<div>Sale ends soon.</div><div>SHOP</div>",
-                "<div>Hi Sam.</div><div>PRO</div>",
-                "Log <b>in</b> to your account.",
-                "<div class=gap>&nbsp;</div><div>Winter sale ends Sunday.</div><div>Shop now</div>",
-            ]
-            .map(|text| format!("{style}{plain}{text}</a>")),
-        );
+        // Thin lines and gaps between the parts of a newsletter.
+        let thin =
+            "<style>.line{height:1px;line-height:1px;font-size:1px}td{height:calc(100% - 20px);max-height:5px}</style>";
+        for style in [style, thin] {
+            everyday.extend(
+                [
+                    "<b>Read</b> the full story.",
+                    "<span>View</span> this email in your <span>browser.</span>",
+                    "<div>This week in the garden.</div><div>Five things to plant</div>",
+                    "<b>Unsubscribe</b> or <b>manage</b> your preferences.",
+                    "Issue <b>42</b>: what we learned.",
+                    "<div>Thanks for reading.</div><div>See you next week</div>",
+                    "<div>Your order has shipped.</div><div>Track package</div>",
+                    "Save <b>up to 40%</b> on boots.",
+                    "<div>Only <b>2</b> left in stock.</div><div>Buy soon</div>",
+                    "<div>Total: $45.90</div><div>Paid by card.</div>",
+                    "<span>Size</span> <span>M</span> <span>Qty</span> <span>1</span>",
+                    "<img src=a.png alt=\"Blue mug\"><div>Blue mug, 12 oz.</div><div>$14</div>",
+                    "<div>Free returns.</div><div>Free shipping.</div>",
+                    "<div>Rate your purchase.</div><div><b>1</b> <b>2</b> <b>3</b> <b>4</b> <b>5</b></div>",
+                    "<b>Team meeting</b> <span>Mon, Jan. 4</span>",
+                    "<div>Dentist</div><div>10:30 a.m. to 11 a.m.</div>",
+                    "<b>Yes</b> <b>No</b> <b>Maybe</b>",
+                    "<div>Lunch with Sam.</div><div>Add to calendar</div>",
+                    "<div>When: Fri, Feb. 12</div><div>Where: Room 3.</div>",
+                    "<b>Ana</b> liked your photo.",
+                    "<b>Sam Lee</b> wants to connect. <span>Accept</span>",
+                    "<div><b>5</b> people viewed your profile.</div><div>See all</div>",
+                    "<b>New</b> follower: <b>kim_92</b>.",
+                    "Reply to <b>Jo</b> on the thread.",
+                    "<div>Happy birthday to Max.</div><div>Say hi</div>",
+                    "<b>@lee</b> mentioned you in <b>#general</b>.",
+                    "<div>Your weekly summary is ready.</div><div>Open dashboard</div>",
+                    "We miss <b>you</b>.",
+                    "<b>Contact</b> <b>us</b>.",
+                    "<div>Choose your size.</div><div>S</div><div>M</div><div>L</div><div>XL</div>",
+                    "<div>Pick a day.</div><div>M</div><div>T</div><div>W</div><div>T</div><div>F</div>",
+                    "<div>Linen shirt.</div><div>US</div><div>UK</div>",
+                    "<div>Sale ends soon.</div><div>SHOP</div>",
+                    "<div>Hi Sam.</div><div>PRO</div>",
+                    "Log <b>in</b> to your account.",
+                    "<div class=gap>&nbsp;</div><div>Winter sale ends Sunday.</div><div>Shop now</div>",
+                ]
+                .map(|text| format!("{style}{plain}{text}</a>")),
+            );
+        }
         let missed: Vec<&String> = tricks.iter().filter(|html| !asks(html)).collect();
         let wrong: Vec<&String> = everyday.iter().filter(|html| asks(html)).collect();
         assert!(
